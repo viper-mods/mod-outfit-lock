@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.1
+
+- New default key for opening NPC Slot Unequip directly: Shift+F8 (was F8), so it no longer
+  shares a key with another store mod or with the F5-F12 keys the launcher gives mods' menus. A
+  key you set yourself (`npc_menu`, including the menu key carried over from NPC Slot Unequip) is
+  kept. The menu names the key you actually have bound.
+
 ## v0.5.0
 
 Outfit Lock becomes **Outfit Tools**: Outfit Lock, Better Outfit Layers and NPC Slot Unequip in one

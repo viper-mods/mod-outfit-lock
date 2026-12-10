@@ -4,8 +4,8 @@
 //!   per-character Home / Workout / Outside presets ([`lock`]).
 //! - **Outfit Layers** (formerly Better Outfit Layers): free layering, base layer pinning, a piece
 //!   browser and undo ([`layers`]).
-//! - **NPC Slot Unequip**: take chosen clothing slots off nearby NPCs ([`npc`]); **F8** opens it
-//!   directly.
+//! - **NPC Slot Unequip**: take chosen clothing slots off nearby NPCs ([`npc`]); **Shift+F8**
+//!   (`npc_menu`) opens it directly.
 //!
 //! Each part has its own Enabled switch. On first start the settings of the separate Better Outfit
 //! Layers and NPC Slot Unequip mods are carried over (Outfit Lock's own settings stay where they
@@ -23,12 +23,13 @@ mod shared;
 
 use alloc::format;
 use alloc::rc::Rc;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
 use viper::appearance::{Item, Outfit};
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
-use viper::{Game, Key, Mod, Result, TaskId};
+use viper::{Chord, Game, Key, Mod, Result, TaskId};
 
 use crate::shared::{parse_store_text, Core};
 
@@ -63,6 +64,19 @@ pub struct App {
     pub layers: Rc<RefCell<layers::LayerState>>,
     pub npc: Rc<RefCell<npc::NpcState>>,
     watcher: Rc<Cell<Option<TaskId>>>,
+    /// The key that opens NPC Slot Unequip directly, as bound (for the menu text).
+    npc_key: Rc<String>,
+}
+
+/// `npc_menu`'s default. Not a bare F key: the launcher hands out F5-F12 as other mods' menus.
+const NPC_MENU_KEY: &str = "Shift+F8";
+
+/// A `[keys]` entry as text for the player: the default when unset, else its first key, or
+/// `None` when unbound.
+fn key_label(raw: Option<&str>, default: &str) -> Option<String> {
+    let v = raw.map(str::trim).unwrap_or(default);
+    let first = v.split(',').next().unwrap_or("").trim();
+    (!first.is_empty() && !first.eq_ignore_ascii_case("none")).then(|| first.to_string())
 }
 
 impl App {
@@ -74,6 +88,7 @@ impl App {
             npc: Rc::new(RefCell::new(npc::NpcState::new(Rc::clone(&core)))),
             core,
             watcher: Rc::new(Cell::new(None)),
+            npc_key: Rc::new(String::from(NPC_MENU_KEY)),
         }
     }
 
@@ -241,7 +256,7 @@ enum Start {
 }
 
 /// The Outfit Tools menu: a root page with one section per part. Several keys open it, each at
-/// its own section (F7: the root; F8: NPC Slot Unequip; an unbound key: Outfit Layers).
+/// its own section (F7: the root; Shift+F8: NPC Slot Unequip; an unbound key: Outfit Layers).
 struct OutfitToolsMenu {
     app: App,
     start: Start,
@@ -255,9 +270,14 @@ fn root_rows(app: &App) -> Vec<Row> {
         Row::submenu("Outfit Layers").detail(app.layers.borrow().status()).description(
             "Free layering: jackets over dresses, socks with slippers, multi-tops, hats with masks, stacked gear. Pin a base, browse pieces, undo."
         ),
-        Row::submenu("NPC Slot Unequip").detail(app.npc.borrow().status()).description(
-            "Take chosen clothing slots off nearby NPCs (and optionally you), with Revert All. Also on F8."
-        ),
+        Row::submenu("NPC Slot Unequip").detail(app.npc.borrow().status()).description(if app.npc_key.is_empty() {
+            String::from("Take chosen clothing slots off nearby NPCs (and optionally you), with Revert All.")
+        } else {
+            format!(
+                "Take chosen clothing slots off nearby NPCs (and optionally you), with Revert All. Also on {}.",
+                app.npc_key
+            )
+        }),
     ]
 }
 
@@ -343,9 +363,10 @@ impl MenuHandler for OutfitToolsMenu {
 
 fn register(m: &mut Mod) {
     m.author("VIper").description(
-        "Outfit Tools: lock your outfit or single slots against forced clothing changes (with per-character presets), layer clothes freely, and unequip clothing slots on nearby NPCs. One menu on F7; NPC Slot Unequip also on F8.",
+        "Outfit Tools: lock your outfit or single slots against forced clothing changes (with per-character presets), layer clothes freely, and unequip clothing slots on nearby NPCs. One menu on F7; NPC Slot Unequip also on Shift+F8.",
     );
-    let app = App::new();
+    let mut app = App::new();
+    app.npc_key = Rc::new(key_label(m.key_setting("npc_menu"), NPC_MENU_KEY).unwrap_or_default());
     let start_app = app.clone();
     m.on_start(move |g| {
         let app = start_app.clone();
@@ -377,7 +398,7 @@ fn register(m: &mut Mod) {
     );
     m.named_menu(
         "npc_menu",
-        Key::F8,
+        Chord::new(Key::F8).shift(),
         OutfitToolsMenu {
             app: app.clone(),
             start: Start::Npc,

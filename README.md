@@ -10,7 +10,7 @@ Enabled switch:
 - **Outfit Layers**: free layering. Wear jackets over dresses, socks with slippers, several tops,
   hats with masks or glasses, and stacked belts, pouches, holsters and gear. Pin a base outfit and
   merge the next piece onto it, browse loaded pieces and layer them on top, undo up to 16 steps.
-- **NPC Slot Unequip** (also on **F8**): take chosen clothing slots off nearby NPCs, and optionally
+- **NPC Slot Unequip** (also on **Shift+F8**): take chosen clothing slots off nearby NPCs, and optionally
   yourself, with Revert All and Auto-Load.
 
 Outfit Tools replaces the separate Outfit Lock, Better Outfit Layers and NPC Slot Unequip mods. On
@@ -24,7 +24,7 @@ in the VIper launcher (its store id is still `outfit-lock`).
 | Key | Opens |
 | --- | --- |
 | F7 (`menu`) | the Outfit Tools menu |
-| F8 (`npc_menu`) | the NPC Slot Unequip page |
+| Shift+F8 (`npc_menu`) | the NPC Slot Unequip page |
 | unbound (`layers_menu`) | the Outfit Layers page |
 
 Rebind them in the launcher's Key Bindings tab.
