@@ -1,0 +1,7 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "outfit-lock"
+dll = "viper_outfit_lock.dll"
+name = "Outfit Lock"
+description = "Lock your full outfit or individual clothing slots against forced GTA VI swaps, with per-character (Jason / Lucia) Home/Workout/Outside presets, event override toggles (shower/scuba/cutscenes), Clothing Only mode, full NPC clothing set streaming, optional Clear Heat on Outfit Change toggle, and live body/genital hair & earrings/piercings kept across every restore & preset."
+license = "GPL-3.0-or-later"
+abi = 2
