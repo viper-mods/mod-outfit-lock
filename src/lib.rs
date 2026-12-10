@@ -4,7 +4,7 @@
 //!   per-character Home / Workout / Outside presets ([`lock`]).
 //! - **Outfit Layers** (formerly Better Outfit Layers): free layering, base layer pinning, a piece
 //!   browser and undo ([`layers`]).
-//! - **NPC Slot Unequip**: take chosen clothing slots off nearby NPCs ([`npc`]); **Shift+F8**
+//! - **NPC Slot Unequip**: take chosen clothing slots off nearby NPCs ([`npc`]); **Numpad5**
 //!   (`npc_menu`) opens it directly.
 //!
 //! Each part has its own Enabled switch. On first start the settings of the separate Better Outfit
@@ -68,15 +68,34 @@ pub struct App {
     npc_key: Rc<String>,
 }
 
-/// `npc_menu`'s default. Not a bare F key: the launcher hands out F5-F12 as other mods' menus.
-const NPC_MENU_KEY: &str = "Shift+F8";
+/// `npc_menu`'s default: number-pad 5. Not a bare F key (the launcher hands out F5-F12 as mods'
+/// menus) and no Ctrl / Shift / Alt chord (Keyboard and Mouse Settings binds Shift to sprint, so
+/// Shift+F8, the default in 0.5.1, also sprinted).
+const NPC_MENU_KEY: &str = "Numpad5";
 
 /// A `[keys]` entry as text for the player: the default when unset, else its first key, or
 /// `None` when unbound.
 fn key_label(raw: Option<&str>, default: &str) -> Option<String> {
     let v = raw.map(str::trim).unwrap_or(default);
     let first = v.split(',').next().unwrap_or("").trim();
-    (!first.is_empty() && !first.eq_ignore_ascii_case("none")).then(|| first.to_string())
+    if first.is_empty() || first.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    // The number pad as the player reads it: `Num 5` for `Numpad5`.
+    let lower = first.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("numpad").or_else(|| lower.strip_prefix("num")) {
+        let sym = match rest {
+            "divide" | "slash" => "/",
+            "multiply" | "star" => "*",
+            "subtract" | "minus" => "-",
+            "add" | "plus" => "+",
+            "decimal" | "dot" => ".",
+            d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => d,
+            _ => return Some(first.to_string()),
+        };
+        return Some(alloc::format!("Num {sym}"));
+    }
+    Some(first.to_string())
 }
 
 impl App {
@@ -88,7 +107,7 @@ impl App {
             npc: Rc::new(RefCell::new(npc::NpcState::new(Rc::clone(&core)))),
             core,
             watcher: Rc::new(Cell::new(None)),
-            npc_key: Rc::new(String::from(NPC_MENU_KEY)),
+            npc_key: Rc::new(key_label(None, NPC_MENU_KEY).unwrap_or_default()),
         }
     }
 
@@ -256,7 +275,7 @@ enum Start {
 }
 
 /// The Outfit Tools menu: a root page with one section per part. Several keys open it, each at
-/// its own section (F7: the root; Shift+F8: NPC Slot Unequip; an unbound key: Outfit Layers).
+/// its own section (F7: the root; Num 5: NPC Slot Unequip; an unbound key: Outfit Layers).
 struct OutfitToolsMenu {
     app: App,
     start: Start,
@@ -363,7 +382,7 @@ impl MenuHandler for OutfitToolsMenu {
 
 fn register(m: &mut Mod) {
     m.author("VIper").description(
-        "Outfit Tools: lock your outfit or single slots against forced clothing changes (with per-character presets), layer clothes freely, and unequip clothing slots on nearby NPCs. One menu on F7; NPC Slot Unequip also on Shift+F8.",
+        "Outfit Tools: lock your outfit or single slots against forced clothing changes (with per-character presets), layer clothes freely, and unequip clothing slots on nearby NPCs. One menu on F7; NPC Slot Unequip also on Num 5.",
     );
     let mut app = App::new();
     app.npc_key = Rc::new(key_label(m.key_setting("npc_menu"), NPC_MENU_KEY).unwrap_or_default());
@@ -398,7 +417,7 @@ fn register(m: &mut Mod) {
     );
     m.named_menu(
         "npc_menu",
-        Chord::new(Key::F8).shift(),
+        Chord::new(Key::Numpad5),
         OutfitToolsMenu {
             app: app.clone(),
             start: Start::Npc,

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.2
+
+- Built on VIper framework 9d713180: menu text that is too long now shrinks, then ends in "…".
+- New default key for opening NPC Slot Unequip directly: **Num 5** (was Shift+F8). Keyboard and
+  Mouse Settings binds Shift to sprint, so Shift+F8 also sprinted. This mod never wrote that key
+  into the settings file, so a key there (including one carried over from NPC Slot Unequip) is
+  yours and stays. The menu names the key you actually have.
+
 ## v0.5.1
 
 - New default key for opening NPC Slot Unequip directly: Shift+F8 (was F8), so it no longer
