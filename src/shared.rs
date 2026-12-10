@@ -1,0 +1,1104 @@
+//! What every part of Outfit Tools shares: the game's wardrobe catalog (which kind each clothing
+//! piece is, read once and topped up as pieces stream in), the NPC clothing index, streaming NPC
+//! clothing sets, unlocking story-gated styles, and the one pipeline that puts an outfit on the
+//! player (so two parts never dress the player at the same time).
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use viper::appearance::{Item, Outfit, APPLY_TIMEOUT_MS};
+use viper::{Error, Game, Model, Result, ScriptHandle};
+use viper_rt::command::{self as raw, Args};
+use viper_rt::engine::{self, rd};
+use viper_rt::layout::game as cmd;
+use viper_rt::link::game_addr;
+use viper_rt::sys;
+
+/// How long to wait for NPC clothing sets before dressing the player anyway.
+const SET_LOAD_MS: u64 = 12_000;
+/// How long an applied outfit handle is kept while the game finishes dressing the ped.
+const FREE_MS: u64 = 2_000;
+/// The live catalog is read again for unknown pieces at most this often.
+const RESCAN_MIN_MS: u64 = 1_000;
+
+// --- Persistence -----------------------------------------------------------------------------------
+
+/// The store calls the parts use, so their load/save code can be tested without the game.
+pub trait StateStore {
+    fn get_str(&self, key: &str) -> Option<String>;
+    fn get_bool(&self, key: &str) -> Option<bool>;
+    fn get_i64(&self, key: &str) -> Option<i64>;
+    fn set_str(&mut self, key: &str, value: &str);
+    fn set_bool(&mut self, key: &str, value: bool);
+    fn set_i64(&mut self, key: &str, value: i64);
+    fn remove_key(&mut self, key: &str);
+    /// Keys starting with `prefix` (prefix removed) and their values.
+    fn entries_with_prefix(&self, prefix: &str) -> Vec<(String, String)>;
+}
+
+impl StateStore for viper::Store<'_> {
+    fn get_str(&self, key: &str) -> Option<String> {
+        self.get(key)
+    }
+    fn get_bool(&self, key: &str) -> Option<bool> {
+        viper::Store::get_bool(self, key)
+    }
+    fn get_i64(&self, key: &str) -> Option<i64> {
+        viper::Store::get_i64(self, key)
+    }
+    fn set_str(&mut self, key: &str, value: &str) {
+        let _ = self.set(key, value);
+    }
+    fn set_bool(&mut self, key: &str, value: bool) {
+        let _ = self.set(key, value);
+    }
+    fn set_i64(&mut self, key: &str, value: i64) {
+        let _ = self.set(key, value);
+    }
+    fn remove_key(&mut self, key: &str) {
+        let _ = self.remove(key);
+    }
+    fn entries_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
+        self.with_prefix(prefix)
+    }
+}
+
+/// `hash:variant,hash:variant` (hash in hex), the form every saved outfit uses.
+pub fn encode_items(items: &[Item]) -> String {
+    let mut enc = String::new();
+    for (idx, it) in items.iter().enumerate() {
+        if idx > 0 {
+            enc.push(',');
+        }
+        enc.push_str(&format!("{:08x}:{}", it.hash, it.variant));
+    }
+    enc
+}
+
+/// Reads [`encode_items`] text, skipping bad entries; sorted by hash and variant.
+pub fn decode_items(raw: &str) -> Vec<Item> {
+    let mut items = Vec::new();
+    for tok in raw.split(',') {
+        let mut parts = tok.split(':');
+        let Some(h_s) = parts.next() else { continue };
+        let Some(v_s) = parts.next() else { continue };
+        let Ok(hash) = u32::from_str_radix(h_s.trim(), 16) else { continue };
+        let Ok(variant) = v_s.trim().parse::<u32>() else { continue };
+        items.push(Item { hash, variant });
+    }
+    items.sort_unstable_by_key(|i| (i.hash, i.variant));
+    items
+}
+
+/// The entries of a VIper `store.txt` (a header, then `key<TAB>value` lines with `\\`, `\t`,
+/// `\n` and `\r` escaped). Used to carry over the settings of the mods Outfit Tools replaced.
+pub fn parse_store_text(text: &str) -> Vec<(String, String)> {
+    fn unescape(s: &str) -> Option<String> {
+        let mut out = String::with_capacity(s.len());
+        let mut it = s.chars();
+        while let Some(c) = it.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            out.push(match it.next()? {
+                '\\' => '\\',
+                't' => '\t',
+                'n' => '\n',
+                'r' => '\r',
+                _ => return None,
+            });
+        }
+        Some(out)
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('\t').and_then(|(k, v)| Some((unescape(k)?, unescape(v)?))) else {
+            continue;
+        };
+        if k.is_empty() {
+            continue;
+        }
+        match out.iter_mut().find(|(ek, _)| *ek == k) {
+            Some(e) => e.1 = v,
+            None => out.push((k, v)),
+        }
+    }
+    out
+}
+
+// --- Safe reads of game memory ---------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct SafeMem {
+    lo: usize,
+    hi: usize,
+}
+
+impl SafeMem {
+    fn ok(&mut self, at: usize, len: usize) -> bool {
+        if !(0x1_0000..0x7FFF_FFFE_0000).contains(&at) {
+            return false;
+        }
+        let end = at + len;
+        let mut p = at;
+        while p < end {
+            if !(self.lo..self.hi).contains(&p) {
+                match sys::query(p) {
+                    Some(r) if r.readable() => (self.lo, self.hi) = (r.base, r.base + r.size),
+                    _ => return false,
+                }
+            }
+            if self.hi <= p {
+                return false;
+            }
+            p = self.hi;
+        }
+        true
+    }
+
+    pub fn get<T: Copy>(&mut self, at: usize) -> Option<T> {
+        // SAFETY: range verified committed and readable via VirtualQuery.
+        self.ok(at, core::mem::size_of::<T>()).then(|| unsafe { rd(at) })
+    }
+
+    fn text(&mut self, at: usize) -> Option<String> {
+        let mut s = String::new();
+        for i in 0..96 {
+            match self.get::<u8>(at + i)? {
+                0 => return (!s.is_empty()).then_some(s),
+                c @ 0x20..=0x7e => s.push(c as char),
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
+fn code_is(rva: u32, want: &[u8; 16]) -> bool {
+    SafeMem::default().get::<[u8; 16]>(game_addr(rva)) == Some(*want)
+}
+
+// --- The wardrobe catalog (same verified sites as the Appearance Menu's `catalog.rs`) -----------
+
+const NAMES_GLOBAL: u32 = 0x099F_ED10;
+const PIECES_GLOBAL: u32 = 0x0AB5_66C0;
+const PIECES_SITE: u32 = 0x041A_8CA2;
+const PIECES_SITE_BYTES: [u8; 7] = [0x48, 0x8b, 0x0d, 0x67, 0x60, 0x85, 0x05];
+const PIECE_SIZE: usize = 0x58;
+const PIECE_PARENT: usize = 0x04;
+const PIECE_VARIANT_COUNT: usize = 0x0C;
+const PIECE_VARIANTS: usize = 0x10;
+const PIECE_KIND: usize = 0x18;
+const VARIANT_SIZE: usize = 0xB8;
+const PROPS_OFF: usize = 0x30;
+const PROP_COUNT_OFF: usize = 0x38;
+const PROP_DEFAULT: u32 = 0x1C65_C1AA;
+const USUAL_VARIANT: u32 = 0x44E2_1C90;
+const TEMPLATES: [u32; 2] = [0x8D68_149D, 0xDC0F_0754];
+
+// The KINDS table flags body/skin/head kinds (`KIND_KEPT != 0`): never clothing.
+const KINDS_GLOBAL: u32 = 0x0AB5_67F8;
+const KINDS_SITE_COUNT: u32 = 0x011D_6061;
+const KINDS_SITE_COUNT_BYTES: [u8; 7] = [0x0f, 0xb7, 0x15, 0x98, 0x07, 0x98, 0x09];
+const KINDS_SITE_LIST: u32 = 0x011D_606D;
+const KINDS_SITE_LIST_BYTES: [u8; 7] = [0x4c, 0x8b, 0x05, 0x84, 0x07, 0x98, 0x09];
+const KIND_SIZE: usize = 40;
+const KIND_KEPT: usize = 0x20;
+
+/// Every piece of the live catalog: hash -> record address.
+fn read_pieces_table(m: &mut SafeMem) -> Option<BTreeMap<u32, usize>> {
+    let site = m.get::<[u8; 7]>(game_addr(PIECES_SITE))?;
+    if site != PIECES_SITE_BYTES {
+        return None;
+    }
+    let t = m.get::<usize>(game_addr(PIECES_GLOBAL))?;
+    if m.get::<u8>(t + 0x28) != Some(1) {
+        return None;
+    }
+    let records = m.get::<usize>(t + 0x10)?;
+    let raw_n = m.get::<u32>(t + 0x18)?;
+    let groups = m.get::<usize>(t + 0x20)?;
+    let n = (raw_n & 0x0FFF_FFFF) as usize;
+    if !n.is_power_of_two() || n > 0x1_0000 {
+        return None;
+    }
+
+    let mut recs: BTreeMap<u32, usize> = BTreeMap::new();
+    for g in 0..n {
+        let base = groups + g * 0xD0;
+        let Some(ctrl) = m.get::<[u8; 16]>(base) else { break };
+        for (i, c) in ctrl.iter().enumerate() {
+            if *c >= 0x80 {
+                continue;
+            }
+            let Some([hash, index]) = m.get::<[u32; 2]>(base + 0x10 + 12 * i) else {
+                continue;
+            };
+            let rec = records + index as usize * PIECE_SIZE;
+            if (index as usize) < n * 16 && m.get::<u32>(rec) == Some(hash) {
+                recs.insert(hash, rec);
+            }
+        }
+    }
+    Some(recs)
+}
+
+/// The piece's kind, inherited from its parents if it has none of its own (0: none found).
+fn resolve_kind(m: &mut SafeMem, recs: &BTreeMap<u32, usize>, rec: usize) -> u32 {
+    let mut at = Some(rec);
+    for _ in 0..8 {
+        let Some(r) = at else { break };
+        if let Some(k) = m.get::<u32>(r + PIECE_KIND) {
+            if k != 0 {
+                return k;
+            }
+        }
+        at = m
+            .get::<u32>(r + PIECE_PARENT)
+            .filter(|h| *h != 0)
+            .and_then(|h| recs.get(&h).copied());
+    }
+    0
+}
+
+fn resolve_default_variant(m: &mut SafeMem, recs: &BTreeMap<u32, usize>, rec: usize) -> Option<u32> {
+    let mut all: Vec<u32> = Vec::new();
+    let mut default = None;
+    let mut at = Some(rec);
+    for _ in 0..8 {
+        let Some(r) = at else { break };
+        let n = m.get::<u32>(r + PIECE_VARIANT_COUNT).unwrap_or(0) as usize;
+        let p = m.get::<usize>(r + PIECE_VARIANTS).unwrap_or(0);
+        if n <= 256 && p != 0 {
+            for i in 0..n {
+                match m.get::<u32>(p + i * VARIANT_SIZE) {
+                    Some(v) if v != 0 && !all.contains(&v) => all.push(v),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+        let props = m.get::<usize>(r + PROPS_OFF).unwrap_or(0);
+        let np = m.get::<u16>(r + PROP_COUNT_OFF).unwrap_or(0) as usize;
+        if default.is_none() && np <= 64 && props != 0 {
+            for i in 0..np {
+                let q = props + i * 24;
+                if m.get::<u32>(q) == Some(PROP_DEFAULT) && m.get::<u32>(q + 12).unwrap_or(0) != 0 {
+                    default = m.get::<usize>(q + 16).and_then(|v| m.get::<u32>(v));
+                }
+            }
+        }
+        at = m
+            .get::<u32>(r + PIECE_PARENT)
+            .filter(|h| *h != 0)
+            .and_then(|h| recs.get(&h).copied());
+    }
+    if all.is_empty() {
+        return None;
+    }
+    default
+        .filter(|d| all.contains(d))
+        .or_else(|| all.contains(&USUAL_VARIANT).then_some(USUAL_VARIANT))
+        .or_else(|| all.first().copied())
+}
+
+fn name_hash(s: &str) -> u32 {
+    let mut h = 0u32;
+    for b in s.bytes() {
+        let c = match b {
+            b'A'..=b'Z' => b + 32,
+            b'\\' => b'/',
+            c => c,
+        };
+        h = h.wrapping_add(c as u32).wrapping_mul(0x401);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_mul(9);
+    (h ^ (h >> 11)).wrapping_mul(0x8001)
+}
+
+fn read_names_for(m: &mut SafeMem, wanted_hashes: &BTreeSet<u32>) -> BTreeMap<u32, String> {
+    let mut out = BTreeMap::new();
+    if wanted_hashes.is_empty() {
+        return out;
+    }
+    let Some(dict) = m.get::<usize>(game_addr(NAMES_GLOBAL)) else {
+        return out;
+    };
+    let n = (m.get::<u32>(dict + 0x10).unwrap_or(0) & 0x0FFF_FFFF) as usize;
+    let groups = m.get::<usize>(dict + 0x18).unwrap_or(0);
+    if !n.is_power_of_two() || n > 0x10_0000 || groups == 0 {
+        return out;
+    }
+    for g in 0..n {
+        let base = groups + g * 0x110;
+        let Some(ctrl) = m.get::<[u8; 16]>(base) else { break };
+        for (i, c) in ctrl.iter().enumerate() {
+            if *c >= 0x80 {
+                continue;
+            }
+            let slot = base + 0x10 + 16 * i;
+            let Some(hash) = m.get::<u32>(slot) else { continue };
+            if !wanted_hashes.contains(&hash) || out.contains_key(&hash) {
+                continue;
+            }
+            let Some(p) = m.get::<usize>(slot + 8) else { continue };
+            if let Some(s) = m.text(p).filter(|s| name_hash(s) == hash) {
+                out.insert(hash, s);
+            }
+        }
+    }
+    out
+}
+
+fn prettify_piece_name(raw: &str) -> String {
+    let s = raw.strip_prefix("GARMENT_").unwrap_or(raw);
+    let s = s.strip_prefix("S01_").unwrap_or(s);
+    let mut out = String::new();
+    for (idx, word) in s.split('_').filter(|w| !w.is_empty()).enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            for c in first.to_uppercase() {
+                out.push(c);
+            }
+            for c in chars {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        String::from(raw)
+    } else {
+        out
+    }
+}
+
+/// A loaded piece the player can put on, for a browse list.
+#[derive(Clone, Debug)]
+pub struct CatalogPiece {
+    pub hash: u32,
+    pub default_variant: u32,
+    pub label: String,
+}
+
+/// The loaded pieces whose kind `want` accepts, with names and default variants, sorted by name.
+pub fn browse_pieces(want: impl Fn(u32) -> bool) -> Vec<CatalogPiece> {
+    let mut m = SafeMem::default();
+    let Some(recs) = read_pieces_table(&mut m) else {
+        return Vec::new();
+    };
+    let mut matching: Vec<(u32, u32)> = Vec::new();
+    let mut wanted_names = BTreeSet::new();
+    for (&hash, &rec) in &recs {
+        if TEMPLATES.contains(&hash) {
+            continue;
+        }
+        if !want(resolve_kind(&mut m, &recs, rec)) {
+            continue;
+        }
+        let Some(var) = resolve_default_variant(&mut m, &recs, rec) else {
+            continue;
+        };
+        matching.push((hash, var));
+        wanted_names.insert(hash);
+    }
+    let names = read_names_for(&mut m, &wanted_names);
+    let mut items: Vec<CatalogPiece> = Vec::with_capacity(matching.len());
+    for (hash, default_variant) in matching {
+        let label = match names.get(&hash) {
+            Some(raw) if raw.contains("PARACHUTE") || raw.starts_with("GARMENT_PHONE") => continue,
+            Some(raw) => prettify_piece_name(raw),
+            None => format!("Piece {:08X}", hash),
+        };
+        items.push(CatalogPiece {
+            hash,
+            default_variant,
+            label,
+        });
+    }
+    items.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.hash.cmp(&b.hash)));
+    items
+}
+
+fn load_kind_flags(m: &mut SafeMem) -> Option<BTreeMap<u32, bool>> {
+    if m.get::<[u8; 7]>(game_addr(KINDS_SITE_COUNT)) != Some(KINDS_SITE_COUNT_BYTES)
+        || m.get::<[u8; 7]>(game_addr(KINDS_SITE_LIST)) != Some(KINDS_SITE_LIST_BYTES)
+    {
+        return None;
+    }
+    let list: usize = m.get(game_addr(KINDS_GLOBAL))?;
+    let n = m.get::<u16>(game_addr(KINDS_GLOBAL) + 8)? as usize;
+    if n == 0 || n > 0x4000 {
+        return None;
+    }
+    let mut kept = BTreeMap::new();
+    for i in 0..n {
+        let Some(k) = m.get::<u32>(list + i * KIND_SIZE) else { break };
+        let Some(flag) = m.get::<u8>(list + i * KIND_SIZE + KIND_KEPT) else {
+            break;
+        };
+        kept.insert(k, flag != 0);
+    }
+    (!kept.is_empty()).then_some(kept)
+}
+
+// --- The NPC clothing index (viper-npc-index) -------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NpcSource {
+    pub model: Model,
+    pub set: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NpcPiece {
+    pub hash: u32,
+    pub source: u16,
+    pub kind: u32,
+    pub body: bool,
+}
+
+/// Which NPC model and clothing set each NPC-only piece comes from, and its kind.
+#[derive(Default)]
+pub struct NpcCache {
+    pub sources: Vec<NpcSource>,
+    pub pieces: Vec<NpcPiece>,
+}
+
+impl NpcCache {
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        struct Bytes<'a>(&'a [u8]);
+        impl Bytes<'_> {
+            fn take(&mut self, n: usize) -> Option<u64> {
+                let b = self.0.get(..n)?;
+                self.0 = &self.0[n..];
+                Some(b.iter().rev().fold(0u64, |v, &x| (v << 8) | u64::from(x)))
+            }
+            fn u32(&mut self) -> Option<u32> {
+                Some(self.take(4)? as u32)
+            }
+            fn skip(&mut self, n: usize) -> Option<()> {
+                self.0 = self.0.get(n..)?;
+                Some(())
+            }
+        }
+        let mut b = Bytes(raw.strip_prefix(b"NPC2")?);
+        let sources_n = b.u32()? as usize;
+        let kinds_n = b.u32()? as usize;
+        let styles_n = b.u32()? as usize;
+        let looks_n = b.u32()? as usize;
+        let pieces_n = b.u32()? as usize;
+        let width = b.u32()? as usize;
+
+        let mut sources = Vec::with_capacity(sources_n);
+        for _ in 0..sources_n {
+            let model = Model::from_hash(b.take(8)?);
+            let set = b.u32()?;
+            sources.push(NpcSource { model, set });
+        }
+        let mut kinds = Vec::with_capacity(kinds_n);
+        for _ in 0..kinds_n {
+            kinds.push(b.u32()?);
+        }
+        b.skip(styles_n.checked_mul(4)?)?;
+        b.skip(looks_n.checked_mul(4)?)?;
+
+        let mut pieces = Vec::with_capacity(pieces_n);
+        for _ in 0..pieces_n {
+            let hash = b.u32()?;
+            let from = b.take(2)? as u16;
+            let kind_idx = b.take(2)? as usize;
+            let body = b.take(1)? == 1;
+            let nv = b.take(2)? as usize;
+            b.skip(nv.checked_mul(width)?)?;
+            let nl = b.take(1)? as usize;
+            b.skip(nl.checked_mul(2)?)?;
+            let kind = *kinds.get(kind_idx)?;
+            if (from as usize) < sources.len() {
+                pieces.push(NpcPiece {
+                    hash,
+                    source: from,
+                    kind,
+                    body,
+                });
+            }
+        }
+        pieces.sort_unstable_by_key(|p| p.hash);
+        pieces.dedup_by_key(|p| p.hash);
+        Some(Self { sources, pieces })
+    }
+
+    pub fn find(&self, hash: u32) -> Option<NpcPiece> {
+        self.pieces.binary_search_by_key(&hash, |p| p.hash).ok().map(|i| self.pieces[i])
+    }
+
+    pub fn source_of(&self, hash: u32) -> Option<(usize, NpcSource)> {
+        let p = self.find(hash)?;
+        let idx = p.source as usize;
+        self.sources.get(idx).copied().map(|s| (idx, s))
+    }
+}
+
+/// The piece kinds Outfit Tools knows: one scan of the live catalog, the NPC index for NPC-only
+/// pieces, and a new scan (at most every [`RESCAN_MIN_MS`]) when an unknown piece turns up.
+#[derive(Default)]
+pub struct Catalog {
+    /// Piece hash -> kind hash (0: the piece has no kind).
+    kinds: BTreeMap<u32, u32>,
+    /// The first scan ran.
+    scanned: bool,
+    last_scan_ms: u64,
+    npc: Option<NpcCache>,
+    /// The KINDS table's body/skin flags (`None` until read; `Some(None)`: unreadable).
+    kind_flags: Option<Option<BTreeMap<u32, bool>>>,
+}
+
+impl Catalog {
+    pub fn npc(&mut self) -> &NpcCache {
+        self.npc.get_or_insert_with(|| {
+            let cache = NpcCache::parse(viper_npc_index::NPC_CACHE).unwrap_or_default();
+            viper::log!(
+                "outfit-tools: loaded the NPC clothing index ({} pieces across {} sets)",
+                cache.pieces.len(),
+                cache.sources.len()
+            );
+            cache
+        })
+    }
+
+    /// Reads the live catalog; adds the pieces not known yet. Returns whether it was readable.
+    pub fn rescan(&mut self, now: u64) -> bool {
+        self.scanned = true;
+        self.last_scan_ms = now;
+        let mut m = SafeMem::default();
+        let Some(recs) = read_pieces_table(&mut m) else {
+            return false;
+        };
+        for (&hash, &rec) in &recs {
+            self.kinds.entry(hash).or_insert_with(|| resolve_kind(&mut m, &recs, rec));
+        }
+        true
+    }
+
+    fn ensure(&mut self, now: u64) {
+        if !self.scanned {
+            self.rescan(now);
+            viper::log!("outfit-tools: indexed {} wardrobe pieces", self.kinds.len());
+        }
+    }
+
+    /// Makes sure every hash is classified: from the scan, else the NPC index, else a new scan.
+    pub fn know(&mut self, hashes: impl IntoIterator<Item = u32>, now: u64) {
+        self.ensure(now);
+        let mut missing = false;
+        for h in hashes {
+            if self.kinds.contains_key(&h) {
+                continue;
+            }
+            match self.npc().find(h) {
+                Some(p) => {
+                    self.kinds.insert(h, p.kind);
+                }
+                None => missing = true,
+            }
+        }
+        if missing && now.saturating_sub(self.last_scan_ms) >= RESCAN_MIN_MS {
+            self.rescan(now);
+        }
+    }
+
+    pub fn know_items(&mut self, items: &[Item], now: u64) {
+        self.know(items.iter().map(|i| i.hash), now);
+    }
+
+    /// The kind of a known piece (0: it has none); `None` if the piece is unknown.
+    pub fn kind(&self, hash: u32) -> Option<u32> {
+        self.kinds.get(&hash).copied()
+    }
+
+    /// How many pieces are classified.
+    pub fn len(&self) -> usize {
+        self.kinds.len()
+    }
+
+    /// Every classified piece and its kind.
+    pub fn entries(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.kinds.iter().map(|(&h, &k)| (h, k))
+    }
+
+    /// Whether the game marks `kind` as body/skin (never clothing); `None` if unknown.
+    pub fn kind_is_body(&mut self, kind: u32) -> Option<bool> {
+        if self.kind_flags.is_none() {
+            let mut m = SafeMem::default();
+            self.kind_flags = Some(load_kind_flags(&mut m));
+        }
+        self.kind_flags.as_ref()?.as_ref()?.get(&kind).copied()
+    }
+
+    #[cfg(test)]
+    pub fn with_kinds(kinds: &[(u32, u32)]) -> Self {
+        Self {
+            kinds: kinds.iter().copied().collect(),
+            scanned: true,
+            npc: Some(NpcCache::default()),
+            ..Self::default()
+        }
+    }
+}
+
+// --- NPC clothing sets (same verified sites as the Appearance Menu's `sets.rs`) --------------------
+
+const SET_LIST_OF: (u32, [u8; 16]) = (
+    0x00FB_4C70,
+    [
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x3d, 0xc2, 0x49, 0x8f, 0x06, 0x48, 0x85,
+    ],
+);
+const SET_KEY_OF: (u32, [u8; 16]) = (
+    0x0075_E940,
+    [
+        0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xff, 0x44,
+    ],
+);
+const SET_REQUEST: (u32, [u8; 16]) = (
+    0x007A_0F90,
+    [
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38,
+    ],
+);
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct SetKey([u32; 4]);
+
+fn sets_supported() -> bool {
+    [SET_LIST_OF, SET_KEY_OF, SET_REQUEST].iter().all(|(rva, want)| code_is(*rva, want))
+}
+
+fn sets_start(s: NpcSource) -> Option<u16> {
+    if !sets_supported() {
+        return None;
+    }
+    let id = engine::lookup_model(s.model.hash())?.id;
+    let mut key = SetKey::default();
+    // SAFETY: first bytes verified; fills 12-byte key in stack buffer.
+    let key_fn: extern "C" fn(*mut SetKey, u32, u32) -> usize = unsafe { core::mem::transmute(game_addr(SET_KEY_OF.0)) };
+    key_fn(&mut key, id, s.set);
+    if key.0[0] == 0 {
+        return None;
+    }
+    #[repr(C, align(16))]
+    struct Zero([u8; 16]);
+    type ReqFn = extern "C" fn(*mut u16, *const u32, *const SetKey, *const u32, u8, u8, u8, *const Zero);
+    // SAFETY: first bytes verified; requests model + clothing set.
+    let req_fn: ReqFn = unsafe { core::mem::transmute(game_addr(SET_REQUEST.0)) };
+    let (mut word, zero, extra) = (0u16, 0u32, Zero([0; 16]));
+    req_fn(&mut word, &id, &key, &zero, cmd::model_request::FLAGS_SCRIPT, 1, 1, &extra);
+    (word & cmd::model_request::INDEX_MASK != 0).then_some(word)
+}
+
+fn sets_ready(word: u16) -> bool {
+    engine::model_request_loaded(word)
+}
+
+fn sets_stop(word: u16) {
+    engine::release_model_request(word);
+}
+
+fn pieces_listed(hashes: &[u32]) -> bool {
+    if hashes.is_empty() {
+        return true;
+    }
+    let mut m = SafeMem::default();
+    read_pieces_table(&mut m).is_some_and(|t| hashes.iter().all(|h| t.contains_key(h)))
+}
+
+// --- Story/mission-gated style unlock (same verified sites as the Appearance Menu's `fast.rs`) ----
+
+const HAS_STYLE: (u32, [u8; 16]) = (
+    0x03E4_7940,
+    [
+        0x56, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x89, 0xc6, 0x89, 0xcb, 0xe8, 0x60, 0xe6, 0x21, 0xfc,
+    ],
+);
+const NEEDS: (u32, [u8; 16]) = (
+    0x03E4_9960,
+    [
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x89, 0xd6, 0x89, 0xca, 0x44, 0x89, 0xc3, 0x44, 0x89,
+    ],
+);
+const NEEDED_ID: usize = 8;
+const ALLOW: (u32, [u8; 16]) = (
+    0x0277_6A40,
+    [
+        0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x05, 0x8e, 0x2a,
+    ],
+);
+const ENTER: (u32, [u8; 16]) = (
+    0x0000_4B40,
+    [
+        0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x69, 0x1c, 0x48,
+    ],
+);
+const LEAVE: (u32, [u8; 16]) = (
+    0x04D9_DAB0,
+    [
+        0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a, 0x49, 0xb8, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff,
+    ],
+);
+
+fn allow_supported() -> bool {
+    [HAS_STYLE, NEEDS, ALLOW, ENTER, LEAVE]
+        .iter()
+        .all(|(rva, want)| code_is(*rva, want))
+}
+
+fn allow_item(i: Item) {
+    // SAFETY: first bytes of all five functions were verified; runs in VIper hook under OUTFIT_LOCK.
+    unsafe {
+        let has_style: extern "C" fn(u32, u32, u32) -> bool = core::mem::transmute(game_addr(HAS_STYLE.0));
+        if !has_style(0, i.hash, i.variant) {
+            return;
+        }
+        let needs: extern "C" fn(u32, u32, u32) -> usize = core::mem::transmute(game_addr(NEEDS.0));
+        let allow: extern "C" fn(u64) = core::mem::transmute(game_addr(ALLOW.0));
+        let enter: extern "C" fn(usize) = core::mem::transmute(game_addr(ENTER.0));
+        let leave: extern "C" fn(usize) = core::mem::transmute(game_addr(LEAVE.0));
+        let lock = game_addr(cmd::OUTFIT_LOCK);
+        enter(lock);
+        let tag = needs(i.hash, i.variant, 0);
+        let id = if tag == 0 {
+            0
+        } else {
+            (tag as *const u8).add(NEEDED_ID).cast::<u64>().read_unaligned()
+        };
+        if id != 0 {
+            allow(id);
+        }
+        leave(lock);
+    }
+}
+
+fn outfit_request_id(o: Outfit) -> [u64; 2] {
+    let mut a = Args::new();
+    a.u32(o.handle());
+    // SAFETY: (u32 outfit) -> 12-byte request id in two slots.
+    let r = unsafe { raw::call(&cmd::OUTFIT_REQUEST_ID, &a, 2) };
+    [r.0[0], r.0[1] & 0xFFFF_FFFF]
+}
+
+fn outfit_is_loaded(o: Outfit) -> bool {
+    let id = outfit_request_id(o);
+    let mut a = Args::new();
+    a.u64(id[0]).u64(id[1]);
+    // SAFETY: (12-byte request id in two slots) -> bool.
+    unsafe { raw::call(&cmd::OUTFIT_REQUEST_IS_LOADED, &a, 1) }.bool()
+}
+
+fn apply_outfit_request(o: Outfit, ped: ScriptHandle) -> bool {
+    let id = outfit_request_id(o);
+    let mut a = Args::new();
+    a.handle(ped).u64(id[0]).u64(id[1]).bool(false);
+    // SAFETY: (Handle ped, 12-byte request id in two slots, bool) -> bool.
+    unsafe { raw::call(&cmd::PED_APPLY_OUTFIT_REQUEST, &a, 1) }.bool()
+}
+
+// --- Core state and dressing the player --------------------------------------------------------------
+
+/// Who asked to keep NPC clothing sets loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Keeper {
+    Lock,
+    Layers,
+}
+
+/// Called once an apply finished: the items the game accepted, or why it failed.
+pub type Done = Box<dyn FnOnce(&Game<'_>, Result<Vec<Item>>)>;
+
+#[derive(Default)]
+pub struct Core {
+    pub catalog: Catalog,
+    /// The scheduler's clock at the last tick or menu event (no clock calls in tests).
+    pub now: u64,
+    held_sets: BTreeMap<usize, u16>,
+    keep: BTreeMap<Keeper, Vec<Item>>,
+    applying: bool,
+    apply_gen: u64,
+    /// The last apply that finished (any part); lets a watcher take the result as its new baseline.
+    pub done_gen: u64,
+}
+
+impl Core {
+    pub fn applying(&self) -> bool {
+        self.applying
+    }
+
+    /// Makes sure `items` are classified (see [`Catalog::know`]).
+    pub fn know_items(&mut self, items: &[Item]) {
+        let now = self.now;
+        self.catalog.know_items(items, now);
+    }
+
+    /// The outfit a part wants kept dressable: NPC sets its pieces need stay loaded.
+    pub fn set_keep(&mut self, who: Keeper, items: &[Item]) {
+        if self.keep.get(&who).map(|v| v.as_slice()) != Some(items) {
+            self.keep.insert(who, items.to_vec());
+        }
+    }
+
+    /// Requests the NPC sets `items` need; returns the requests still loading and the NPC pieces.
+    fn hold_sets_for(&mut self, items: &[Item]) -> (Vec<u16>, Vec<u32>) {
+        let mut sources: BTreeMap<usize, NpcSource> = BTreeMap::new();
+        let mut npc_hashes = Vec::new();
+        let cache = self.catalog.npc();
+        for item in items {
+            if let Some((idx, src)) = cache.source_of(item.hash) {
+                sources.insert(idx, src);
+                npc_hashes.push(item.hash);
+            }
+        }
+        let mut wait = Vec::new();
+        for (idx, src) in sources {
+            let word = match self.held_sets.entry(idx) {
+                alloc::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                alloc::collections::btree_map::Entry::Vacant(e) => match sets_start(src) {
+                    Some(word) => *e.insert(word),
+                    None => {
+                        viper::log!("outfit-tools: failed to request NPC set {idx} ({:08X})", src.set);
+                        continue;
+                    }
+                },
+            };
+            if !sets_ready(word) {
+                wait.push(word);
+            }
+        }
+        npc_hashes.sort_unstable();
+        npc_hashes.dedup();
+        (wait, npc_hashes)
+    }
+
+    /// Releases the NPC sets no kept outfit needs.
+    pub fn release_unused_sets(&mut self) {
+        let mut keep: BTreeSet<usize> = BTreeSet::new();
+        let cache = self.catalog.npc();
+        for items in self.keep.values() {
+            for item in items {
+                if let Some((idx, _)) = cache.source_of(item.hash) {
+                    keep.insert(idx);
+                }
+            }
+        }
+        self.held_sets.retain(|idx, word| {
+            let kept = keep.contains(idx);
+            if !kept {
+                sets_stop(*word);
+            }
+            kept
+        });
+    }
+
+    pub fn release_all_sets(&mut self) {
+        for (_, word) in core::mem::take(&mut self.held_sets) {
+            sets_stop(word);
+        }
+    }
+
+    /// Ends apply `gen`; false if a newer one replaced it.
+    fn finish(&mut self, gen: u64) -> bool {
+        if self.apply_gen != gen {
+            return false;
+        }
+        self.applying = false;
+        self.done_gen = gen;
+        true
+    }
+}
+
+fn finish(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, done: Done, res: Result<Vec<Item>>) {
+    let current = core.borrow_mut().finish(gen);
+    if current {
+        done(g, res);
+    }
+}
+
+/// Puts `items` on the player: streams the NPC sets they need, unlocks story-gated styles, then
+/// applies them as one outfit. Does nothing (and never calls `done`) while another apply runs.
+pub fn apply(g: &Game<'_>, core: &Rc<RefCell<Core>>, items: Vec<Item>, done: Done) -> Result<()> {
+    if items.is_empty() {
+        return Err(Error::InvalidArgument("the outfit is empty"));
+    }
+    let (gen, wait, npc_hashes) = {
+        let mut c = core.borrow_mut();
+        if c.applying {
+            return Ok(());
+        }
+        c.applying = true;
+        c.apply_gen = c.apply_gen.wrapping_add(1);
+        let gen = c.apply_gen;
+        let (wait, npc_hashes) = c.hold_sets_for(&items);
+        (gen, wait, npc_hashes)
+    };
+
+    if wait.is_empty() && pieces_listed(&npc_hashes) {
+        return stream(g, core, gen, items, done);
+    }
+
+    viper::log!(
+        "outfit-tools: streaming {} NPC set(s) for {} piece(s) first",
+        wait.len(),
+        npc_hashes.len()
+    );
+    let core_wait = Rc::clone(core);
+    let all_ready = move |_: &Game<'_>| wait.iter().all(|w| sets_ready(*w)) && pieces_listed(&npc_hashes);
+    g.when(SET_LOAD_MS, all_ready, move |g, loaded| {
+        if core_wait.borrow().apply_gen != gen {
+            return Ok(());
+        }
+        if !loaded {
+            viper::log!("outfit-tools: not all NPC sets loaded in time; dressing anyway");
+        }
+        let _ = stream(g, &core_wait, gen, items, done);
+        Ok(())
+    });
+    Ok(())
+}
+
+fn stream(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, items: Vec<Item>, done: Done) -> Result<()> {
+    let ped_handle = match g.player().and_then(|me| me.entity().handle()) {
+        Ok(h) => h,
+        Err(e) => {
+            finish(g, core, gen, done, Err(e));
+            return Err(e);
+        }
+    };
+    if allow_supported() {
+        for &item in &items {
+            allow_item(item);
+        }
+    }
+    let outfit = match Outfit::new(g) {
+        Ok(o) => o,
+        Err(e) => {
+            finish(g, core, gen, done, Err(e));
+            return Err(e);
+        }
+    };
+    let mut accepted: Vec<Item> = Vec::with_capacity(items.len());
+    for &item in &items {
+        if outfit.add(g, item).is_ok() {
+            accepted.push(item);
+        } else {
+            viper::log!("outfit-tools: refused piece {:08X} variant {:08X}", item.hash, item.variant);
+        }
+    }
+    // SAFETY: inside VIper's hook, with an outfit handle we own.
+    if accepted.is_empty() || !unsafe { engine::outfit_request(outfit.handle()) } {
+        outfit.release(g);
+        let err = Error::Refused("the game won't stream the outfit");
+        finish(g, core, gen, done, Err(err));
+        return Err(err);
+    }
+
+    let core_done = Rc::clone(core);
+    g.when(
+        APPLY_TIMEOUT_MS,
+        move |_| outfit_is_loaded(outfit),
+        move |g, loaded| {
+            if core_done.borrow().apply_gen != gen {
+                outfit.release(g);
+                return Ok(());
+            }
+            if !loaded {
+                outfit.release(g);
+                finish(g, &core_done, gen, done, Err(Error::Refused("the outfit didn't stream in in time")));
+                return Ok(());
+            }
+            let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request(outfit, ped_handle);
+            // Keep the outfit handle alive briefly while the game finishes dressing the ped.
+            let core_free = Rc::clone(&core_done);
+            g.after(FREE_MS, move |g| {
+                outfit.release(g);
+                if let Ok(mut c) = core_free.try_borrow_mut() {
+                    c.release_unused_sets();
+                }
+                Ok(())
+            });
+            let res = if applied { Ok(accepted) } else { Err(Error::EntityGone) };
+            finish(g, &core_done, gen, done, res);
+            Ok(())
+        },
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn npc_index_parses() {
+        let cache = NpcCache::parse(viper_npc_index::NPC_CACHE).expect("the NPC index should parse");
+        assert!(!cache.sources.is_empty());
+        assert!(!cache.pieces.is_empty());
+    }
+
+    #[test]
+    fn store_text_parses_like_the_runtime() {
+        let text =
+            "# VIper store 1\nlayers.rules_bits\t255\nlayers.pinned_items\ta:1,b:2\nbad line\nk\\tx\tv\\\\w\nlayers.rules_bits\t127\n";
+        let e = parse_store_text(text);
+        assert_eq!(
+            e,
+            alloc::vec![
+                (String::from("layers.rules_bits"), String::from("127")),
+                (String::from("layers.pinned_items"), String::from("a:1,b:2")),
+                (String::from("k\tx"), String::from("v\\w")),
+            ]
+        );
+    }
+
+    #[test]
+    fn items_round_trip() {
+        let items = alloc::vec![
+            Item {
+                hash: 0xDEAD_BEEF,
+                variant: 42
+            },
+            Item { hash: 0x1234, variant: 7 }
+        ];
+        let mut want = items.clone();
+        want.sort_unstable_by_key(|i| (i.hash, i.variant));
+        assert_eq!(decode_items(&encode_items(&items)), want);
+    }
+
+    #[test]
+    fn catalog_uses_the_npc_index_for_unknown_pieces() {
+        // (Catalog::npc() would log, which needs the game; give it the index directly.)
+        let npc = NpcCache::parse(viper_npc_index::NPC_CACHE);
+        let mut c = Catalog {
+            scanned: true,
+            npc,
+            ..Catalog::default()
+        };
+        let piece = c.npc().pieces[0];
+        assert_eq!(c.kind(piece.hash), None);
+        c.know([piece.hash], 0);
+        assert_eq!(c.kind(piece.hash), Some(piece.kind));
+    }
+}

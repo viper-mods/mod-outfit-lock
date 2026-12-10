@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.5.0
+
+Outfit Lock becomes **Outfit Tools**: Outfit Lock, Better Outfit Layers and NPC Slot Unequip in one
+mod with one menu. Every feature of the three mods is kept.
+
+- One menu on F7 with a section per part: **Outfit Lock**, **Outfit Layers** (formerly Better
+  Outfit Layers) and **NPC Slot Unequip**. Each section starts with its own **Enabled** switch, so
+  you can keep only the parts you want.
+- Keys: F7 (`menu`) still opens the menu, now at the Outfit Tools page. F8 (`npc_menu`) opens NPC
+  Slot Unequip directly, as before. Better Outfit Layers had no fixed key (the launcher gave it a
+  free F5-F12 key); its page is now in the F7 menu, and a new unbound `layers_menu` action can open
+  it directly if you bind it in Key Bindings. A key you rebound in the old NPC Slot Unequip mod is
+  not carried over: rebind `npc_menu` once.
+- Settings migration: on first start, the saved settings of Better Outfit Layers (layering rules,
+  notifications, pinned base outfit) and NPC Slot Unequip (slots, Auto-Strip, radius, player,
+  Auto-Load, anti-fallback, cutscene re-strip) are copied in. Outfit Lock's own snapshot, locks
+  and presets stay as they are.
+- Outfit Layers starts switched on only if you used Better Outfit Layers; otherwise turn it on in
+  F7 > Outfit Layers. Outfit Lock and NPC Slot Unequip start switched on.
+- The parts share one wardrobe catalog, one NPC clothing index (now from the `viper-npc-index`
+  crate) and one way of dressing the player, so Outfit Lock and Outfit Layers never dress you at
+  the same time, and Outfit Layers no longer re-adds pieces right after an Outfit Lock restore.
+- Fix: a restore that failed while NPC clothing sets were loading could leave Outfit Lock waiting
+  forever; it now gives up cleanly and tries again.
+- While you wear a piece the wardrobe catalog doesn't list yet, it is read again at most once a
+  second (it was read on every check).
+
 ## v0.4.5
 
 - First release built from this repository (moved out of the VIper monorepo, where it was

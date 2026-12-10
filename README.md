@@ -1,9 +1,33 @@
-# Outfit Lock
+# Outfit Tools
 
-Locks your outfit, or single clothing slots, against forced clothing changes, with per-character presets. Press F7 for its menu.
+Everything for clothes in one mod, in one menu (**F7**). It has three parts, each with its own
+Enabled switch:
+
+- **Outfit Lock**: lock your full outfit, or single clothing slots (hats, hair, tops, bottoms,
+  underwear, shoes, accessories), against forced clothing changes. A Clothing Only mode leaves hair,
+  skin, makeup and tattoos alone. Jason and Lucia each get Home, Workout and Outside presets, with an
+  optional automatic Home <-> Outside switch.
+- **Outfit Layers**: free layering. Wear jackets over dresses, socks with slippers, several tops,
+  hats with masks or glasses, and stacked belts, pouches, holsters and gear. Pin a base outfit and
+  merge the next piece onto it, browse loaded pieces and layer them on top, undo up to 16 steps.
+- **NPC Slot Unequip** (also on **F8**): take chosen clothing slots off nearby NPCs, and optionally
+  yourself, with Revert All and Auto-Load.
+
+Outfit Tools replaces the separate Outfit Lock, Better Outfit Layers and NPC Slot Unequip mods. On
+its first start it takes over their saved settings, presets and pinned outfits.
 
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
-in the VIper launcher.
+in the VIper launcher (its store id is still `outfit-lock`).
+
+## Keys
+
+| Key | Opens |
+| --- | --- |
+| F7 (`menu`) | the Outfit Tools menu |
+| F8 (`npc_menu`) | the NPC Slot Unequip page |
+| unbound (`layers_menu`) | the Outfit Layers page |
+
+Rebind them in the launcher's Key Bindings tab.
 
 ## Building
 
@@ -12,7 +36,8 @@ rustup target add x86_64-pc-windows-msvc
 cargo build --release --locked
 ```
 
-The DLL is `target/x86_64-pc-windows-msvc/release/viper_outfit_lock.dll`.
+The DLL is `target/x86_64-pc-windows-msvc/release/viper_outfit_lock.dll`. The NPC clothing index
+comes from the `viper-npc-index` crate of the VIper repository.
 
 ## Releasing
 
