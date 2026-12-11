@@ -30,11 +30,12 @@ const ROW_SLOT_BASE: usize = 3; // rows 3..=9 are individual slots
 const ROW_PRESETS_SUBMENU: usize = 10;
 const ROW_ALLOW_SPECIAL: usize = 11;
 const ROW_ALLOW_CUTSCENE: usize = 12;
-const ROW_CLEAR_HEAT: usize = 13;
-const ROW_RESNAPSHOT: usize = 14;
-const ROW_RESTORE_NOW: usize = 15;
-const ROW_NOTIFY: usize = 16;
-const ROW_CLEAR: usize = 17;
+const ROW_OTHER_LEAD: usize = 13;
+const ROW_CLEAR_HEAT: usize = 14;
+const ROW_RESNAPSHOT: usize = 15;
+const ROW_RESTORE_NOW: usize = 16;
+const ROW_NOTIFY: usize = 17;
+const ROW_CLEAR: usize = 18;
 
 // Presets submenu rows
 const PROW_SAVE_HOME: usize = 0;
@@ -52,6 +53,18 @@ const HOME_EXIT_DIST_SQ: f32 = 24.0 * 24.0;
 
 const COOLDOWN_TICKS: u8 = 4; // ~1.6s grace window after each restore
 const HEAT_CLEAR_COOLDOWN_MS: u64 = 3_000;
+const KEY_OTHER_LEAD: &str = "outfit_lock.other_lead";
+/// `outfit_lock.lead.<jason|lucia>`: the outfit last locked or equipped on that protagonist.
+const LEAD_PREFIX: &str = "outfit_lock.lead.";
+/// The other protagonist is looked for at most this often.
+const OTHER_SCAN_MS: u64 = 1_200;
+/// At least this long between two restores of the other protagonist.
+const OTHER_MIN_GAP_MS: u64 = 4_000;
+/// This many restores within `OTHER_FIGHT_WINDOW_MS` means something (a mission, a cutscene
+/// set-up, another mod) keeps dressing them: leave them alone for `OTHER_BACKOFF_MS`.
+const OTHER_FIGHT_RESTORES: usize = 3;
+const OTHER_FIGHT_WINDOW_MS: u64 = 60_000;
+const OTHER_BACKOFF_MS: u64 = 180_000;
 const HEAT_CLEARED_TOAST: &str = "Outfit changed — police heat cleared!";
 const KEY_CLEAR_HEAT_ON_SWAP: &str = "outfit_lock.clear_heat_on_swap";
 
@@ -645,6 +658,58 @@ pub struct LockState {
     /// How many catalog entries the maps above were built from.
     classified: usize,
     cooldown: u8,
+    /// "Also Apply to the Other Protagonist" (off by default).
+    other_lead: bool,
+    /// The outfit last locked or equipped on Jason / Lucia, by `Character::key`.
+    lead_locks: BTreeMap<String, Vec<Item>>,
+    /// Body hair / piercings memory for the other protagonist's ped.
+    other_kept: KeptTracker,
+    other: OtherWatch,
+}
+
+/// Rate limit and back-off for dressing the other protagonist.
+#[derive(Default)]
+struct OtherWatch {
+    last_scan_ms: u64,
+    last_apply_ms: Option<u64>,
+    restores: Vec<u64>,
+    backoff_until: u64,
+    /// The ped dressed last (address) and whether one was seen at the last scan, for the log.
+    seen: Option<usize>,
+    /// What they wore at the last scan, for the log.
+    last_items: Vec<Item>,
+}
+
+/// `+added -removed` between two sorted outfits, for the log.
+fn outfit_diff(from: &[Item], to: &[Item]) -> String {
+    let mut out = String::new();
+    for i in to.iter().filter(|i| !from.contains(i)) {
+        out.push_str(&format!(" +{:08x}:{}", i.hash, i.variant));
+    }
+    for i in from.iter().filter(|i| !to.contains(i)) {
+        out.push_str(&format!(" -{:08x}:{}", i.hash, i.variant));
+    }
+    out
+}
+
+impl OtherWatch {
+    /// May the other protagonist be dressed now?
+    fn may_apply(&self, now: u64) -> bool {
+        now >= self.backoff_until && self.last_apply_ms.is_none_or(|t| now.saturating_sub(t) >= OTHER_MIN_GAP_MS)
+    }
+
+    /// Records a restore; true when it starts a back-off (too many restores in a row).
+    fn record(&mut self, now: u64) -> bool {
+        self.last_apply_ms = Some(now);
+        self.restores.retain(|&t| now.saturating_sub(t) < OTHER_FIGHT_WINDOW_MS);
+        self.restores.push(now);
+        if self.restores.len() > OTHER_FIGHT_RESTORES {
+            self.restores.clear();
+            self.backoff_until = now + OTHER_BACKOFF_MS;
+            return true;
+        }
+        false
+    }
 }
 
 impl LockState {
@@ -676,6 +741,10 @@ impl LockState {
             special_pieces: BTreeSet::new(),
             classified: 0,
             cooldown: 0,
+            other_lead: false,
+            lead_locks: BTreeMap::new(),
+            other_kept: KeptTracker::default(),
+            other: OtherWatch::default(),
         }
     }
 
@@ -694,7 +763,12 @@ impl LockState {
 
     /// The watcher has work for Outfit Lock.
     pub fn watching(&self) -> bool {
-        self.enabled && self.any_active()
+        self.enabled && (self.any_active() || self.other_lead)
+    }
+
+    /// "Also Apply to the Other Protagonist" is on (and Outfit Lock too).
+    pub fn watches_other(&self) -> bool {
+        self.enabled && self.other_lead
     }
 
     /// For the root menu.
@@ -751,6 +825,14 @@ impl LockState {
         s.set_bool("outfit_lock.allow_cutscene", self.allow_cutscenes);
         s.set_bool(KEY_CLEAR_HEAT_ON_SWAP, self.clear_heat_on_swap);
         s.set_bool("outfit_lock.auto_home_outside", self.auto_home_outside);
+        s.set_bool(KEY_OTHER_LEAD, self.other_lead);
+        for who in [Character::Jason, Character::Lucia] {
+            let k = format!("{LEAD_PREFIX}{}", who.key());
+            match self.lead_locks.get(&who.key()) {
+                Some(items) if !items.is_empty() => s.set_str(&k, &encode_items(items)),
+                _ => s.remove_key(&k),
+            }
+        }
         match self.home_pos {
             Some(p) => {
                 s.set_str("outfit_lock.home_pos", &format!("{:.2},{:.2},{:.2}", p.x, p.y, p.z));
@@ -804,6 +886,15 @@ impl LockState {
         self.allow_cutscenes = s.get_bool("outfit_lock.allow_cutscene").unwrap_or(true);
         self.clear_heat_on_swap = s.get_bool(KEY_CLEAR_HEAT_ON_SWAP).unwrap_or(false);
         self.auto_home_outside = s.get_bool("outfit_lock.auto_home_outside").unwrap_or(false);
+        self.other_lead = s.get_bool(KEY_OTHER_LEAD).unwrap_or(false);
+        for who in [Character::Jason, Character::Lucia] {
+            if let Some(raw) = s.get_str(&format!("{LEAD_PREFIX}{}", who.key())) {
+                let items = decode_items(&raw);
+                if !items.is_empty() {
+                    self.lead_locks.insert(who.key(), items);
+                }
+            }
+        }
         if let Some(pos_str) = s.get_str("outfit_lock.home_pos") {
             let mut it = pos_str.split(',');
             if let (Some(xs), Some(ys), Some(zs)) = (it.next(), it.next(), it.next()) {
@@ -836,8 +927,14 @@ impl LockState {
             if let Ok(model_hash) = u64::from_str_radix(model_hex.trim(), 16) {
                 let items = decode_items(&items_str);
                 if !items.is_empty() {
+                    let model = Model::from_hash(model_hash);
+                    // Saved before the per-protagonist record existed: it is this lead's outfit.
+                    let who = Character::of(model);
+                    if !matches!(who, Character::Other(_)) && !self.lead_locks.contains_key(&who.key()) {
+                        self.lead_locks.insert(who.key(), items.clone());
+                    }
                     self.locked_items = items;
-                    self.locked_model = Some(Model::from_hash(model_hash));
+                    self.locked_model = Some(model);
                     self.full_lock = full;
                     self.set_slot_mask(mask);
                 }
@@ -1009,6 +1106,10 @@ impl LockState {
     }
 
     fn set_locked_items(&mut self, g: &Game<'_>, model: Model, items: Vec<Item>) {
+        let who = Character::of(model);
+        if !matches!(who, Character::Other(_)) {
+            self.lead_locks.insert(who.key(), items.clone());
+        }
         self.locked_items = items;
         self.locked_model = Some(model);
         self.cooldown = 0;
@@ -1290,6 +1391,190 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
     false
 }
 
+/// The protagonist the player isn't playing: Lucia while playing Jason and the other way round.
+fn other_lead_of(who: Character) -> Option<(Character, Model)> {
+    match who {
+        Character::Jason => Some((Character::Lucia, LEAD_WOMAN)),
+        Character::Lucia => Some((Character::Jason, LEAD_MAN)),
+        Character::Other(_) => None,
+    }
+}
+
+impl LockState {
+    /// What the other protagonist `who` should wear at `pos`: with Auto-Switch, their Home or
+    /// Outside preset for where they stand; else the outfit last locked or equipped on them.
+    fn other_lead_outfit(&self, who: Character, pos: Option<Vec3>) -> Option<(Vec<Item>, &'static str)> {
+        if self.auto_home_outside {
+            if let (Some(hp), Some(p)) = (self.home_pos, pos) {
+                let (dx, dy, dz) = (p.x - hp.x, p.y - hp.y, p.z - hp.z);
+                let home = dx * dx + dy * dy + dz * dz < HOME_ENTER_DIST_SQ;
+                let kind = if home { PresetKind::Home } else { PresetKind::Outside };
+                let items = self.preset(who, kind);
+                if !items.is_empty() {
+                    return Some((items, kind.name()));
+                }
+            }
+        }
+        self.lead_locks
+            .get(&who.key())
+            .filter(|i| !i.is_empty())
+            .map(|i| (i.clone(), "locked outfit"))
+    }
+
+    /// The outfit to put on the other protagonist who wears `cur` (sorted), under the same rules
+    /// as the player's lock (Clothing Only, slot locks, body hair and piercings kept); `None`
+    /// when nothing needs changing.
+    fn other_lead_target(&self, model: Model, cur: &[Item], wanted: &[Item]) -> Option<Vec<Item>> {
+        let slot_mode = !self.full_lock && self.slot_locks.iter().any(|&b| b);
+        let base = if slot_mode {
+            match merge_locked_slots(cur, wanted, &self.piece_slots, &self.slot_locks, self.clothing_only) {
+                Some((merged, _)) => merged,
+                None => cur.to_vec(),
+            }
+        } else if self.clothing_only_active() {
+            merge_clothing_only(cur, wanted, &self.piece_slots).0
+        } else {
+            wanted.to_vec()
+        };
+        let memory = self.other_kept.memory_for(model);
+        let mut target = keep_live_kinds(cur, &base, &self.kept_kinds, &memory);
+        target.sort_unstable_by_key(|i| (i.hash, i.variant));
+        (target != cur).then_some(target)
+    }
+}
+
+/// "Also Apply to the Other Protagonist": finds the protagonist the player isn't playing (one
+/// ped of that model in the world) and keeps them in their own locked outfit. The caller checked
+/// that nothing is being applied and no cutscene plays. Returns whether it started dressing.
+pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model) -> bool {
+    let state = &app.lock;
+    let now = g.now_ms();
+    let (other_who, other_model) = {
+        let mut st = state.borrow_mut();
+        if !st.watches_other() || now.saturating_sub(st.other.last_scan_ms) < OTHER_SCAN_MS {
+            return false;
+        }
+        st.other.last_scan_ms = now;
+        match other_lead_of(Character::of(player_model)) {
+            Some(o) => o,
+            None => return false,
+        }
+    };
+    let me_addr = g.player().map(|p| p.entity().address()).unwrap_or(0);
+    let found: Vec<Ped<'_>> = g
+        .peds()
+        .into_iter()
+        .filter(|p| p.entity().address() != me_addr && p.is_alive() && p.model().ok() == Some(other_model))
+        .collect();
+    // One ped of the other lead's model: that's them. Several (multiplayer puppets, a mod's
+    // copies) can't be told apart, so none is touched.
+    let ped = match found.as_slice() {
+        [p] => p,
+        _ => {
+            let mut st = state.borrow_mut();
+            if st.other.seen.take().is_some() {
+                viper::log!("outfit-lock: {} left the world ({} peds of that model)", other_who.name(), found.len());
+            }
+            return false;
+        }
+    };
+    let addr = ped.entity().address();
+    let Ok(handle) = ped.entity().handle() else { return false };
+    let Ok(o) = Outfit::of(g, ped) else { return false };
+    let cur = sorted_items(g, o);
+    o.release(g);
+    if cur.is_empty() {
+        return false;
+    }
+    let pos = ped.position().ok();
+    let (target, reason) = {
+        let mut st = state.borrow_mut();
+        if st.other.seen != Some(addr) {
+            st.other.seen = Some(addr);
+            viper::log!(
+                "outfit-lock: {} is in the world ({} items worn: {})",
+                other_who.name(),
+                cur.len(),
+                encode_items(&cur)
+            );
+        }
+        if !st.other.last_items.is_empty() && st.other.last_items != cur {
+            viper::log!("outfit-lock: {}'s outfit changed:{}", other_who.name(), outfit_diff(&st.other.last_items, &cur));
+        }
+        st.other.last_items = cur.clone();
+        st.refresh_piece_slots_for(&cur);
+        let LockState { other_kept, kept_kinds, .. } = &mut *st;
+        other_kept.observe(other_model, &cur, kept_kinds);
+        let Some((wanted, reason)) = st.other_lead_outfit(other_who, pos) else {
+            return false;
+        };
+        st.refresh_piece_slots_for(&wanted);
+        if st.allow_special_events && st.is_special_event_outfit(&cur) {
+            return false;
+        }
+        let Some(target) = st.other_lead_target(other_model, &cur, &wanted) else {
+            return false;
+        };
+        if !st.other.may_apply(now) {
+            return false;
+        }
+        if st.other.record(now) {
+            viper::log!(
+                "outfit-lock: {}'s outfit keeps being changed (a mission?); leaving it for {} s",
+                other_who.name(),
+                OTHER_BACKOFF_MS / 1000
+            );
+            return false;
+        }
+        st.core.borrow_mut().set_keep(Keeper::Other, &wanted);
+        // The dressed outfit is the new baseline (no "changed" line for our own change).
+        st.other.last_items = target.clone();
+        viper::log!("outfit-lock: {} target:{}", other_who.name(), outfit_diff(&cur, &target));
+        (target, reason)
+    };
+    viper::log!(
+        "outfit-lock: dressing {} in their {reason} ({} items, was {})",
+        other_who.name(),
+        target.len(),
+        cur.len()
+    );
+    let want = target.clone();
+    let res = shared::apply_to(
+        g,
+        &app.core,
+        Some(handle),
+        target,
+        alloc::boxed::Box::new(move |g, res| {
+            match res {
+                Ok(accepted) => {
+                    // Read back what the ped wears a moment later, for the log.
+                    g.after(800, move |g| {
+                        if let Some(p) = g.ped_from_handle(handle) {
+                            if let Ok(o) = Outfit::of(g, &p) {
+                                let now_items = sorted_items(g, o);
+                                o.release(g);
+                                let missing = want.iter().filter(|i| !now_items.contains(i)).count();
+                                viper::log!(
+                                    "outfit-lock: {} dressed: {} of {} target items worn ({} accepted, {} worn: {})",
+                                    other_who.name(),
+                                    want.len() - missing,
+                                    want.len(),
+                                    accepted.len(),
+                                    now_items.len(),
+                                    encode_items(&now_items)
+                                );
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                Err(e) => viper::log!("outfit-lock: dressing {} failed: {e:?}", other_who.name()),
+            }
+        }),
+    );
+    res.is_ok()
+}
+
 /// The rows of the Outfit Lock page (only the switch while the part is off).
 pub fn rows(st: &LockState) -> Vec<Row> {
     let enabled = Row::toggle("Enabled", st.enabled).description(
@@ -1320,7 +1605,7 @@ pub fn rows(st: &LockState) -> Vec<Row> {
     } else {
         String::from("Snapshots your current outfit and locks all slots. Or toggle individual slots below.")
     };
-    let mut rows = Vec::with_capacity(18);
+    let mut rows = Vec::with_capacity(19);
     rows.push(enabled);
     rows.push(Row::toggle(full_label, st.full_lock).description(full_desc));
     rows.push(Row::toggle("Clothing Only (Keep Hair/Skin/Tattoos)", st.clothing_only).description(
@@ -1344,6 +1629,9 @@ pub fn rows(st: &LockState) -> Vec<Row> {
             .description("Pauses lock during showers, towels, swimsuits, and diving gear instead of overriding them."),
     );
     rows.push(Row::toggle("Allow Cutscene Outfits", st.allow_cutscenes).description("Pauses lock while a cutscene is playing."));
+    rows.push(Row::toggle("Also Apply to the Other Protagonist", st.other_lead).description(
+        "While you play Jason, Lucia keeps her own locked outfit (and the other way round) whenever she is in the world. Uses the outfit you last locked or equipped on her, or her Home / Outside preset with Auto-Switch. Never during cutscenes; backs off for 3 min if a mission keeps changing it.",
+    ));
     rows.push(Row::toggle("Clear Heat on Outfit Change", st.clear_heat_on_swap).description(
         "Clears your wanted level whenever you switch outfits via presets, Home <-> Outside auto-switch, or Restore Locked Outfit Now.",
     ));
@@ -1353,7 +1641,7 @@ pub fn rows(st: &LockState) -> Vec<Row> {
         Row::toggle("Notify on Auto-Restore", st.notify_on_restore)
             .description("Show a brief notification whenever a forced clothing swap is blocked."),
     );
-    rows.push(Row::action("Clear All Locks").description("Turn off all outfit/slot locks and release the saved snapshot."));
+    rows.push(Row::action("Clear All Locks").description("Turn off all outfit/slot locks and release the saved snapshot (also the other protagonist's)."));
     rows
 }
 
@@ -1564,6 +1852,28 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
         }
         Event::Toggled {
             page: MAIN,
+            row: ROW_OTHER_LEAD,
+            on,
+        } => {
+            {
+                let mut st = app.lock.borrow_mut();
+                st.other_lead = on;
+                st.other = OtherWatch::default();
+                if !on {
+                    st.core.borrow_mut().set_keep(Keeper::Other, &[]);
+                }
+                st.save(g);
+            }
+            app.sync_watcher(g);
+            let _ = g.notify(if on {
+                "Other protagonist: keeps their own locked outfit"
+            } else {
+                "Other protagonist: left alone"
+            });
+            refresh(app, menu);
+        }
+        Event::Toggled {
+            page: MAIN,
             row: ROW_CLEAR_HEAT,
             on,
         } => {
@@ -1753,7 +2063,9 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.slot_locks = [false; 7];
                 st.locked_items.clear();
                 st.locked_model = None;
+                st.lead_locks.clear();
                 st.keep_locked_sets();
+                st.core.borrow_mut().set_keep(Keeper::Other, &[]);
                 st.save(g);
             }
             app.sync_watcher(g);
@@ -2489,5 +2801,84 @@ mod tests {
         assert_eq!(Character::from_key(&other.key()), Some(other));
         assert_eq!(Character::of(LEAD_MAN), Character::Jason);
         assert_eq!(Character::of(LEAD_WOMAN), Character::Lucia);
+    }
+
+    #[test]
+    fn other_protagonist_gets_their_own_lock_with_the_same_rules() {
+        let mut st = test_state();
+        st.piece_slots = sample_catalog();
+        let shirt_a = item(0x2001, 0);
+        let shirt_b = item(0x2002, 0);
+        let hair = item(0xB00B, 0);
+        st.known_non_clothing.insert(hair.hash);
+        assert_eq!(other_lead_of(Character::Jason).map(|o| o.0), Some(Character::Lucia));
+        assert_eq!(other_lead_of(Character::Lucia).map(|o| o.0), Some(Character::Jason));
+        assert!(other_lead_of(Character::Other(1)).is_none());
+
+        // Nothing locked on Lucia yet: nothing to do.
+        assert!(st.other_lead_outfit(Character::Lucia, None).is_none());
+
+        // Lucia's outfit (locked while playing her) persists, off by default, and round-trips.
+        st.lead_locks.insert(Character::Lucia.key(), vec![hair, shirt_a]);
+        let mut store = MemStore::default();
+        st.save_to(&mut store);
+        assert_eq!(store.get_bool("outfit_lock.other_lead"), Some(false));
+        let mut reloaded = test_state();
+        reloaded.load_from(&store);
+        assert!(!reloaded.other_lead);
+        assert_eq!(reloaded.lead_locks.get("lucia"), Some(&vec![shirt_a, hair]));
+        assert!(!reloaded.lead_locks.contains_key("jason"));
+
+        // The game puts her in shirt B: full lock brings back shirt A.
+        let (wanted, reason) = st.other_lead_outfit(Character::Lucia, None).unwrap();
+        assert_eq!(reason, "locked outfit");
+        let cur = vec![hair, shirt_b];
+        let mut want = vec![hair, shirt_a];
+        want.sort_unstable_by_key(|i| (i.hash, i.variant));
+        assert_eq!(st.other_lead_target(LEAD_WOMAN, &cur, &wanted), Some(want.clone()));
+        // Already in it: nothing.
+        assert_eq!(st.other_lead_target(LEAD_WOMAN, &want, &wanted), None);
+
+        // Auto-Switch: her Home preset near home beats the locked outfit.
+        st.auto_home_outside = true;
+        st.home_pos = Some(Vec3::new(0.0, 0.0, 0.0));
+        st.set_preset(Character::Lucia, PresetKind::Home, vec![shirt_b]);
+        let (home, r) = st.other_lead_outfit(Character::Lucia, Some(Vec3::new(1.0, 1.0, 0.0))).unwrap();
+        assert_eq!((home, r), (vec![shirt_b], "Home"));
+        // Outside with no Outside preset: the locked outfit.
+        let (_, r) = st.other_lead_outfit(Character::Lucia, Some(Vec3::new(100.0, 0.0, 0.0))).unwrap();
+        assert_eq!(r, "locked outfit");
+    }
+
+    #[test]
+    fn locking_an_outfit_on_a_lead_is_remembered_for_that_lead_only() {
+        let mut store = MemStore::default();
+        store.set_str("outfit_lock.model", &format!("{:016x}", LEAD_MAN.hash()));
+        store.set_str("outfit_lock.items", &encode_items(&[item(0x2001, 0)]));
+        let mut st = test_state();
+        st.load_from(&store);
+        // A snapshot saved before 0.5.6 counts as Jason's.
+        assert_eq!(st.lead_locks.get("jason"), Some(&vec![item(0x2001, 0)]));
+        assert!(st.lead_locks.get("lucia").is_none());
+    }
+
+    #[test]
+    fn other_protagonist_rate_limit_and_backoff() {
+        let mut w = OtherWatch::default();
+        assert!(w.may_apply(0));
+        assert!(!w.record(1_000));
+        assert!(!w.may_apply(2_000)); // too soon after the last one
+        assert!(w.may_apply(5_000));
+        assert!(!w.record(5_000));
+        assert!(!w.record(9_000));
+        // The fourth restore within a minute: something keeps changing it; back off.
+        assert!(w.record(13_000));
+        assert!(!w.may_apply(13_000 + OTHER_BACKOFF_MS - 1));
+        assert!(w.may_apply(13_000 + OTHER_BACKOFF_MS));
+        // Restores spread out over minutes never back off.
+        let mut w = OtherWatch::default();
+        for i in 0..10u64 {
+            assert!(!w.record(i * 30_000));
+        }
     }
 }

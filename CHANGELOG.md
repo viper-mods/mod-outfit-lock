@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.5.6
+
+- **New: Also Apply to the Other Protagonist** (F7 > Outfit Lock, off by default). While you play
+  Jason, Lucia keeps her own locked outfit whenever the game has her in the world, and the other
+  way round. She gets the outfit you last locked or equipped on her (Lock Full Outfit,
+  Re-Snapshot, or one of her presets), or with Auto-Switch on, her own Home / Outside preset for
+  where she stands. The same rules as your own lock apply: Clothing Only, slot locks, and body/genital
+  hair and piercings kept as she wears them.
+- When the game changes her clothes, they are put back (at most once every 4 s). Nothing is changed
+  during cutscenes, or during shower/swim/scuba outfits with that option on. If something keeps
+  re-dressing her (a mission that needs a specific outfit), Outfit Lock leaves her alone for
+  3 minutes.
+- When two or more peds share her model (multiplayer players, another mod's copies), none of them
+  is touched.
+- An outfit you locked before this version counts as that character's. Clear All Locks also clears
+  the other protagonist's outfit.
+
 ## v0.5.5
 
 - **Controller menus work alongside every other mod**: **L3 + R3** opens the newest mod's "VIper Mods" picker even when older mods are installed, and while any mod menu is open the game gets no controller or menu-key input at all (B no longer punches, D-pad up no longer opens the phone) until you let go of the buttons. Native DualSense under every runtime, LARP included (VIper 707533a1).

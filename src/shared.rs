@@ -825,6 +825,8 @@ fn apply_outfit_request(o: Outfit, ped: ScriptHandle) -> bool {
 pub enum Keeper {
     Lock,
     Layers,
+    /// Outfit Lock's outfit for the other protagonist.
+    Other,
 }
 
 /// Called once an apply finished: the items the game accepted, or why it failed.
@@ -940,6 +942,12 @@ fn finish(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, done: Done, res: Res
 /// Puts `items` on the player: streams the NPC sets they need, unlocks story-gated styles, then
 /// applies them as one outfit. Does nothing (and never calls `done`) while another apply runs.
 pub fn apply(g: &Game<'_>, core: &Rc<RefCell<Core>>, items: Vec<Item>, done: Done) -> Result<()> {
+    apply_to(g, core, None, items, done)
+}
+
+/// Like [`apply`], but dresses `ped` (a script handle) instead of the player when it is `Some`
+/// (Outfit Lock's "Also Apply to the Other Protagonist").
+pub fn apply_to(g: &Game<'_>, core: &Rc<RefCell<Core>>, ped: Option<ScriptHandle>, items: Vec<Item>, done: Done) -> Result<()> {
     if items.is_empty() {
         return Err(Error::InvalidArgument("the outfit is empty"));
     }
@@ -956,7 +964,7 @@ pub fn apply(g: &Game<'_>, core: &Rc<RefCell<Core>>, items: Vec<Item>, done: Don
     };
 
     if wait.is_empty() && pieces_listed(&npc_hashes) {
-        return stream(g, core, gen, items, done);
+        return stream(g, core, gen, ped, items, done);
     }
 
     viper::log!(
@@ -973,14 +981,18 @@ pub fn apply(g: &Game<'_>, core: &Rc<RefCell<Core>>, items: Vec<Item>, done: Don
         if !loaded {
             viper::log!("outfit-tools: not all NPC sets loaded in time; dressing anyway");
         }
-        let _ = stream(g, &core_wait, gen, items, done);
+        let _ = stream(g, &core_wait, gen, ped, items, done);
         Ok(())
     });
     Ok(())
 }
 
-fn stream(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, items: Vec<Item>, done: Done) -> Result<()> {
-    let ped_handle = match g.player().and_then(|me| me.entity().handle()) {
+fn stream(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, ped: Option<ScriptHandle>, items: Vec<Item>, done: Done) -> Result<()> {
+    let target = match ped {
+        Some(h) => Ok(h),
+        None => g.player().and_then(|me| me.entity().handle()),
+    };
+    let ped_handle = match target {
         Ok(h) => h,
         Err(e) => {
             finish(g, core, gen, done, Err(e));

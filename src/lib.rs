@@ -169,6 +169,10 @@ impl App {
         if !dressing && layers_runs && !self.core.borrow().applying() {
             layers::tick(g, self, model, &items);
         }
+        // The other protagonist: never during a cutscene, whatever "Allow Cutscene Outfits" says.
+        if !dressing && lock_on && !cutscene && !self.core.borrow().applying() {
+            lock::tick_other(g, self, model);
+        }
     }
 
     fn set_enabled(&self, g: &Game<'_>, row: usize, on: bool) {
