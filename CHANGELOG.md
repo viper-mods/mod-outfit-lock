@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.9
+
+- **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,
+  Enter, the D-pad or A / Cross could count twice (moving two rows, or selecting and then closing
+  the menu). Built on VIper 08494111, which stops the controller copy that older mods needed from
+  being read a second time; one updated mod with a menu fixes it for every mod menu.
+
 ## v0.5.8
 
 - **Menus and messages in 21 languages**: this mod now follows the language picked in the VIper launcher (or `language` under `[viper]`): English, Spanish, Brazilian Portuguese, French, German, Italian, Russian, Polish, Turkish, Ukrainian, Dutch, Czech, Swedish, Danish, Norwegian, Finnish, Romanian, Hungarian, Greek, Indonesian and Vietnamese. The menu font now draws Latin-Extended, Greek and Cyrillic text (VIper fc226270).
