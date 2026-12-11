@@ -15,7 +15,7 @@ use viper::menu::{Event, Menu, Page, Row};
 use viper::{Game, Ped, Result, TaskId};
 
 use crate::shared::{Catalog, Core};
-use crate::App;
+use crate::{switched, App, TR};
 
 pub const MAIN: u32 = 30;
 pub const ROW_ENABLED: usize = 0;
@@ -68,32 +68,29 @@ impl Slot {
         1u16 << (self as u8)
     }
 
-    const fn label(self) -> &'static str {
+    /// The slot's id in the string tables (`npc.slot.<id>`, `npc.slot_short.<id>`).
+    const fn id(self) -> &'static str {
         match self {
-            Slot::Head => "Unequip: Head (Hats / Helmets / Headphones)",
-            Slot::Face => "Unequip: Face (Glasses / Masks / Piercings)",
-            Slot::Hair => "Unequip: Hair & Facial Hair",
-            Slot::Torso => "Unequip: Torso (Shirts / Tops / Jackets)",
-            Slot::Legs => "Unequip: Legs (Pants / Shorts / Skirts)",
-            Slot::Underwear => "Unequip: Underwear & Socks",
-            Slot::Footwear => "Unequip: Footwear (Shoes / Boots)",
-            Slot::Accessories => "Unequip: Accessories (Gloves / Jewelry / Bags)",
-            Slot::Other => "Unequip: Other / NPC-Only Pieces (Female/Ambient)",
+            Slot::Head => "head",
+            Slot::Face => "face",
+            Slot::Hair => "hair",
+            Slot::Torso => "torso",
+            Slot::Legs => "legs",
+            Slot::Underwear => "underwear",
+            Slot::Footwear => "footwear",
+            Slot::Accessories => "accessories",
+            Slot::Other => "npc_only",
         }
     }
 
-    const fn short(self) -> &'static str {
-        match self {
-            Slot::Head => "Head",
-            Slot::Face => "Face",
-            Slot::Hair => "Hair",
-            Slot::Torso => "Torso",
-            Slot::Legs => "Legs",
-            Slot::Underwear => "Underwear",
-            Slot::Footwear => "Footwear",
-            Slot::Accessories => "Accessories",
-            Slot::Other => "Other",
-        }
+    /// The menu row, in the player's language.
+    fn label(self) -> String {
+        TR.t(&format!("npc.slot.{}", self.id()))
+    }
+
+    /// The short name, in the player's language.
+    fn short(self) -> String {
+        TR.t(&format!("npc.slot_short.{}", self.id()))
     }
 }
 
@@ -255,14 +252,14 @@ impl NpcState {
     }
 
     /// For the root menu.
-    pub fn status(&self) -> &'static str {
-        if !self.enabled {
-            "Off"
+    pub fn status(&self) -> String {
+        TR.t(if !self.enabled {
+            "status.off"
         } else if self.auto_strip && self.slot_mask != 0 {
-            "Auto-strip"
+            "npc.status.auto"
         } else {
-            "On"
-        }
+            "status.on"
+        })
     }
 
     fn save(&self, g: &Game<'_>) {
@@ -315,62 +312,49 @@ impl NpcState {
 
     fn title(&self) -> String {
         if !self.enabled || self.slot_mask == 0 {
-            return String::from("NPC Slot Unequip");
+            return TR.t("part.npc");
         }
-        let mut names: Vec<&'static str> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
         for s in Slot::ALL {
             if self.slot_enabled(s) {
                 names.push(s.short());
             }
         }
-        let mode = if self.auto_strip { "AUTO" } else { "MANUAL" };
-        format!("NPC Unequip [{mode} {:.0}m: {}]", self.radius(), names.join(", "))
+        let mode = TR.t(if self.auto_strip { "npc.mode_auto" } else { "npc.mode_manual" });
+        TR.f(
+            "npc.title_active",
+            &[("mode", &mode), ("radius", &format!("{:.0}", self.radius())), ("slots", &names.join(", "))],
+        )
     }
 
     fn rows(&self) -> Vec<Row> {
-        let enabled = Row::toggle("Enabled", self.enabled)
-            .description("NPC Slot Unequip on or off. Off stops Auto-Strip; your slot choices stay saved.");
+        let enabled = Row::toggle(TR.t("common.enabled"), self.enabled).description(TR.t("npc.enabled_desc"));
         if !self.enabled {
             return alloc::vec![enabled];
         }
         let mut rows = Vec::with_capacity(19);
         rows.push(enabled);
-        rows.push(
-            Row::toggle("Auto-Strip Nearby NPCs", self.auto_strip)
-                .description("Fast continuous scan (200ms) that unequips selected slots on NPCs in radius"),
-        );
+        rows.push(Row::toggle(TR.t("npc.auto"), self.auto_strip).description(TR.t("npc.auto_desc")));
         for s in Slot::ALL {
-            rows.push(Row::toggle(s.label(), self.slot_enabled(s)).description(if s == Slot::Other {
-                "Strips female/ambient NPC pieces not in the player wardrobe categories"
+            rows.push(Row::toggle(s.label(), self.slot_enabled(s)).description(TR.t(if s == Slot::Other {
+                "npc.slot_desc_other"
             } else {
-                "Toggle to strip this clothing slot from target peds"
-            }));
+                "npc.slot_desc"
+            })));
         }
-        rows.push(Row::action("Apply to Nearby NPCs Now").description("One-shot sweep of all NPCs within radius right now"));
+        rows.push(Row::action(TR.t("npc.apply_now")).description(TR.t("npc.apply_now_desc")));
         rows.push(
-            Row::action(format!("Revert All Modified NPCs ({})", self.originals.len()))
-                .description("Stops Auto-Strip and restores saved outfits on nearby modified NPCs"),
+            Row::action(TR.f("npc.revert_all", &[("count", &format!("{}", self.originals.len()))]))
+                .description(TR.t("npc.revert_all_desc")),
         );
         rows.push(
-            Row::action(format!("Scan Radius: {:.0} m (click to cycle)", self.radius()))
-                .description("Cycles scan radius between 25m, 50m, 100m, and 150m"),
+            Row::action(TR.f("npc.radius", &[("radius", &format!("{:.0}", self.radius()))])).description(TR.t("npc.radius_desc")),
         );
-        rows.push(
-            Row::toggle("Include Player", self.include_player).description("Also apply selected slot unequips to your own character"),
-        );
-        rows.push(
-            Row::toggle("Auto-Load Settings on Startup", self.autoload)
-                .description("Saves your toggles and automatically resumes Auto-Strip on next launch"),
-        );
-        rows.push(
-            Row::toggle("Keep 1 Tiny Accessory (Anti-Fallback)", self.keep_one_accessory)
-                .description("Spares 1 necklace/accessory so GTA VI does not reset Lucia/Jason to fallback clothes"),
-        );
-        rows.push(
-            Row::toggle("Force Re-Strip in Cutscenes", self.force_cutscene)
-                .description("Skips the 5s cooldown during cutscenes to keep re-stripping cutscene/companion outfits"),
-        );
-        rows.push(Row::action("Clear All Selections").description("Turns off Auto-Strip and unchecks every slot"));
+        rows.push(Row::toggle(TR.t("npc.include_player"), self.include_player).description(TR.t("npc.include_player_desc")));
+        rows.push(Row::toggle(TR.t("npc.autoload"), self.autoload).description(TR.t("npc.autoload_desc")));
+        rows.push(Row::toggle(TR.t("npc.keep_accessory"), self.keep_one_accessory).description(TR.t("npc.keep_accessory_desc")));
+        rows.push(Row::toggle(TR.t("npc.force_cutscene"), self.force_cutscene).description(TR.t("npc.force_cutscene_desc")));
+        rows.push(Row::action(TR.t("npc.clear")).description(TR.t("npc.clear_desc")));
         rows
     }
 }
@@ -663,11 +647,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             }
             ensure_auto_task(g, app);
             refresh(app, menu);
-            let _ = g.notify(if on {
-                "NPC Slot Unequip: Auto-Strip ON"
-            } else {
-                "NPC Slot Unequip: Auto-Strip OFF"
-            });
+            let _ = g.notify(&TR.t(if on { "npc.auto_on" } else { "npc.auto_off" }));
         }
         Event::Toggled { page: MAIN, row, on } if (ROW_SLOT_BASE..ROW_SLOT_BASE + Slot::ALL.len()).contains(&row) => {
             let slot = Slot::ALL[row - ROW_SLOT_BASE];
@@ -679,7 +659,10 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             }
             ensure_auto_task(g, app);
             refresh(app, menu);
-            let _ = g.notify(&format!("{}: {}", slot.short(), if on { "WILL UNEQUIP" } else { "keep" }));
+            let _ = g.notify(&TR.f(
+                if on { "npc.slot_will_unequip" } else { "npc.slot_keep" },
+                &[("slot", &slot.short())],
+            ));
         }
         Event::Toggled {
             page: MAIN,
@@ -693,7 +676,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.save(g);
             }
             refresh(app, menu);
-            let _ = g.notify(if on { "Include Player: ON" } else { "Include Player: OFF" });
+            let _ = g.notify(&switched(&TR.t("npc.include_player"), on));
         }
         Event::Toggled {
             page: MAIN,
@@ -706,11 +689,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.save(g);
             }
             refresh(app, menu);
-            let _ = g.notify(if on {
-                "NPC Slot Unequip: Auto-Load ON"
-            } else {
-                "NPC Slot Unequip: Auto-Load OFF"
-            });
+            let _ = g.notify(&TR.t(if on { "npc.autoload_on" } else { "npc.autoload_off" }));
         }
         Event::Toggled {
             page: MAIN,
@@ -724,11 +703,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.save(g);
             }
             refresh(app, menu);
-            let _ = g.notify(if on {
-                "Keep 1 Tiny Accessory (Anti-Fallback): ON"
-            } else {
-                "Keep 1 Tiny Accessory (Anti-Fallback): OFF"
-            });
+            let _ = g.notify(&switched(&TR.t("npc.keep_accessory"), on));
         }
         Event::Toggled {
             page: MAIN,
@@ -742,11 +717,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.save(g);
             }
             refresh(app, menu);
-            let _ = g.notify(if on {
-                "Force Re-Strip in Cutscenes: ON"
-            } else {
-                "Force Re-Strip in Cutscenes: OFF"
-            });
+            let _ = g.notify(&switched(&TR.t("npc.force_cutscene"), on));
         }
         Event::Selected {
             page: MAIN,
@@ -758,7 +729,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 sweep_nearby(g, &mut st, 128)
             };
             refresh(app, menu);
-            let _ = g.notify(&format!("NPC Slot Unequip: updated {modified} / {checked} nearby peds"));
+            let _ = g.notify(&TR.n("npc.updated", checked as u64, &[("modified", &format!("{modified}"))]));
         }
         Event::Selected {
             page: MAIN,
@@ -774,7 +745,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 revert_all(g, &mut st)
             };
             refresh(app, menu);
-            let _ = g.notify(&format!("NPC Slot Unequip: reverted {restored} nearby peds"));
+            let _ = g.notify(&TR.n("npc.reverted", restored as u64, &[]));
         }
         Event::Selected {
             page: MAIN,
@@ -788,7 +759,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.radius()
             };
             refresh(app, menu);
-            let _ = g.notify(&format!("Scan radius: {r:.0}m"));
+            let _ = g.notify(&TR.f("npc.radius_set", &[("radius", &format!("{r:.0}"))]));
         }
         Event::Selected {
             page: MAIN,
@@ -803,7 +774,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             }
             ensure_auto_task(g, app);
             refresh(app, menu);
-            let _ = g.notify("NPC Slot Unequip: cleared all selections");
+            let _ = g.notify(&TR.t("npc.cleared"));
         }
         _ => {}
     }

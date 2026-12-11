@@ -22,7 +22,7 @@ use viper::menu::{Event, Menu, Page, Row};
 use viper::{Game, Model, Result};
 
 use crate::shared::{self, CatalogPiece, Core, Keeper};
-use crate::App;
+use crate::{switched, App, TR};
 
 pub const MAIN: u32 = 20;
 const BROWSE_CATS: u32 = 21;
@@ -86,20 +86,21 @@ impl LayerKind {
         LayerKind::Accessory,
     ];
 
-    const fn label(self) -> &'static str {
-        match self {
-            LayerKind::Outerwear => "Jackets & Outerwear",
-            LayerKind::Top => "Tops & Shirts",
-            LayerKind::Dress => "Dresses & Full Body",
-            LayerKind::Bottom => "Pants & Bottoms",
-            LayerKind::Socks => "Socks",
-            LayerKind::Footwear => "Footwear & Slippers",
-            LayerKind::Hat => "Hats & Headwear",
-            LayerKind::Facewear => "Masks & Eyewear",
-            LayerKind::Underwear => "Underwear",
-            LayerKind::GearBelt => "Gear, Belts & Attachments",
-            LayerKind::Accessory => "Jewelry & Accessories",
-        }
+    /// The category's name, in the player's language.
+    fn label(self) -> String {
+        TR.t(match self {
+            LayerKind::Outerwear => "layers.cat.outerwear",
+            LayerKind::Top => "layers.cat.tops",
+            LayerKind::Dress => "layers.cat.dresses",
+            LayerKind::Bottom => "layers.cat.bottoms",
+            LayerKind::Socks => "layers.cat.socks",
+            LayerKind::Footwear => "layers.cat.footwear",
+            LayerKind::Hat => "layers.cat.hats",
+            LayerKind::Facewear => "layers.cat.facewear",
+            LayerKind::Underwear => "layers.cat.underwear",
+            LayerKind::GearBelt => "layers.cat.gear",
+            LayerKind::Accessory => "layers.cat.accessories",
+        })
     }
 }
 
@@ -545,16 +546,16 @@ impl LayerState {
     }
 
     /// For the root menu.
-    pub fn status(&self) -> &'static str {
-        if !self.enabled {
-            "Off"
+    pub fn status(&self) -> String {
+        TR.t(if !self.enabled {
+            "status.off"
         } else if self.merge_next_onto_pin {
-            "Merge armed"
+            "layers.status.merge_armed"
         } else if self.rules.free_layering {
-            "Free layering"
+            "layers.status.free"
         } else {
-            "On"
-        }
+            "status.on"
+        })
     }
 
     fn save(&self, g: &Game<'_>) {
@@ -727,7 +728,7 @@ pub fn tick(g: &Game<'_>, app: &App, model: Model, cur_items: &[Item]) {
                 let msg = st
                     .rules
                     .notify_on_merge
-                    .then(|| format!("Outfit Layers: merged +{added_n} item(s) onto pinned base"));
+                    .then(|| TR.n("layers.merged", added_n as u64, &[]));
                 Some((merged, msg))
             } else {
                 st.rebase(model, cur_items);
@@ -738,11 +739,10 @@ pub fn tick(g: &Game<'_>, app: &App, model: Model, cur_items: &[Item]) {
             if let Some(outcome) = compute_free_layer_merge(&prev, &cur_items, &st.piece_kinds, &st.rules) {
                 st.undo.push(prev);
                 let msg = st.rules.notify_on_merge.then(|| {
-                    format!(
-                        "Outfit Layers: kept {} ({} layer{})",
-                        outcome.reason,
-                        outcome.preserved_count,
-                        if outcome.preserved_count == 1 { "" } else { "s" }
+                    TR.n(
+                        "layers.kept",
+                        outcome.preserved_count as u64,
+                        &[("what", &reason_text(outcome.reason))],
                     )
                 });
                 Some((outcome.merged, msg))
@@ -766,49 +766,50 @@ pub fn tick(g: &Game<'_>, app: &App, model: Model, cur_items: &[Item]) {
 // Menu pages
 // =================================================================================================
 
+/// A free-layering reason (an English id, see `compute_free_layer_merge`) as the player reads it.
+fn reason_text(reason: &str) -> String {
+    match reason {
+        "Socks + Footwear" => TR.t("layers.reason.socks_footwear"),
+        "Jacket + Dress" => TR.t("layers.reason.jacket_dress"),
+        "Multi-Tops" => TR.t("layers.reason.multi_tops"),
+        "Gear & Belts" => TR.t("layers.reason.gear_belts"),
+        "Hat + Mask/Eyewear" => TR.t("layers.reason.hat_mask"),
+        "layered piece" => TR.t("layers.reason.piece"),
+        other => String::from(other),
+    }
+}
+
 /// The rows of the Outfit Layers page (only the switch while the part is off).
 pub fn rows(st: &LayerState) -> Vec<Row> {
-    let enabled = Row::toggle("Enabled", st.enabled)
-        .description("Outfit Layers on or off. Off stops Free Layering and Merge Next; your pinned base and rules stay saved.");
+    let enabled = Row::toggle(TR.t("common.enabled"), st.enabled).description(TR.t("layers.enabled_desc"));
     if !st.enabled {
         return alloc::vec![enabled];
     }
     let pin_label = if st.pinned_base.is_empty() {
-        String::from("Pin Current Outfit as Base Layer")
+        TR.t("layers.pin")
     } else {
-        format!("Pin Current Outfit as Base Layer ({} pinned)", st.pinned_base.len())
+        TR.n("layers.pin_count", st.pinned_base.len() as u64, &[])
     };
     let undo_label = if st.undo.len() == 0 {
-        String::from("Undo Last Layer")
+        TR.t("layers.undo")
     } else {
-        format!("Undo Last Layer ({} saved)", st.undo.len())
+        TR.n("layers.undo_count", st.undo.len() as u64, &[])
     };
 
     alloc::vec![
         enabled,
-        Row::toggle("Free Layering Mode", st.rules.free_layering)
-            .description("Automatically preserves displaced layers when GTA VI strips a conflicting piece."),
-        Row::action(pin_label).description("Snapshot your current outfit (e.g. Dress or Socks) as your Base Layer."),
-        Row::toggle("Merge Next Equipped Item Onto Base", st.merge_next_onto_pin)
-            .description("Arm this, then equip any Jacket/Slippers/Shirt in wardrobe or Appearance Menu to merge both."),
-        Row::toggle("Allow Socks + Slippers / Sandals", st.rules.socks_with_footwear)
-            .description("Keep Socks on when putting on Slippers, Sandals, Shoes, or Boots (and vice versa)."),
-        Row::toggle("Allow Jackets / Outerwear + Dresses", st.rules.outerwear_with_dresses)
-            .description("Wear Jackets, Coats, Vests, and Gilets over Dresses and full-body outfits."),
-        Row::toggle("Allow Multi-Tops (Shirt + Overshirt/Jacket)", st.rules.multi_tops)
-            .description("Layer multiple Shirts, T-Shirts, Hoodies, and Overshirts without stripping the first top."),
-        Row::toggle("Allow Hats + Masks / Hoods / Eyewear", st.rules.hats_with_facewear)
-            .description("Wear Hats and Helmets together with Masks, Face Wraps, Hoods, and Sunglasses."),
-        Row::toggle("Allow Multi-Gear, Belts & Attachments", st.rules.gear_and_belts).description(
-            "Stack multiple Belts, Drop Leg Pouches, Holsters, Bags, and Gear Attachments together without replacing the previous piece."
-        ),
-        Row::submenu("Browse & Layer Piece").description(
-            "Add any loaded Jacket, Top, Dress, Socks, Footwear, Hat, Gear/Belt, or Accessory directly on top of your outfit."
-        ),
-        Row::action(undo_label).description("Revert to the outfit from before the last layer merge or addition."),
-        Row::action("Clear Pinned Layers").description("Clears your pinned Base Layer snapshot and disarms Merge Next."),
-        Row::toggle("HUD Notifications", st.rules.notify_on_merge)
-            .description("Show a brief notification when layers are merged or preserved."),
+        Row::toggle(TR.t("layers.free"), st.rules.free_layering).description(TR.t("layers.free_desc")),
+        Row::action(pin_label).description(TR.t("layers.pin_desc")),
+        Row::toggle(TR.t("layers.merge_next"), st.merge_next_onto_pin).description(TR.t("layers.merge_next_desc")),
+        Row::toggle(TR.t("layers.rule_socks"), st.rules.socks_with_footwear).description(TR.t("layers.rule_socks_desc")),
+        Row::toggle(TR.t("layers.rule_dress"), st.rules.outerwear_with_dresses).description(TR.t("layers.rule_dress_desc")),
+        Row::toggle(TR.t("layers.rule_tops"), st.rules.multi_tops).description(TR.t("layers.rule_tops_desc")),
+        Row::toggle(TR.t("layers.rule_hats"), st.rules.hats_with_facewear).description(TR.t("layers.rule_hats_desc")),
+        Row::toggle(TR.t("layers.rule_gear"), st.rules.gear_and_belts).description(TR.t("layers.rule_gear_desc")),
+        Row::submenu(TR.t("layers.browse")).description(TR.t("layers.browse_desc")),
+        Row::action(undo_label).description(TR.t("layers.undo_desc")),
+        Row::action(TR.t("layers.clear_pin")).description(TR.t("layers.clear_pin_desc")),
+        Row::toggle(TR.t("layers.notify"), st.rules.notify_on_merge).description(TR.t("layers.notify_desc")),
     ]
 }
 
@@ -816,8 +817,7 @@ fn browse_cat_rows() -> Vec<Row> {
     LayerKind::BROWSE_CATS
         .iter()
         .map(|cat| {
-            Row::submenu(cat.label())
-                .description("Select any piece to layer it ON TOP of your current outfit without stripping existing pieces.")
+            Row::submenu(cat.label()).description(TR.t("layers.cat_desc"))
         })
         .collect()
 }
@@ -827,19 +827,22 @@ fn browse_item_rows(g: &Game<'_>, st: &LayerState) -> Vec<Row> {
         .map(|(_, items)| items.into_iter().map(|i| i.hash).collect())
         .unwrap_or_default();
     if st.browse_items.is_empty() {
-        return alloc::vec![Row::action("(No loaded pieces in this category yet)")
-            .description("Open a wardrobe or Appearance Menu first to stream additional pieces into memory.")];
+        return alloc::vec![Row::action(TR.t("layers.no_pieces")).description(TR.t("layers.no_pieces_desc"))];
     }
     st.browse_items
         .iter()
         .map(|p| {
             let is_worn = worn.contains(&p.hash);
-            let title = if is_worn { format!("[Worn] {}", p.label) } else { p.label.clone() };
-            Row::action(title).description(if is_worn {
-                "Currently worn — select to remove this layer."
+            let title = if is_worn {
+                TR.f("layers.worn", &[("piece", &p.label)])
             } else {
-                "Select to layer directly ON TOP of your current outfit."
-            })
+                p.label.clone()
+            };
+            Row::action(title).description(TR.t(if is_worn {
+                "layers.piece_worn_desc"
+            } else {
+                "layers.piece_desc"
+            }))
         })
         .collect()
 }
@@ -853,7 +856,7 @@ pub fn page(g: &Game<'_>, app: &App) -> Page {
             st.rebase(model, items);
         }
     }
-    Page::new(MAIN, "Outfit Layers", rows(&app.layers.borrow()))
+    Page::new(MAIN, TR.t("part.layers"), rows(&app.layers.borrow()))
 }
 
 /// Rebuilds the open Outfit Layers main page, if it is open.
@@ -866,13 +869,14 @@ pub fn refresh(app: &App, menu: &mut Menu) {
     }
 }
 
+/// Changes a rule and announces it; `label` is its key in the string tables.
 fn set_rule(g: &Game<'_>, app: &App, label: &str, on: bool, f: impl FnOnce(&mut LayerRules)) {
     {
         let mut st = app.layers.borrow_mut();
         f(&mut st.rules);
         st.save(g);
     }
-    let _ = g.notify(&format!("{label}: {}", if on { "ON" } else { "OFF" }));
+    let _ = g.notify(&switched(&TR.t(label), on));
 }
 
 /// Handles an event on an Outfit Layers page (the Enabled switch is handled by the caller).
@@ -883,7 +887,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, e: Event) -> Result<()> {
             row: ROW_FREE_LAYERING,
             on,
         } => {
-            set_rule(g, app, "Free Layering Mode", on, |r| r.free_layering = on);
+            set_rule(g, app, "layers.free", on, |r| r.free_layering = on);
             app.sync_watcher(g);
             refresh(app, menu);
         }
@@ -898,7 +902,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, e: Event) -> Result<()> {
                 st.pin(model, items);
                 st.save(g);
             }
-            let _ = g.notify(&format!("Pinned Base Layer ({count} items)"));
+            let _ = g.notify(&TR.n("layers.pinned", count as u64, &[]));
             refresh(app, menu);
         }
         Event::Toggled {
@@ -919,11 +923,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, e: Event) -> Result<()> {
                     app.layers.borrow_mut().merge_next_onto_pin = true;
                 }
                 app.sync_watcher(g);
-                let _ = g.notify("Merge Next Armed: equip any piece to merge onto Base Layer");
+                let _ = g.notify(&TR.t("layers.merge_armed"));
             } else {
                 app.layers.borrow_mut().merge_next_onto_pin = false;
                 app.sync_watcher(g);
-                let _ = g.notify("Merge Next Onto Base: OFF");
+                let _ = g.notify(&TR.t("layers.merge_off"));
             }
             refresh(app, menu);
         }
@@ -932,41 +936,41 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, e: Event) -> Result<()> {
             row: ROW_RULE_SOCKS_FOOTWEAR,
             on,
         } => {
-            set_rule(g, app, "Socks + Slippers / Footwear", on, |r| r.socks_with_footwear = on);
+            set_rule(g, app, "layers.rule_socks_short", on, |r| r.socks_with_footwear = on);
         }
         Event::Toggled {
             page: MAIN,
             row: ROW_RULE_OUTERWEAR_DRESS,
             on,
         } => {
-            set_rule(g, app, "Jackets / Outerwear + Dresses", on, |r| r.outerwear_with_dresses = on);
+            set_rule(g, app, "layers.rule_dress_short", on, |r| r.outerwear_with_dresses = on);
         }
         Event::Toggled {
             page: MAIN,
             row: ROW_RULE_MULTI_TOPS,
             on,
         } => {
-            set_rule(g, app, "Multi-Tops (Shirt + Overshirt)", on, |r| r.multi_tops = on);
+            set_rule(g, app, "layers.rule_tops_short", on, |r| r.multi_tops = on);
         }
         Event::Toggled {
             page: MAIN,
             row: ROW_RULE_HATS_FACEWEAR,
             on,
         } => {
-            set_rule(g, app, "Hats + Masks / Eyewear", on, |r| r.hats_with_facewear = on);
+            set_rule(g, app, "layers.rule_hats_short", on, |r| r.hats_with_facewear = on);
         }
         Event::Toggled {
             page: MAIN,
             row: ROW_RULE_GEAR_BELTS,
             on,
         } => {
-            set_rule(g, app, "Multi-Gear, Belts & Attachments", on, |r| r.gear_and_belts = on);
+            set_rule(g, app, "layers.rule_gear_short", on, |r| r.gear_and_belts = on);
         }
         Event::Selected {
             page: MAIN,
             row: ROW_BROWSE_PIECE,
         } => {
-            menu.push(Page::new(BROWSE_CATS, "Browse & Layer Piece", browse_cat_rows()));
+            menu.push(Page::new(BROWSE_CATS, TR.t("layers.browse"), browse_cat_rows()));
         }
         Event::Selected { page: BROWSE_CATS, row } => {
             if let Some(&cat) = LayerKind::BROWSE_CATS.get(row) {
@@ -982,7 +986,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, e: Event) -> Result<()> {
                 let (_, cur_items) = capture_player_outfit(g)?;
                 let already_worn = cur_items.iter().any(|i| i.hash == piece.hash);
                 let (next_items, msg) = if already_worn {
-                    (remove_item_hash(&cur_items, piece.hash), format!("Removed layer: {}", piece.label))
+                    (remove_item_hash(&cur_items, piece.hash), TR.f("layers.removed", &[("piece", &piece.label)]))
                 } else {
                     (
                         merge_items_additive(
@@ -992,7 +996,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, e: Event) -> Result<()> {
                                 variant: piece.default_variant,
                             }],
                         ),
-                        format!("Layered on top: {}", piece.label),
+                        TR.f("layers.layered", &[("piece", &piece.label)]),
                     )
                 };
                 app.layers.borrow_mut().undo.push(cur_items);
@@ -1008,10 +1012,10 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, e: Event) -> Result<()> {
         Event::Selected { page: MAIN, row: ROW_UNDO } => {
             let prev = app.layers.borrow_mut().undo.pop();
             if let Some(items) = prev {
-                apply_items(g, app, items, Some(String::from("Outfit Layers: undid last layer")))?;
+                apply_items(g, app, items, Some(TR.t("layers.undone")))?;
                 refresh(app, menu);
             } else {
-                let _ = g.notify("No previous layer to undo");
+                let _ = g.notify(&TR.t("layers.nothing_to_undo"));
             }
         }
         Event::Selected {
@@ -1028,7 +1032,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, e: Event) -> Result<()> {
             }
             app.core.borrow_mut().release_unused_sets();
             app.sync_watcher(g);
-            let _ = g.notify("Cleared Pinned Base Layer");
+            let _ = g.notify(&TR.t("layers.pin_cleared"));
             refresh(app, menu);
         }
         Event::Toggled {
@@ -1036,7 +1040,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, e: Event) -> Result<()> {
             row: ROW_NOTIFY,
             on,
         } => {
-            set_rule(g, app, "HUD Notifications", on, |r| r.notify_on_merge = on);
+            set_rule(g, app, "layers.notify", on, |r| r.notify_on_merge = on);
         }
         _ => {}
     }

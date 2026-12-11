@@ -21,7 +21,6 @@ mod lock;
 mod npc;
 mod shared;
 
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -37,6 +36,37 @@ use crate::shared::{parse_store_text, Core};
 viper::register!(register);
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The mod's text in every language the in-game menu draws (`i18n/*.toml`, English the source).
+pub(crate) static TR: viper::i18n::Strings = viper::i18n::Strings::new(&[
+    ("en", include_str!("../i18n/en.toml")),
+    ("es", include_str!("../i18n/es.toml")),
+    ("pt-BR", include_str!("../i18n/pt-BR.toml")),
+    ("fr", include_str!("../i18n/fr.toml")),
+    ("de", include_str!("../i18n/de.toml")),
+    ("it", include_str!("../i18n/it.toml")),
+    ("ru", include_str!("../i18n/ru.toml")),
+    ("pl", include_str!("../i18n/pl.toml")),
+    ("tr", include_str!("../i18n/tr.toml")),
+    ("uk", include_str!("../i18n/uk.toml")),
+    ("nl", include_str!("../i18n/nl.toml")),
+    ("cs", include_str!("../i18n/cs.toml")),
+    ("sv", include_str!("../i18n/sv.toml")),
+    ("da", include_str!("../i18n/da.toml")),
+    ("nb", include_str!("../i18n/nb.toml")),
+    ("fi", include_str!("../i18n/fi.toml")),
+    ("ro", include_str!("../i18n/ro.toml")),
+    ("hu", include_str!("../i18n/hu.toml")),
+    ("el", include_str!("../i18n/el.toml")),
+    ("id", include_str!("../i18n/id.toml")),
+    ("vi", include_str!("../i18n/vi.toml")),
+]);
+
+/// `"{name}: ON"` / `"{name}: OFF"`, for a switch's notification.
+pub(crate) fn switched(name: &str, on: bool) -> String {
+    let state = TR.t(if on { "common.on" } else { "common.off" });
+    TR.f("common.switched", &[("name", name), ("state", &state)])
+}
 
 const ROOT: u32 = 0;
 const ROW_LOCK: usize = 0;
@@ -179,21 +209,21 @@ impl App {
         let (key, name) = match row {
             ROW_LOCK => {
                 self.lock.borrow_mut().enabled = on;
-                (KEY_LOCK_ON, "Outfit Lock")
+                (KEY_LOCK_ON, "part.lock")
             }
             ROW_LAYERS => {
                 self.layers.borrow_mut().enabled = on;
-                (KEY_LAYERS_ON, "Outfit Layers")
+                (KEY_LAYERS_ON, "part.layers")
             }
             _ => {
                 self.npc.borrow_mut().enabled = on;
-                (KEY_NPC_ON, "NPC Slot Unequip")
+                (KEY_NPC_ON, "part.npc")
             }
         };
         let _ = g.store().set(key, on);
         self.sync_watcher(g);
         npc::ensure_auto_task(g, self);
-        let _ = g.notify(&format!("{name}: {}", if on { "ON" } else { "OFF" }));
+        let _ = g.notify(&switched(&TR.t(name), on));
     }
 
     /// First start: loads everything (after carrying over the replaced mods' settings once) and
@@ -224,10 +254,10 @@ impl App {
         self.sync_watcher(g);
         npc::ensure_auto_task(g, self);
         if lock_resumes {
-            let _ = g.notify("Outfit Lock: restored saved snapshot");
+            let _ = g.notify(&TR.t("root.restored_snapshot"));
         }
         if npc_resumes {
-            let _ = g.notify("NPC Slot Unequip: auto-loaded saved settings");
+            let _ = g.notify(&TR.t("root.npc_autoloaded"));
         }
     }
 }
@@ -287,19 +317,16 @@ struct OutfitToolsMenu {
 
 fn root_rows(app: &App) -> Vec<Row> {
     alloc::vec![
-        Row::submenu("Outfit Lock").detail(app.lock.borrow().status()).description(
-            "Lock your full outfit or single slots against forced swaps; per-character Home / Workout / Outside presets."
-        ),
-        Row::submenu("Outfit Layers").detail(app.layers.borrow().status()).description(
-            "Free layering: jackets over dresses, socks with slippers, multi-tops, hats with masks, stacked gear. Pin a base, browse pieces, undo."
-        ),
-        Row::submenu("NPC Slot Unequip").detail(app.npc.borrow().status()).description(if app.npc_key.is_empty() {
-            String::from("Take chosen clothing slots off nearby NPCs (and optionally you), with Revert All.")
+        Row::submenu(TR.t("part.lock"))
+            .detail(app.lock.borrow().status())
+            .description(TR.t("root.lock_desc")),
+        Row::submenu(TR.t("part.layers"))
+            .detail(app.layers.borrow().status())
+            .description(TR.t("root.layers_desc")),
+        Row::submenu(TR.t("part.npc")).detail(app.npc.borrow().status()).description(if app.npc_key.is_empty() {
+            TR.t("root.npc_desc")
         } else {
-            format!(
-                "Take chosen clothing slots off nearby NPCs (and optionally you), with Revert All. Also on {}.",
-                app.npc_key
-            )
+            TR.f("root.npc_desc_key", &[("key", &app.npc_key)])
         }),
     ]
 }
@@ -326,7 +353,7 @@ impl MenuHandler for OutfitToolsMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
         self.app.touch(g);
         Ok(match self.start {
-            Start::Root => Page::new(ROOT, format!("Outfit Tools v{MOD_VERSION}"), root_rows(&self.app)),
+            Start::Root => Page::new(ROOT, TR.f("root.title", &[("version", MOD_VERSION)]), root_rows(&self.app)),
             Start::Layers => layers::page(g, &self.app),
             Start::Npc => npc::page(&self.app),
         })

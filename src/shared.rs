@@ -423,7 +423,7 @@ pub fn browse_pieces(want: impl Fn(u32) -> bool) -> Vec<CatalogPiece> {
         let label = match names.get(&hash) {
             Some(raw) if raw.contains("PARACHUTE") || raw.starts_with("GARMENT_PHONE") => continue,
             Some(raw) => prettify_piece_name(raw),
-            None => format!("Piece {:08X}", hash),
+            None => crate::TR.f("layers.unknown_piece", &[("hash", &format!("{:08X}", hash))]),
         };
         items.push(CatalogPiece {
             hash,

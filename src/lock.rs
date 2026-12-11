@@ -18,7 +18,7 @@ use viper::menu::{Event, Menu, Page, Row};
 use viper::{Error, Game, Model, Ped, Result, Vec3};
 
 use crate::shared::{self, decode_items, encode_items, Core, Keeper, StateStore};
-use crate::App;
+use crate::{App, TR};
 
 pub const MAIN: u32 = 10;
 pub const PRESETS: u32 = 11;
@@ -65,7 +65,6 @@ const OTHER_MIN_GAP_MS: u64 = 4_000;
 const OTHER_FIGHT_RESTORES: usize = 3;
 const OTHER_FIGHT_WINDOW_MS: u64 = 60_000;
 const OTHER_BACKOFF_MS: u64 = 180_000;
-const HEAT_CLEARED_TOAST: &str = "Outfit changed — police heat cleared!";
 const KEY_CLEAR_HEAT_ON_SWAP: &str = "outfit_lock.clear_heat_on_swap";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,18 +100,30 @@ impl Slot {
         Slot::Accessories,
     ];
 
-    const fn label(self) -> &'static str {
+    /// The slot's id in the string tables (`lock.slot.<id>`, `lock.slot_short.<id>`).
+    const fn id(self) -> &'static str {
         match self {
-            Slot::Hats => "Lock: Hats / Headwear",
-            Slot::Hair => "Lock: Hair",
-            Slot::Shirt => "Lock: Shirts / Tops & Jackets",
-            Slot::Pants => "Lock: Pants / Bottoms",
-            Slot::Underwear => "Lock: Underwear & Socks",
-            Slot::Shoes => "Lock: Shoes / Footwear",
-            Slot::Accessories => "Lock: Accessories (Glasses, Masks, Gloves, Jewelry)",
+            Slot::Hats => "hats",
+            Slot::Hair => "hair",
+            Slot::Shirt => "shirts",
+            Slot::Pants => "pants",
+            Slot::Underwear => "underwear",
+            Slot::Shoes => "shoes",
+            Slot::Accessories => "accessories",
         }
     }
 
+    /// The menu row, in the player's language.
+    fn label_tr(self) -> String {
+        TR.t(&format!("lock.slot.{}", self.id()))
+    }
+
+    /// The short name, in the player's language.
+    fn short_tr(self) -> String {
+        TR.t(&format!("lock.slot_short.{}", self.id()))
+    }
+
+    /// The short English name (also the restore reason a slot drift reports).
     const fn short(self) -> &'static str {
         match self {
             Slot::Hats => "Hats",
@@ -534,6 +545,11 @@ impl PresetKind {
             PresetKind::Outside => "Outside",
         }
     }
+
+    /// The preset's name, in the player's language.
+    fn name_tr(self) -> String {
+        TR.t(&format!("lock.preset.{}", self.key()))
+    }
 }
 
 /// Jason's and Lucia's player models (the same ones the Appearance Menu uses).
@@ -592,6 +608,44 @@ impl Character {
             Character::Other(_) => "Other model",
         }
     }
+
+    /// [`Character::name`] for the player: Jason and Lucia as they are, "this character" translated.
+    fn name_tr(self) -> String {
+        match self {
+            Character::Other(_) => TR.t("lock.char.this_character"),
+            _ => String::from(self.name()),
+        }
+    }
+
+    /// [`Character::title`] for the player.
+    fn title_tr(self) -> String {
+        match self {
+            Character::Other(_) => TR.t("lock.char.other_model"),
+            _ => String::from(self.title()),
+        }
+    }
+}
+
+/// A restore reason (an English id, also logged) as the player reads it.
+fn reason_text(reason: &str) -> String {
+    let key = match reason {
+        "clothing" => "lock.reason.clothing",
+        "full outfit" => "lock.reason.full_outfit",
+        "hair & piercings" => "lock.reason.hair_piercings",
+        "locked outfit" => "lock.reason.locked_outfit",
+        "outfit" => "lock.reason.outfit",
+        "locked slots" => "lock.reason.locked_slots",
+        _ => {
+            if let Some(k) = PresetKind::ALL.iter().find(|k| k.name() == reason) {
+                return k.name_tr();
+            }
+            if let Some(s) = Slot::ALL.iter().find(|s| s.short() == reason) {
+                return s.short_tr();
+            }
+            return String::from(reason);
+        }
+    };
+    TR.t(key)
 }
 
 type PresetSet = [Vec<Item>; 3];
@@ -772,18 +826,18 @@ impl LockState {
     }
 
     /// For the root menu.
-    pub fn status(&self) -> &'static str {
-        if !self.enabled {
-            "Off"
+    pub fn status(&self) -> String {
+        TR.t(if !self.enabled {
+            "status.off"
         } else if self.full_lock {
-            "Full lock"
+            "lock.status.full"
         } else if self.slot_locks.iter().any(|&b| b) {
-            "Slot locks"
+            "lock.status.slots"
         } else if self.auto_home_outside {
-            "Auto presets"
+            "lock.status.auto_presets"
         } else {
-            "On"
-        }
+            "status.on"
+        })
     }
 
     fn slot_mask(&self) -> u8 {
@@ -1172,7 +1226,7 @@ fn finish_apply(g: &Game<'_>, state: &Rc<RefCell<LockState>>, notify: bool, clea
                                 viper::log!("outfit-lock: cleared wanted level ({wanted} -> 0) on outfit change ({reason})");
                                 if decision == HeatClearDecision::ClearAndNotify {
                                     st.record_heat_cleared(now_ms);
-                                    let _ = g.notify(HEAT_CLEARED_TOAST);
+                                    let _ = g.notify(&TR.t("lock.heat_cleared"));
                                     heat_toasted = true;
                                 }
                             }
@@ -1184,7 +1238,7 @@ fn finish_apply(g: &Game<'_>, state: &Rc<RefCell<LockState>>, notify: bool, clea
                 }
             }
             if !heat_toasted && notify {
-                let _ = g.notify(&format!("Outfit Lock: restored {reason}"));
+                let _ = g.notify(&TR.f("lock.restored", &[("what", &reason_text(reason))]));
             }
         }
         Err(e) => {
@@ -1577,71 +1631,47 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model) -> bool {
 
 /// The rows of the Outfit Lock page (only the switch while the part is off).
 pub fn rows(st: &LockState) -> Vec<Row> {
-    let enabled = Row::toggle("Enabled", st.enabled).description(
-        "Outfit Lock on or off. Off pauses every lock and the Home <-> Outside auto-switch; your snapshot and presets stay saved.",
-    );
+    let enabled = Row::toggle(TR.t("common.enabled"), st.enabled).description(TR.t("lock.enabled_desc"));
     if !st.enabled {
         return alloc::vec![enabled];
     }
-    let full_label = if st.clothing_only {
-        "Lock Full Outfit (Clothing Only)"
+    let full_label = TR.t(if st.clothing_only {
+        "lock.full_clothing_only"
     } else {
-        "Lock Full Outfit (All Slots)"
-    };
+        "lock.full_all_slots"
+    });
     let full_desc = if st.has_snapshot() {
         if st.clothing_only {
-            format!(
-                "Locks clothing only ({} clothing items; keeps Hair, Skin, Body & Tattoos). Turn OFF for per-slot locks.",
-                st.locked_clothing_count()
-            )
+            TR.n("lock.full_desc_clothing", st.locked_clothing_count() as u64, &[])
         } else {
-            format!(
-                "Locks every clothing item ({} items). Turn OFF to use individual slot locks below.",
-                st.locked_items.len()
-            )
+            TR.n("lock.full_desc_all", st.locked_items.len() as u64, &[])
         }
     } else if st.clothing_only {
-        String::from("Snapshots your current outfit and locks clothing only (skips Hair, Skin, Body & Tattoos).")
+        TR.t("lock.full_desc_new_clothing")
     } else {
-        String::from("Snapshots your current outfit and locks all slots. Or toggle individual slots below.")
+        TR.t("lock.full_desc_new_all")
     };
     let mut rows = Vec::with_capacity(19);
     rows.push(enabled);
     rows.push(Row::toggle(full_label, st.full_lock).description(full_desc));
-    rows.push(Row::toggle("Clothing Only (Keep Hair/Skin/Tattoos)", st.clothing_only).description(
-        "Excludes Hair, Beard/Brows, Head/Face/Skin, Body Shape, Makeup & Tattoos from Full Outfit Lock, Presets, and Hair slot lock.",
-    ));
+    rows.push(Row::toggle(TR.t("lock.clothing_only"), st.clothing_only).description(TR.t("lock.clothing_only_desc")));
     for slot in Slot::ALL {
-        let slot_desc = if slot == Slot::Hair && st.clothing_only {
-            "Paused while 'Clothing Only' is ON (Hair/Skin/Tattoos are excluded from Full Outfit & Presets)."
+        let slot_desc = TR.t(if slot == Slot::Hair && st.clothing_only {
+            "lock.slot_desc_hair_paused"
         } else {
-            "Only restores this slot if changed; unlocked slots (armor, hats, glasses, etc.) change freely."
-        };
-        rows.push(Row::toggle(slot.label(), st.slot_locks[slot as usize]).description(slot_desc));
+            "lock.slot_desc"
+        });
+        rows.push(Row::toggle(slot.label_tr(), st.slot_locks[slot as usize]).description(slot_desc));
     }
-    rows.push(
-            Row::submenu("Contextual Presets (Home / Workout / Outside)").description(
-                "Per-character (Jason & Lucia each have their own): save & equip Home, Workout, and Outside outfits + auto-switch Home <-> Outside.",
-            ),
-        );
-    rows.push(
-        Row::toggle("Allow Shower / Towel / Swim / Scuba", st.allow_special_events)
-            .description("Pauses lock during showers, towels, swimsuits, and diving gear instead of overriding them."),
-    );
-    rows.push(Row::toggle("Allow Cutscene Outfits", st.allow_cutscenes).description("Pauses lock while a cutscene is playing."));
-    rows.push(Row::toggle("Also Apply to the Other Protagonist", st.other_lead).description(
-        "While you play Jason, Lucia keeps her own locked outfit (and the other way round) whenever she is in the world. Uses the outfit you last locked or equipped on her, or her Home / Outside preset with Auto-Switch. Never during cutscenes; backs off for 3 min if a mission keeps changing it.",
-    ));
-    rows.push(Row::toggle("Clear Heat on Outfit Change", st.clear_heat_on_swap).description(
-        "Clears your wanted level whenever you switch outfits via presets, Home <-> Outside auto-switch, or Restore Locked Outfit Now.",
-    ));
-    rows.push(Row::action("Re-Snapshot Current Outfit").description("Update the locked snapshot to what you are wearing right now."));
-    rows.push(Row::action("Restore Locked Outfit Now").description("Immediately re-apply your snapshotted outfit."));
-    rows.push(
-        Row::toggle("Notify on Auto-Restore", st.notify_on_restore)
-            .description("Show a brief notification whenever a forced clothing swap is blocked."),
-    );
-    rows.push(Row::action("Clear All Locks").description("Turn off all outfit/slot locks and release the saved snapshot (also the other protagonist's)."));
+    rows.push(Row::submenu(TR.t("lock.presets")).description(TR.t("lock.presets_desc")));
+    rows.push(Row::toggle(TR.t("lock.allow_special"), st.allow_special_events).description(TR.t("lock.allow_special_desc")));
+    rows.push(Row::toggle(TR.t("lock.allow_cutscene"), st.allow_cutscenes).description(TR.t("lock.allow_cutscene_desc")));
+    rows.push(Row::toggle(TR.t("lock.other_lead"), st.other_lead).description(TR.t("lock.other_lead_desc")));
+    rows.push(Row::toggle(TR.t("lock.clear_heat"), st.clear_heat_on_swap).description(TR.t("lock.clear_heat_desc")));
+    rows.push(Row::action(TR.t("lock.resnapshot")).description(TR.t("lock.resnapshot_desc")));
+    rows.push(Row::action(TR.t("lock.restore_now")).description(TR.t("lock.restore_now_desc")));
+    rows.push(Row::toggle(TR.t("lock.notify"), st.notify_on_restore).description(TR.t("lock.notify_desc")));
+    rows.push(Row::action(TR.t("lock.clear_all")).description(TR.t("lock.clear_all_desc")));
     rows
 }
 
@@ -1651,59 +1681,55 @@ fn preset_rows(st: &LockState) -> Vec<Row> {
     let fmt_cnt = |k: PresetKind| {
         let n = st.preset(who, k).len();
         if n == 0 {
-            String::from("Not saved")
+            TR.t("lock.preset_not_saved")
         } else {
-            format!("{n} items")
+            TR.n("lock.preset_items", n as u64, &[])
         }
     };
     let home_desc = match st.home_pos {
-        Some(p) => format!("Home zone set at ({:.0}, {:.0}, {:.0}) — enter <18m / exit >24m.", p.x, p.y, p.z),
-        None => String::from("Stand inside your safehouse and select this to mark your Home zone."),
+        Some(p) => TR.f(
+            "lock.home_zone_set",
+            &[
+                ("x", &format!("{:.0}", p.x)),
+                ("y", &format!("{:.0}", p.y)),
+                ("z", &format!("{:.0}", p.z)),
+            ],
+        ),
+        None => TR.t("lock.home_zone_unset"),
     };
-    let equip_desc = if st.clothing_only {
-        format!(
-            "Equips & locks {}'s preset, clothing only (keeps current Hair, Skin, Tattoos, body hair & piercings).",
-            who.name()
-        )
-    } else {
-        format!(
-            "Equips & locks all saved items in {}'s preset (keeps current body hair & piercings).",
-            who.name()
-        )
-    };
-    let save_desc = format!("Saved for {} only; the other protagonist has their own presets.", who.name());
-    let mut rows = alloc::vec![
-        Row::action("Save Current Outfit as: Home")
-            .detail(fmt_cnt(PresetKind::Home))
-            .description(save_desc.clone()),
-        Row::action("Equip & Lock: Home Outfit")
-            .detail(fmt_cnt(PresetKind::Home))
-            .description(equip_desc.clone()),
-        Row::action("Save Current Outfit as: Workout")
-            .detail(fmt_cnt(PresetKind::Workout))
-            .description(save_desc.clone()),
-        Row::action("Equip & Lock: Workout Outfit")
-            .detail(fmt_cnt(PresetKind::Workout))
-            .description(equip_desc.clone()),
-        Row::action("Save Current Outfit as: Outside")
-            .detail(fmt_cnt(PresetKind::Outside))
-            .description(save_desc),
-        Row::action("Equip & Lock: Outside Outfit")
-            .detail(fmt_cnt(PresetKind::Outside))
-            .description(equip_desc),
-        Row::action("Set Home Zone Here").description(home_desc),
-        Row::toggle("Auto-Switch Home <-> Outside", st.auto_home_outside)
-            .description("Automatically equips the current character's Home preset near your Home zone and Outside preset when leaving."),
-    ];
+    let name = who.name_tr();
+    let equip_desc = TR.f(
+        if st.clothing_only {
+            "lock.equip_desc_clothing"
+        } else {
+            "lock.equip_desc_all"
+        },
+        &[("who", &name)],
+    );
+    let save_desc = TR.f("lock.save_desc", &[("who", &name)]);
+    let mut rows = Vec::with_capacity(9);
+    for kind in PresetKind::ALL {
+        let preset = kind.name_tr();
+        rows.push(
+            Row::action(TR.f("lock.save_as", &[("preset", &preset)]))
+                .detail(fmt_cnt(kind))
+                .description(save_desc.clone()),
+        );
+        rows.push(
+            Row::action(TR.f("lock.equip_lock", &[("preset", &preset)]))
+                .detail(fmt_cnt(kind))
+                .description(equip_desc.clone()),
+        );
+    }
+    rows.push(Row::action(TR.t("lock.set_home")).description(home_desc));
+    rows.push(Row::toggle(TR.t("lock.auto_switch"), st.auto_home_outside).description(TR.t("lock.auto_switch_desc")));
     let legacy = st.legacy_count();
     if legacy > 0 {
         rows.push(
-                Row::action(format!("Claim Old Shared Presets for {}", who.title()))
-                    .detail(format!("{legacy} left"))
-                    .description(
-                        "Presets saved before v0.4.5 were shared by Jason & Lucia. Each one moves to its owner automatically when Outfit Lock recognises the head/body it was saved on; this gives the rest to the current character (empty slots only).",
-                    ),
-            );
+            Row::action(TR.f("lock.claim_legacy", &[("who", &who.title_tr())]))
+                .detail(TR.n("lock.claim_legacy_left", legacy as u64, &[]))
+                .description(TR.t("lock.claim_legacy_desc")),
+        );
     }
     rows
 }
@@ -1711,7 +1737,7 @@ fn preset_rows(st: &LockState) -> Vec<Row> {
 /// The Outfit Lock page.
 pub fn page(g: &Game<'_>, app: &App) -> Page {
     let _ = sync_character(g, &app.lock, None);
-    Page::new(MAIN, "Outfit Lock", rows(&app.lock.borrow()))
+    Page::new(MAIN, TR.t("part.lock"), rows(&app.lock.borrow()))
 }
 
 /// Rebuilds the open Outfit Lock page, if one is open.
@@ -1750,7 +1776,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                     c
                 };
                 app.sync_watcher(g);
-                let _ = g.notify(&format!("Full outfit locked & saved ({count} items)"));
+                let _ = g.notify(&TR.n("lock.full_locked", count as u64, &[]));
             } else {
                 {
                     let mut st = app.lock.borrow_mut();
@@ -1758,7 +1784,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                     st.save(g);
                 }
                 app.sync_watcher(g);
-                let _ = g.notify("Full outfit lock: off");
+                let _ = g.notify(&TR.t("lock.full_off"));
             }
             refresh(app, menu);
         }
@@ -1776,11 +1802,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 }
                 st.save(g);
             }
-            let _ = g.notify(if on {
-                "Clothing Only: ON (keeps Hair/Skin/Tattoos)"
+            let _ = g.notify(&TR.t(if on {
+                "lock.clothing_only_on"
             } else {
-                "Clothing Only: OFF (locks all slots)"
-            });
+                "lock.clothing_only_off"
+            }));
             refresh(app, menu);
         }
         Event::Toggled { page: MAIN, row, on } if (ROW_SLOT_BASE..ROW_SLOT_BASE + 7).contains(&row) => {
@@ -1800,9 +1826,12 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             };
             app.sync_watcher(g);
             let msg = if slot == Slot::Hair && on && clothing_only {
-                String::from("Hair: locked (paused while Clothing Only is ON)")
+                TR.t("lock.hair_locked_paused")
             } else {
-                format!("{}: {}", slot.short(), if on { "locked" } else { "unlocked" })
+                TR.f(
+                    if on { "lock.slot_locked" } else { "lock.slot_unlocked" },
+                    &[("slot", &slot.short_tr())],
+                )
             };
             let _ = g.notify(&msg);
             refresh(app, menu);
@@ -1814,7 +1843,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             let who = sync_character(g, &app.lock, None).unwrap_or(Character::Jason);
             menu.push(Page::new(
                 PRESETS,
-                format!("Presets: {}", who.title()),
+                TR.f("lock.presets_title", &[("who", &who.title_tr())]),
                 preset_rows(&app.lock.borrow()),
             ));
         }
@@ -1828,11 +1857,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.allow_special_events = on;
                 st.save(g);
             }
-            let _ = g.notify(if on {
-                "Allow Shower/Swim/Scuba: ON"
+            let _ = g.notify(&TR.t(if on {
+                "lock.allow_special_on"
             } else {
-                "Allow Shower/Swim/Scuba: OFF (strict lock)"
-            });
+                "lock.allow_special_off"
+            }));
         }
         Event::Toggled {
             page: MAIN,
@@ -1844,11 +1873,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.allow_cutscenes = on;
                 st.save(g);
             }
-            let _ = g.notify(if on {
-                "Allow Cutscene Outfits: ON"
+            let _ = g.notify(&TR.t(if on {
+                "lock.allow_cutscene_on"
             } else {
-                "Allow Cutscene Outfits: OFF"
-            });
+                "lock.allow_cutscene_off"
+            }));
         }
         Event::Toggled {
             page: MAIN,
@@ -1865,11 +1894,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.save(g);
             }
             app.sync_watcher(g);
-            let _ = g.notify(if on {
-                "Other protagonist: keeps their own locked outfit"
+            let _ = g.notify(&TR.t(if on {
+                "lock.other_lead_on"
             } else {
-                "Other protagonist: left alone"
-            });
+                "lock.other_lead_off"
+            }));
             refresh(app, menu);
         }
         Event::Toggled {
@@ -1882,11 +1911,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.clear_heat_on_swap = on;
                 st.save(g);
             }
-            let _ = g.notify(if on {
-                "Clear Heat on Outfit Change: ON"
+            let _ = g.notify(&TR.t(if on {
+                "lock.clear_heat_on"
             } else {
-                "Clear Heat on Outfit Change: OFF"
-            });
+                "lock.clear_heat_off"
+            }));
             refresh(app, menu);
         }
         Event::Selected { page: PRESETS, row } if matches!(row, PROW_SAVE_HOME | PROW_SAVE_WORKOUT | PROW_SAVE_OUTSIDE) => {
@@ -1901,7 +1930,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             let items = sorted_items(g, cur);
             cur.release(g);
             if items.is_empty() {
-                let _ = g.notify("Could not read current outfit");
+                let _ = g.notify(&TR.t("lock.read_failed"));
             } else {
                 let n = items.len();
                 let who = sync_character(g, &app.lock, Some((model, &items))).unwrap_or(Character::of(model));
@@ -1910,7 +1939,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                     st.set_preset(who, kind, items);
                     st.save(g);
                 }
-                let _ = g.notify(&format!("Saved {}'s {} outfit ({n} items)", who.title(), kind.name()));
+                let _ = g.notify(&TR.n(
+                    "lock.preset_saved",
+                    n as u64,
+                    &[("who", &who.title_tr()), ("preset", &kind.name_tr())],
+                ));
                 refresh(app, menu);
             }
         }
@@ -1925,7 +1958,10 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             let who = sync_character(g, &app.lock, None).unwrap_or(Character::of(model));
             let items = app.lock.borrow().preset(who, kind);
             if items.is_empty() {
-                let _ = g.notify(&format!("No {} outfit saved for {} yet", kind.name(), who.title()));
+                let _ = g.notify(&TR.f(
+                    "lock.preset_missing",
+                    &[("preset", &kind.name_tr()), ("who", &who.title_tr())],
+                ));
             } else {
                 equip_preset_items(g, app, model, items, true, kind.name())?;
             }
@@ -1941,7 +1977,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.in_home_zone = Some(true);
                 st.save(g);
             }
-            let _ = g.notify("Home zone saved at your current position!");
+            let _ = g.notify(&TR.t("lock.home_saved"));
             refresh(app, menu);
         }
         Event::Selected {
@@ -1955,10 +1991,14 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.save(g);
                 r
             };
+            let got = TR.n("lock.claimed", claimed as u64, &[("who", &who.title_tr())]);
             let msg = if left > 0 {
-                format!("{} got {claimed} old preset(s); {left} kept (slot already saved)", who.title())
+                TR.f(
+                    "lock.claimed_kept",
+                    &[("claimed", &got), ("kept", &TR.n("lock.claimed_left", left as u64, &[]))],
+                )
             } else {
-                format!("{} got {claimed} old preset(s)", who.title())
+                got
             };
             let _ = g.notify(&msg);
             refresh(app, menu);
@@ -1975,11 +2015,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.save(g);
             }
             app.sync_watcher(g);
-            let _ = g.notify(if on {
-                "Auto-Switch Home <-> Outside: ON"
+            let _ = g.notify(&TR.t(if on {
+                "lock.auto_switch_on"
             } else {
-                "Auto-Switch Home <-> Outside: OFF"
-            });
+                "lock.auto_switch_off"
+            }));
             refresh(app, menu);
         }
         Event::Toggled {
@@ -1992,7 +2032,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.notify_on_restore = on;
                 st.save(g);
             }
-            let _ = g.notify(&format!("Notify on restore: {}", if on { "on" } else { "off" }));
+            let _ = g.notify(&TR.t(if on { "lock.notify_on" } else { "lock.notify_off" }));
         }
         Event::Selected {
             page: MAIN,
@@ -2002,7 +2042,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 let mut st = app.lock.borrow_mut();
                 snapshot_current(g, &mut st)?
             };
-            let _ = g.notify(&format!("Re-snapshotted & saved outfit ({count} items)"));
+            let _ = g.notify(&TR.n("lock.resnapshotted", count as u64, &[]));
             refresh(app, menu);
         }
         Event::Selected {
@@ -2050,7 +2090,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                     apply_items(g, app, target, true, changed, "outfit")?;
                 }
             } else {
-                let _ = g.notify("No outfit snapshotted yet");
+                let _ = g.notify(&TR.t("lock.no_snapshot"));
             }
         }
         Event::Selected {
@@ -2069,7 +2109,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.save(g);
             }
             app.sync_watcher(g);
-            let _ = g.notify("Outfit Lock cleared");
+            let _ = g.notify(&TR.t("lock.cleared"));
             refresh(app, menu);
         }
         _ => {}
