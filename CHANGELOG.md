@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.5.10
+
+- **New: several Homes, each with its own radius** (F7 > Outfit Lock > Contextual Presets). Auto-Switch
+  Home <-> Outside used to know one Home spot with a fixed 18 m radius. Now:
+  - **Add Current Spot as a Home** marks where you stand as a Home (up to 10). Standing inside a Home,
+    it moves that Home to your spot instead of adding another.
+  - **Homes** lists them with their radius and how far away you are. Open one to change its
+    **Radius** (10 / 18 / 25 / 40 / 60 / 100 / 150 / 250 m), **Move This Home Here** or
+    **Remove This Home**.
+  - You count as Home inside any Home's radius and as Outside once you are 6 m past every Home's
+    radius. The other protagonist (Also Apply to the Other Protagonist) uses the same Homes.
+  - Your existing Home zone carries over as Home 1 with its old 18 m radius, so nothing changes
+    until you add Homes or change a radius. Homes are saved with the mod's settings.
+
 ## v0.5.9
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,

@@ -28,7 +28,7 @@ source = "git+https://github.com/viper-community/viper?rev=084941115bf3ecf094859
 
 [[package]]
 name = "viper-outfit-lock"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "viper",
  "viper-npc-index",

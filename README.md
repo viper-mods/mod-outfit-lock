@@ -6,7 +6,8 @@ Enabled switch:
 - **Outfit Lock**: lock your full outfit, or single clothing slots (hats, hair, tops, bottoms,
   underwear, shoes, accessories), against forced clothing changes. A Clothing Only mode leaves hair,
   skin, makeup and tattoos alone. Jason and Lucia each get Home, Workout and Outside presets, with an
-  optional automatic Home <-> Outside switch. Optionally, the protagonist you aren't playing keeps
+  optional automatic Home <-> Outside switch. Mark as many places as you like as Home (up to 10),
+  each with its own radius. Optionally, the protagonist you aren't playing keeps
   their own locked outfit too.
 - **Outfit Layers**: free layering. Wear jackets over dresses, socks with slippers, several tops,
   hats with masks or glasses, and stacked belts, pouches, holsters and gear. Pin a base outfit and

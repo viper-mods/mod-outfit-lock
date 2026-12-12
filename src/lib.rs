@@ -313,6 +313,8 @@ enum Start {
 struct OutfitToolsMenu {
     app: App,
     start: Start,
+    /// When the Homes pages were last redrawn (they show live distances).
+    live_ms: u64,
 }
 
 fn root_rows(app: &App) -> Vec<Row> {
@@ -332,7 +334,7 @@ fn root_rows(app: &App) -> Vec<Row> {
 }
 
 impl OutfitToolsMenu {
-    fn refresh(&self, menu: &mut Menu) {
+    fn refresh(&self, g: &Game<'_>, menu: &mut Menu) {
         let app = &self.app;
         match menu.page().map(|p| p.id) {
             Some(ROOT) => {
@@ -341,7 +343,7 @@ impl OutfitToolsMenu {
                     p.set_rows(rows);
                 }
             }
-            Some(lock::MAIN | lock::PRESETS) => lock::refresh(app, menu),
+            Some(lock::MAIN | lock::PRESETS | lock::HOMES | lock::HOME) => lock::refresh(g, app, menu),
             Some(layers::MAIN) => layers::refresh(app, menu),
             Some(npc::MAIN) => npc::refresh(app, menu),
             _ => {}
@@ -375,7 +377,7 @@ impl MenuHandler for OutfitToolsMenu {
                 on,
             } => {
                 app.set_enabled(g, ROW_LOCK, on);
-                self.refresh(menu);
+                self.refresh(g, menu);
             }
             Event::Toggled {
                 page: layers::MAIN,
@@ -383,7 +385,7 @@ impl MenuHandler for OutfitToolsMenu {
                 on,
             } => {
                 app.set_enabled(g, ROW_LAYERS, on);
-                self.refresh(menu);
+                self.refresh(g, menu);
             }
             Event::Toggled {
                 page: npc::MAIN,
@@ -391,14 +393,14 @@ impl MenuHandler for OutfitToolsMenu {
                 on,
             } => {
                 app.set_enabled(g, ROW_NPC, on);
-                self.refresh(menu);
+                self.refresh(g, menu);
             }
             Event::Selected {
-                page: lock::MAIN | lock::PRESETS,
+                page: lock::MAIN | lock::PRESETS | lock::HOMES | lock::HOME,
                 ..
             }
             | Event::Toggled {
-                page: lock::MAIN | lock::PRESETS,
+                page: lock::MAIN | lock::PRESETS | lock::HOMES | lock::HOME,
                 ..
             } => lock::event(g, &app, menu, event)?,
             Event::Selected { page, .. } | Event::Toggled { page, .. } if page / 10 == layers::MAIN / 10 => {
@@ -408,6 +410,19 @@ impl MenuHandler for OutfitToolsMenu {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Keeps the Homes pages' distances current (twice a second), and the Presets page's Home count
+    /// after coming back from them.
+    fn tick(&mut self, g: &Game<'_>, menu: &mut Menu) {
+        if !matches!(menu.page().map(|p| p.id), Some(lock::PRESETS | lock::HOMES | lock::HOME)) {
+            return;
+        }
+        let now = g.now_ms();
+        if now.saturating_sub(self.live_ms) >= 500 {
+            self.live_ms = now;
+            self.refresh(g, menu);
+        }
     }
 }
 
@@ -444,6 +459,7 @@ fn register(m: &mut Mod) {
         OutfitToolsMenu {
             app: app.clone(),
             start: Start::Root,
+            live_ms: 0,
         },
     );
     m.named_menu(
@@ -452,7 +468,16 @@ fn register(m: &mut Mod) {
         OutfitToolsMenu {
             app: app.clone(),
             start: Start::Npc,
+            live_ms: 0,
         },
     );
-    m.named_menu("layers_menu", Key::None, OutfitToolsMenu { app, start: Start::Layers });
+    m.named_menu(
+        "layers_menu",
+        Key::None,
+        OutfitToolsMenu {
+            app,
+            start: Start::Layers,
+            live_ms: 0,
+        },
+    );
 }

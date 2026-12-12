@@ -22,6 +22,10 @@ use crate::{App, TR};
 
 pub const MAIN: u32 = 10;
 pub const PRESETS: u32 = 11;
+/// The list of Homes.
+pub const HOMES: u32 = 12;
+/// One Home: radius, move, remove.
+pub const HOME: u32 = 13;
 
 pub const ROW_ENABLED: usize = 0;
 const ROW_FULL_LOCK: usize = 1;
@@ -44,12 +48,30 @@ const PROW_SAVE_WORKOUT: usize = 2;
 const PROW_EQUIP_WORKOUT: usize = 3;
 const PROW_SAVE_OUTSIDE: usize = 4;
 const PROW_EQUIP_OUTSIDE: usize = 5;
-const PROW_SET_HOME_POS: usize = 6;
-const PROW_AUTO_HOME_OUTSIDE: usize = 7;
-const PROW_CLAIM_LEGACY: usize = 8;
+const PROW_ADD_HOME: usize = 6;
+const PROW_HOMES: usize = 7;
+const PROW_AUTO_HOME_OUTSIDE: usize = 8;
+const PROW_CLAIM_LEGACY: usize = 9;
 
-const HOME_ENTER_DIST_SQ: f32 = 18.0 * 18.0;
-const HOME_EXIT_DIST_SQ: f32 = 24.0 * 24.0;
+// Homes page rows: "Add current spot", then one row per Home.
+const HROW_ADD: usize = 0;
+const HROW_FIRST_HOME: usize = 1;
+
+// One Home's page rows.
+const EROW_RADIUS: usize = 0;
+const EROW_MOVE_HERE: usize = 1;
+const EROW_REMOVE: usize = 2;
+
+/// The radii a Home cycles through (metres). 18 m is the radius every Home had before 0.5.10.
+const HOME_RADII: [f32; 8] = [10.0, 18.0, 25.0, 40.0, 60.0, 100.0, 150.0, 250.0];
+const DEFAULT_HOME_RADIUS: f32 = 18.0;
+/// You leave a Home this far past its radius (hysteresis, so its edge doesn't flip-flop).
+const HOME_EXIT_MARGIN: f32 = 6.0;
+const MAX_HOMES: usize = 10;
+/// `x,y,z,radius;x,y,z,radius;...`
+const KEY_HOMES: &str = "outfit_lock.homes";
+/// Before 0.5.10: the one Home zone, `x,y,z` (radius 18 m). Migrated to [`KEY_HOMES`].
+const KEY_HOME_POS_LEGACY: &str = "outfit_lock.home_pos";
 
 const COOLDOWN_TICKS: u8 = 4; // ~1.6s grace window after each restore
 const HEAT_CLEAR_COOLDOWN_MS: u64 = 3_000;
@@ -689,8 +711,11 @@ pub struct LockState {
     clear_heat_on_swap: bool,
     last_heat_clear_ms: Option<u64>,
     auto_home_outside: bool,
-    home_pos: Option<Vec3>,
+    /// The places that count as Home for Auto-Switch, each with its own radius.
+    homes: Vec<Home>,
     in_home_zone: Option<bool>,
+    /// The Home the Home page edits (index into `homes`).
+    editing_home: usize,
     /// Per-character presets, by `Character::key`.
     presets: BTreeMap<String, PresetSet>,
     /// Pre-0.4.5 presets shared by both protagonists, not yet given to one of them.
@@ -719,6 +744,69 @@ pub struct LockState {
     /// Body hair / piercings memory for the other protagonist's ped.
     other_kept: KeptTracker,
     other: OtherWatch,
+}
+
+/// A place that counts as Home for Auto-Switch: inside `radius` metres of `pos`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Home {
+    pos: Vec3,
+    radius: f32,
+}
+
+impl Home {
+    fn new(pos: Vec3) -> Self {
+        Self {
+            pos,
+            radius: DEFAULT_HOME_RADIUS,
+        }
+    }
+
+    fn dist(&self, p: Vec3) -> f32 {
+        self.pos.distance(p)
+    }
+
+    /// Inside the Home: Auto-Switch puts the Home preset on.
+    fn contains(&self, p: Vec3) -> bool {
+        self.dist(p) < self.radius
+    }
+
+    /// Clearly out of the Home (past the radius plus the margin).
+    fn left(&self, p: Vec3) -> bool {
+        self.dist(p) > self.radius + HOME_EXIT_MARGIN
+    }
+
+    /// The next radius in [`HOME_RADII`] (wrapping round).
+    fn next_radius(&self) -> f32 {
+        HOME_RADII.iter().copied().find(|&r| r > self.radius + 0.5).unwrap_or(HOME_RADII[0])
+    }
+}
+
+fn encode_homes(homes: &[Home]) -> String {
+    let parts: Vec<String> = homes
+        .iter()
+        .map(|h| format!("{:.2},{:.2},{:.2},{:.0}", h.pos.x, h.pos.y, h.pos.z, h.radius))
+        .collect();
+    parts.join(";")
+}
+
+/// Parses `x,y,z[,radius]` entries separated by `;` (a missing radius is the old 18 m).
+fn decode_homes(raw: &str) -> Vec<Home> {
+    let mut out = Vec::new();
+    for part in raw.split(';') {
+        let nums: Vec<f32> = part.split(',').filter_map(|n| n.trim().parse::<f32>().ok()).collect();
+        if nums.len() < 3 || nums.len() != part.split(',').count() || nums.iter().any(|n| !n.is_finite()) {
+            continue;
+        }
+        let radius = nums.get(3).copied().filter(|r| *r >= 1.0).unwrap_or(DEFAULT_HOME_RADIUS);
+        out.push(Home {
+            pos: Vec3::new(nums[0], nums[1], nums[2]),
+            radius,
+        });
+        if out.len() == MAX_HOMES {
+            break;
+        }
+    }
+    out
 }
 
 /// Rate limit and back-off for dressing the other protagonist.
@@ -780,8 +868,9 @@ impl LockState {
             clear_heat_on_swap: false,
             last_heat_clear_ms: None,
             auto_home_outside: false,
-            home_pos: None,
+            homes: Vec::new(),
             in_home_zone: None,
+            editing_home: 0,
             presets: BTreeMap::new(),
             legacy_presets: [Vec::new(), Vec::new(), Vec::new()],
             character: None,
@@ -887,14 +976,12 @@ impl LockState {
                 _ => s.remove_key(&k),
             }
         }
-        match self.home_pos {
-            Some(p) => {
-                s.set_str("outfit_lock.home_pos", &format!("{:.2},{:.2},{:.2}", p.x, p.y, p.z));
-            }
-            None => {
-                s.remove_key("outfit_lock.home_pos");
-            }
+        if self.homes.is_empty() {
+            s.remove_key(KEY_HOMES);
+        } else {
+            s.set_str(KEY_HOMES, &encode_homes(&self.homes));
         }
+        s.remove_key(KEY_HOME_POS_LEGACY);
         for kind in PresetKind::ALL {
             let k = format!("{PRESET_PREFIX}{}", kind.key());
             let items = &self.legacy_presets[kind as usize];
@@ -949,14 +1036,11 @@ impl LockState {
                 }
             }
         }
-        if let Some(pos_str) = s.get_str("outfit_lock.home_pos") {
-            let mut it = pos_str.split(',');
-            if let (Some(xs), Some(ys), Some(zs)) = (it.next(), it.next(), it.next()) {
-                if let (Ok(x), Ok(y), Ok(z)) = (xs.trim().parse::<f32>(), ys.trim().parse::<f32>(), zs.trim().parse::<f32>()) {
-                    self.home_pos = Some(Vec3::new(x, y, z));
-                }
-            }
-        }
+        // The Homes; before 0.5.10 one Home zone with an 18 m radius.
+        self.homes = match s.get_str(KEY_HOMES) {
+            Some(raw) => decode_homes(&raw),
+            None => s.get_str(KEY_HOME_POS_LEGACY).map(|raw| decode_homes(&raw)).unwrap_or_default(),
+        };
         for (rest, raw) in s.entries_with_prefix(PRESET_PREFIX) {
             // "home" (pre-0.4.5, shared) or "<character>.home".
             let (who, kind) = match rest.rsplit_once('.') {
@@ -1003,13 +1087,14 @@ impl LockState {
         let locked = self.locked_items.clone();
         self.refresh_piece_slots_for(&locked);
         viper::log!(
-            "outfit-lock: restored saved state ({} locked items, full={}, clothing_only={}, clear_heat={}, mask=0x{:02x}, auto_home={})",
+            "outfit-lock: restored saved state ({} locked items, full={}, clothing_only={}, clear_heat={}, mask=0x{:02x}, auto_home={}, homes=[{}])",
             self.locked_items.len(),
             self.full_lock,
             self.clothing_only,
             self.clear_heat_on_swap,
             mask,
-            self.auto_home_outside
+            self.auto_home_outside,
+            encode_homes(&self.homes)
         );
         self.any_active()
     }
@@ -1091,6 +1176,60 @@ impl LockState {
                 .filter(|i| is_clothing_item(&self.piece_slots, i.hash))
                 .count()
         }
+    }
+
+    /// Auto-Switch at `pos`: `Some(true)` to switch to Home (inside any Home's radius),
+    /// `Some(false)` to switch to Outside (past every Home's radius plus the margin), `None` to stay
+    /// (no Homes, no change, or in a Home's margin band).
+    fn home_switch(&self, pos: Vec3) -> Option<bool> {
+        if self.homes.is_empty() {
+            return None;
+        }
+        let inside = self.homes.iter().any(|h| h.contains(pos));
+        let outside = self.homes.iter().all(|h| h.left(pos));
+        match self.in_home_zone {
+            Some(true) if outside => Some(false),
+            Some(false) | None if inside => Some(true),
+            None if outside => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The Home `pos` is inside (the nearest one when several overlap).
+    fn home_at(&self, pos: Vec3) -> Option<usize> {
+        self.homes
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.contains(pos))
+            .min_by(|a, b| a.1.dist(pos).total_cmp(&b.1.dist(pos)))
+            .map(|(i, _)| i)
+    }
+
+    /// For the log: each Home's distance and radius from `pos`.
+    fn homes_summary(&self, pos: Vec3) -> String {
+        let parts: Vec<String> = self
+            .homes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| format!("home {} {:.1} m (r {:.0})", i + 1, h.dist(pos), h.radius))
+            .collect();
+        parts.join(", ")
+    }
+
+    /// "Add Current Spot as a Home": inside a Home, moves that Home to `pos`; else adds a Home at
+    /// `pos`. Returns the Home's index and whether it was added, or `None` at [`MAX_HOMES`].
+    fn add_or_move_home(&mut self, pos: Vec3) -> Option<(usize, bool)> {
+        if let Some(i) = self.home_at(pos) {
+            self.homes[i].pos = pos;
+            self.in_home_zone = Some(true);
+            return Some((i, false));
+        }
+        if self.homes.len() >= MAX_HOMES {
+            return None;
+        }
+        self.homes.push(Home::new(pos));
+        self.in_home_zone = Some(true);
+        Some((self.homes.len() - 1, true))
     }
 
     fn preset(&self, who: Character, kind: PresetKind) -> Vec<Item> {
@@ -1329,7 +1468,7 @@ fn equip_preset_items(g: &Game<'_>, app: &App, model: Model, preset_items: Vec<I
 /// Outfits") no cutscene plays. Returns whether it started dressing the player.
 pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[Item]) -> bool {
     let state = &app.lock;
-    let (full_lock, has_slot_locks, locked_model, allow_special, auto_home, home_pos) = {
+    let (full_lock, has_slot_locks, locked_model, allow_special, auto_home) = {
         let st = state.borrow();
         (
             st.full_lock,
@@ -1337,7 +1476,6 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
             st.locked_model,
             st.allow_special_events,
             st.auto_home_outside,
-            st.home_pos,
         )
     };
 
@@ -1357,27 +1495,24 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         return false;
     };
 
-    // Auto-switch Home <-> Outside preset based on saved Home zone (with 18m/24m hysteresis).
+    // Auto-switch Home <-> Outside preset: Home inside any Home's radius, Outside once past every
+    // Home's radius plus the margin (hysteresis).
     if auto_home {
-        if let (Some(hp), Ok(pos)) = (home_pos, me.position()) {
-            let dx = pos.x - hp.x;
-            let dy = pos.y - hp.y;
-            let dz = pos.z - hp.z;
-            let dsq = dx * dx + dy * dy + dz * dz;
-            let switch_to: Option<(bool, PresetKind)> = {
-                let st = state.borrow();
-                match st.in_home_zone {
-                    Some(true) if dsq > HOME_EXIT_DIST_SQ => Some((false, PresetKind::Outside)),
-                    Some(false) if dsq < HOME_ENTER_DIST_SQ => Some((true, PresetKind::Home)),
-                    None if dsq < HOME_ENTER_DIST_SQ => Some((true, PresetKind::Home)),
-                    None if dsq > HOME_EXIT_DIST_SQ => Some((false, PresetKind::Outside)),
-                    _ => None,
-                }
-            };
-            if let Some((now_home, kind)) = switch_to {
+        if let Ok(pos) = me.position() {
+            let switch_to = state.borrow().home_switch(pos);
+            if let Some(now_home) = switch_to {
+                let kind = if now_home { PresetKind::Home } else { PresetKind::Outside };
                 let items = {
                     let mut st = state.borrow_mut();
                     st.in_home_zone = Some(now_home);
+                    viper::log!(
+                        "outfit-lock: auto-switch -> {} at ({:.1}, {:.1}, {:.1}); {}",
+                        kind.name(),
+                        pos.x,
+                        pos.y,
+                        pos.z,
+                        st.homes_summary(pos)
+                    );
                     st.preset(who, kind)
                 };
                 if !items.is_empty() {
@@ -1458,10 +1593,9 @@ impl LockState {
     /// What the other protagonist `who` should wear at `pos`: with Auto-Switch, their Home or
     /// Outside preset for where they stand; else the outfit last locked or equipped on them.
     fn other_lead_outfit(&self, who: Character, pos: Option<Vec3>) -> Option<(Vec<Item>, &'static str)> {
-        if self.auto_home_outside {
-            if let (Some(hp), Some(p)) = (self.home_pos, pos) {
-                let (dx, dy, dz) = (p.x - hp.x, p.y - hp.y, p.z - hp.z);
-                let home = dx * dx + dy * dy + dz * dz < HOME_ENTER_DIST_SQ;
+        if self.auto_home_outside && !self.homes.is_empty() {
+            if let Some(p) = pos {
+                let home = self.homes.iter().any(|h| h.contains(p));
                 let kind = if home { PresetKind::Home } else { PresetKind::Outside };
                 let items = self.preset(who, kind);
                 if !items.is_empty() {
@@ -1686,17 +1820,6 @@ fn preset_rows(st: &LockState) -> Vec<Row> {
             TR.n("lock.preset_items", n as u64, &[])
         }
     };
-    let home_desc = match st.home_pos {
-        Some(p) => TR.f(
-            "lock.home_zone_set",
-            &[
-                ("x", &format!("{:.0}", p.x)),
-                ("y", &format!("{:.0}", p.y)),
-                ("z", &format!("{:.0}", p.z)),
-            ],
-        ),
-        None => TR.t("lock.home_zone_unset"),
-    };
     let name = who.name_tr();
     let equip_desc = TR.f(
         if st.clothing_only {
@@ -1721,7 +1844,12 @@ fn preset_rows(st: &LockState) -> Vec<Row> {
                 .description(equip_desc.clone()),
         );
     }
-    rows.push(Row::action(TR.t("lock.set_home")).description(home_desc));
+    rows.push(Row::action(TR.t("lock.add_home")).description(TR.t("lock.add_home_desc")));
+    rows.push(
+        Row::submenu(TR.t("lock.homes"))
+            .detail(homes_count(st))
+            .description(TR.t("lock.homes_desc")),
+    );
     rows.push(Row::toggle(TR.t("lock.auto_switch"), st.auto_home_outside).description(TR.t("lock.auto_switch_desc")));
     let legacy = st.legacy_count();
     if legacy > 0 {
@@ -1734,6 +1862,77 @@ fn preset_rows(st: &LockState) -> Vec<Row> {
     rows
 }
 
+/// "2 Homes" / "No Home yet".
+fn homes_count(st: &LockState) -> String {
+    if st.homes.is_empty() {
+        TR.t("lock.homes_none")
+    } else {
+        TR.f("lock.homes_count", &[("count", &format!("{}", st.homes.len()))])
+    }
+}
+
+fn metres(v: f32) -> String {
+    format!("{v:.0}")
+}
+
+/// The Homes page: "Add Current Spot as a Home", then each Home with its radius and how far the
+/// player (at `pos`) is from it.
+fn homes_rows(st: &LockState, pos: Option<Vec3>) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(st.homes.len() + 1);
+    rows.push(
+        Row::action(TR.t("lock.add_home"))
+            .detail(homes_count(st))
+            .description(TR.t("lock.add_home_desc")),
+    );
+    let here = pos.and_then(|p| st.home_at(p));
+    for (i, h) in st.homes.iter().enumerate() {
+        let n = format!("{}", i + 1);
+        let detail = match pos {
+            Some(_) if here == Some(i) => TR.f("lock.home_detail_here", &[("radius", &metres(h.radius))]),
+            Some(p) => TR.f(
+                "lock.home_detail_away",
+                &[("radius", &metres(h.radius)), ("dist", &metres(h.dist(p)))],
+            ),
+            None => TR.f("lock.home_detail", &[("radius", &metres(h.radius))]),
+        };
+        rows.push(Row::submenu(TR.f("lock.home_n", &[("n", &n)])).detail(detail).description(TR.f(
+            "lock.home_desc",
+            &[
+                ("x", &metres(h.pos.x)),
+                ("y", &metres(h.pos.y)),
+                ("z", &metres(h.pos.z)),
+                ("radius", &metres(h.radius)),
+                ("exit", &metres(h.radius + HOME_EXIT_MARGIN)),
+            ],
+        )));
+    }
+    rows
+}
+
+/// One Home's page: radius, move here, remove.
+fn home_rows(st: &LockState, pos: Option<Vec3>) -> Vec<Row> {
+    let Some(h) = st.homes.get(st.editing_home) else {
+        return Vec::new();
+    };
+    let radii: Vec<String> = HOME_RADII.iter().map(|&r| metres(r)).collect();
+    let mut radius = Row::action(TR.f("lock.home_radius", &[("radius", &metres(h.radius))])).description(TR.f(
+        "lock.home_radius_desc",
+        &[("radii", &radii.join(" / ")), ("margin", &metres(HOME_EXIT_MARGIN))],
+    ));
+    if let Some(p) = pos {
+        radius = radius.detail(TR.f("lock.home_dist", &[("dist", &metres(h.dist(p)))]));
+    }
+    alloc::vec![
+        radius,
+        Row::action(TR.t("lock.home_move")).description(TR.t("lock.home_move_desc")),
+        Row::action(TR.t("lock.home_remove")).description(TR.t("lock.home_remove_desc")),
+    ]
+}
+
+fn player_pos(g: &Game<'_>) -> Option<Vec3> {
+    g.player().ok()?.position().ok()
+}
+
 /// The Outfit Lock page.
 pub fn page(g: &Game<'_>, app: &App) -> Page {
     let _ = sync_character(g, &app.lock, None);
@@ -1741,11 +1940,13 @@ pub fn page(g: &Game<'_>, app: &App) -> Page {
 }
 
 /// Rebuilds the open Outfit Lock page, if one is open.
-pub fn refresh(app: &App, menu: &mut Menu) {
+pub fn refresh(g: &Game<'_>, app: &App, menu: &mut Menu) {
     let id = menu.page_mut().map(|p| p.id);
     let rows = match id {
         Some(MAIN) => rows(&app.lock.borrow()),
         Some(PRESETS) => preset_rows(&app.lock.borrow()),
+        Some(HOMES) => homes_rows(&app.lock.borrow(), player_pos(g)),
+        Some(HOME) => home_rows(&app.lock.borrow(), player_pos(g)),
         _ => return,
     };
     if let Some(p) = menu.page_mut() {
@@ -1786,7 +1987,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 app.sync_watcher(g);
                 let _ = g.notify(&TR.t("lock.full_off"));
             }
-            refresh(app, menu);
+            refresh(g, app, menu);
         }
         Event::Toggled {
             page: MAIN,
@@ -1807,7 +2008,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             } else {
                 "lock.clothing_only_off"
             }));
-            refresh(app, menu);
+            refresh(g, app, menu);
         }
         Event::Toggled { page: MAIN, row, on } if (ROW_SLOT_BASE..ROW_SLOT_BASE + 7).contains(&row) => {
             let idx = row - ROW_SLOT_BASE;
@@ -1834,7 +2035,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 )
             };
             let _ = g.notify(&msg);
-            refresh(app, menu);
+            refresh(g, app, menu);
         }
         Event::Selected {
             page: MAIN,
@@ -1899,7 +2100,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             } else {
                 "lock.other_lead_off"
             }));
-            refresh(app, menu);
+            refresh(g, app, menu);
         }
         Event::Toggled {
             page: MAIN,
@@ -1916,7 +2117,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             } else {
                 "lock.clear_heat_off"
             }));
-            refresh(app, menu);
+            refresh(g, app, menu);
         }
         Event::Selected { page: PRESETS, row } if matches!(row, PROW_SAVE_HOME | PROW_SAVE_WORKOUT | PROW_SAVE_OUTSIDE) => {
             let kind = match row {
@@ -1944,7 +2145,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                     n as u64,
                     &[("who", &who.title_tr()), ("preset", &kind.name_tr())],
                 ));
-                refresh(app, menu);
+                refresh(g, app, menu);
             }
         }
         Event::Selected { page: PRESETS, row } if matches!(row, PROW_EQUIP_HOME | PROW_EQUIP_WORKOUT | PROW_EQUIP_OUTSIDE) => {
@@ -1968,17 +2169,121 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
         }
         Event::Selected {
             page: PRESETS,
-            row: PROW_SET_HOME_POS,
+            row: PROW_ADD_HOME,
+        }
+        | Event::Selected {
+            page: HOMES,
+            row: HROW_ADD,
+        } => {
+            let pos = g.player()?.position()?;
+            let res = {
+                let mut st = app.lock.borrow_mut();
+                let r = st.add_or_move_home(pos);
+                if r.is_some() {
+                    st.save(g);
+                }
+                viper::log!(
+                    "outfit-lock: add home at ({:.1}, {:.1}, {:.1}): {:?}; homes=[{}]",
+                    pos.x,
+                    pos.y,
+                    pos.z,
+                    r,
+                    encode_homes(&st.homes)
+                );
+                r.map(|(i, added)| (i, added, st.homes[i].radius))
+            };
+            let msg = match res {
+                Some((i, true, r)) => TR.f("lock.home_added", &[("n", &format!("{}", i + 1)), ("radius", &metres(r))]),
+                Some((i, false, _)) => TR.f("lock.home_moved", &[("n", &format!("{}", i + 1))]),
+                None => TR.f("lock.homes_full", &[("max", &format!("{MAX_HOMES}"))]),
+            };
+            let _ = g.notify(&msg);
+            refresh(g, app, menu);
+        }
+        Event::Selected {
+            page: PRESETS,
+            row: PROW_HOMES,
+        } => {
+            let rows = homes_rows(&app.lock.borrow(), player_pos(g));
+            menu.push(Page::new(HOMES, TR.t("lock.homes_title"), rows));
+        }
+        Event::Selected { page: HOMES, row } if row >= HROW_FIRST_HOME => {
+            let i = row - HROW_FIRST_HOME;
+            let rows = {
+                let mut st = app.lock.borrow_mut();
+                if i >= st.homes.len() {
+                    return Ok(());
+                }
+                st.editing_home = i;
+                home_rows(&st, player_pos(g))
+            };
+            menu.push(Page::new(HOME, TR.f("lock.home_n", &[("n", &format!("{}", i + 1))]), rows));
+        }
+        Event::Selected {
+            page: HOME,
+            row: EROW_RADIUS,
+        } => {
+            let r = {
+                let mut st = app.lock.borrow_mut();
+                let i = st.editing_home;
+                let Some(h) = st.homes.get_mut(i) else {
+                    return Ok(());
+                };
+                h.radius = h.next_radius();
+                let r = h.radius;
+                st.in_home_zone = None;
+                st.save(g);
+                viper::log!(
+                    "outfit-lock: home {} radius -> {:.0} m; homes=[{}]",
+                    i + 1,
+                    r,
+                    encode_homes(&st.homes)
+                );
+                r
+            };
+            let _ = g.notify(&TR.f("lock.home_radius_set", &[("radius", &metres(r))]));
+            refresh(g, app, menu);
+        }
+        Event::Selected {
+            page: HOME,
+            row: EROW_MOVE_HERE,
         } => {
             let pos = g.player()?.position()?;
             {
                 let mut st = app.lock.borrow_mut();
-                st.home_pos = Some(pos);
-                st.in_home_zone = Some(true);
+                let i = st.editing_home;
+                let Some(h) = st.homes.get_mut(i) else {
+                    return Ok(());
+                };
+                h.pos = pos;
+                st.in_home_zone = None;
                 st.save(g);
+                viper::log!("outfit-lock: home {} moved; homes=[{}]", i + 1, encode_homes(&st.homes));
             }
-            let _ = g.notify(&TR.t("lock.home_saved"));
-            refresh(app, menu);
+            let n = format!("{}", app.lock.borrow().editing_home + 1);
+            let _ = g.notify(&TR.f("lock.home_moved", &[("n", &n)]));
+            refresh(g, app, menu);
+        }
+        Event::Selected {
+            page: HOME,
+            row: EROW_REMOVE,
+        } => {
+            let n = {
+                let mut st = app.lock.borrow_mut();
+                let i = st.editing_home;
+                if i >= st.homes.len() {
+                    return Ok(());
+                }
+                st.homes.remove(i);
+                st.in_home_zone = None;
+                st.save(g);
+                viper::log!("outfit-lock: home {} removed; homes=[{}]", i + 1, encode_homes(&st.homes));
+                i + 1
+            };
+            let _ = g.notify(&TR.f("lock.home_removed", &[("n", &format!("{n}"))]));
+            // Back to the list of Homes.
+            menu.input(viper::menu::Input::Back);
+            refresh(g, app, menu);
         }
         Event::Selected {
             page: PRESETS,
@@ -2001,7 +2306,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 got
             };
             let _ = g.notify(&msg);
-            refresh(app, menu);
+            refresh(g, app, menu);
         }
         Event::Toggled {
             page: PRESETS,
@@ -2020,7 +2325,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             } else {
                 "lock.auto_switch_off"
             }));
-            refresh(app, menu);
+            refresh(g, app, menu);
         }
         Event::Toggled {
             page: MAIN,
@@ -2043,7 +2348,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 snapshot_current(g, &mut st)?
             };
             let _ = g.notify(&TR.n("lock.resnapshotted", count as u64, &[]));
-            refresh(app, menu);
+            refresh(g, app, menu);
         }
         Event::Selected {
             page: MAIN,
@@ -2110,7 +2415,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             }
             app.sync_watcher(g);
             let _ = g.notify(&TR.t("lock.cleared"));
-            refresh(app, menu);
+            refresh(g, app, menu);
         }
         _ => {}
     }
@@ -2881,7 +3186,7 @@ mod tests {
 
         // Auto-Switch: her Home preset near home beats the locked outfit.
         st.auto_home_outside = true;
-        st.home_pos = Some(Vec3::new(0.0, 0.0, 0.0));
+        st.homes = vec![Home::new(Vec3::new(0.0, 0.0, 0.0))];
         st.set_preset(Character::Lucia, PresetKind::Home, vec![shirt_b]);
         let (home, r) = st.other_lead_outfit(Character::Lucia, Some(Vec3::new(1.0, 1.0, 0.0))).unwrap();
         assert_eq!((home, r), (vec![shirt_b], "Home"));
@@ -2920,5 +3225,110 @@ mod tests {
         for i in 0..10u64 {
             assert!(!w.record(i * 30_000));
         }
+    }
+
+    #[test]
+    fn legacy_home_zone_migrates_to_one_home_with_the_old_radius() {
+        let mut store = MemStore::default();
+        store.set_str(KEY_HOME_POS_LEGACY, "100.50,-200.25,10.00");
+        store.set_bool("outfit_lock.auto_home_outside", true);
+        let mut st = test_state();
+        st.load_from(&store);
+        assert!(st.auto_home_outside);
+        assert_eq!(
+            st.homes,
+            vec![Home {
+                pos: Vec3::new(100.5, -200.25, 10.0),
+                radius: 18.0
+            }]
+        );
+        // Same zone as before 0.5.10: Home under 18 m, Outside past 24 m.
+        st.in_home_zone = None;
+        assert_eq!(st.home_switch(Vec3::new(117.0, -200.25, 10.0)), Some(true));
+        st.in_home_zone = Some(true);
+        assert_eq!(st.home_switch(Vec3::new(123.0, -200.25, 10.0)), None);
+        assert_eq!(st.home_switch(Vec3::new(125.0, -200.25, 10.0)), Some(false));
+        // Saving writes the new key and drops the old one.
+        st.save_to(&mut store);
+        assert_eq!(store.get_str(KEY_HOMES).as_deref(), Some("100.50,-200.25,10.00,18"));
+        assert!(store.get_str(KEY_HOME_POS_LEGACY).is_none());
+        let mut again = test_state();
+        again.load_from(&store);
+        assert_eq!(again.homes, st.homes);
+    }
+
+    #[test]
+    fn several_homes_each_with_its_own_radius() {
+        let mut st = test_state();
+        assert_eq!(st.home_switch(Vec3::new(0.0, 0.0, 0.0)), None, "no Homes: never switches");
+        assert_eq!(st.add_or_move_home(Vec3::new(0.0, 0.0, 0.0)), Some((0, true)));
+        assert_eq!(st.add_or_move_home(Vec3::new(1000.0, 0.0, 0.0)), Some((1, true)));
+        st.homes[1].radius = 100.0;
+        // Standing inside Home 1 again moves it instead of adding a third.
+        assert_eq!(st.add_or_move_home(Vec3::new(5.0, 0.0, 0.0)), Some((0, false)));
+        assert_eq!(st.homes[0].pos, Vec3::new(5.0, 0.0, 0.0));
+        assert_eq!(st.homes.len(), 2);
+
+        st.in_home_zone = Some(true);
+        // Between the Homes: outside both (Home 1: 18 m + 6, Home 2: 100 m + 6).
+        assert_eq!(st.home_switch(Vec3::new(500.0, 0.0, 0.0)), Some(false));
+        st.in_home_zone = Some(false);
+        // 90 m from Home 2 is inside its 100 m radius.
+        assert_eq!(st.home_switch(Vec3::new(910.0, 0.0, 0.0)), Some(true));
+        assert_eq!(st.home_at(Vec3::new(910.0, 0.0, 0.0)), Some(1));
+        st.in_home_zone = Some(true);
+        // 104 m: past the radius but inside the margin, stays Home.
+        assert_eq!(st.home_switch(Vec3::new(896.0, 0.0, 0.0)), None);
+        assert_eq!(st.home_switch(Vec3::new(890.0, 0.0, 0.0)), Some(false));
+
+        // The radius cycles through the choices and wraps.
+        let mut h = Home::new(Vec3::default());
+        let mut seen = vec![h.radius];
+        for _ in 0..HOME_RADII.len() {
+            h.radius = h.next_radius();
+            seen.push(h.radius);
+        }
+        assert_eq!(seen, vec![18.0, 25.0, 40.0, 60.0, 100.0, 150.0, 250.0, 10.0, 18.0]);
+
+        // Persisted and read back.
+        let mut store = MemStore::default();
+        st.save_to(&mut store);
+        let mut again = test_state();
+        again.load_from(&store);
+        assert_eq!(again.homes, st.homes);
+        assert_eq!(store.get_str(KEY_HOMES).as_deref(), Some("5.00,0.00,0.00,18;1000.00,0.00,0.00,100"));
+
+        // No more than MAX_HOMES.
+        let mut full = test_state();
+        for i in 0..MAX_HOMES {
+            assert!(full.add_or_move_home(Vec3::new(1000.0 * i as f32, 0.0, 0.0)).is_some());
+        }
+        assert_eq!(full.add_or_move_home(Vec3::new(-5000.0, 0.0, 0.0)), None);
+        // Removing every Home clears the key.
+        full.homes.clear();
+        full.save_to(&mut store);
+        assert!(store.get_str(KEY_HOMES).is_none());
+    }
+
+    #[test]
+    fn decode_homes_skips_garbage() {
+        assert_eq!(
+            decode_homes("1,2,3,40;bad;4,5;7,8,9;nan,1,1,1;1,2,3,0"),
+            vec![
+                Home {
+                    pos: Vec3::new(1.0, 2.0, 3.0),
+                    radius: 40.0
+                },
+                Home {
+                    pos: Vec3::new(7.0, 8.0, 9.0),
+                    radius: 18.0
+                },
+                Home {
+                    pos: Vec3::new(1.0, 2.0, 3.0),
+                    radius: 18.0
+                },
+            ]
+        );
+        assert!(decode_homes("").is_empty());
     }
 }
