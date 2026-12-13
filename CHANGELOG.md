@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.5.12
+
+- **New: `5 m` Home radius** (F7 > Outfit Lock > Contextual Presets > Homes). Per-home radii now
+  cycle `5 / 10 / 18 / 25 / 40 / 60 / 100 / 150 / 250 m` (all existing Homes keep their saved
+  radii).
+- **New: `Home Exit Buffer (+6 m)` toggle** (under Contextual Presets and Homes, persisted in
+  `settings.toml` / `viper.toml` as `home_exit_buffer = true` by default). Turn it OFF for an exact
+  `0 m` boundary that triggers immediately past your configured radius instead of waiting `+6 m`.
+- **New: Decoupled `Home / Outside Mode`** (under Contextual Presets, persisted in `settings.toml` /
+  `viper.toml` as `home_switch_mode`), cycling across three modes:
+  - **Home & Outside** (default): equips your Home preset inside any Home and Outside preset outside.
+  - **Home Only (Restore Previous)**: snapshots whatever outfit you are wearing right before entering
+    a Home (including outfits picked in GTA VI's native wardrobe), equips your Home preset while
+    inside, and restores that exact pre-home outfit when you leave (respecting Clothing Only, live
+    body/genital hair & piercings, Workout Auto-Switch, and per-protagonist isolation — without
+    overwriting your persisted lock snapshot).
+  - **Outside Only**: leaves your clothes untouched when entering a Home and equips your Outside
+    preset whenever you transition outside all Homes.
+
 ## v0.5.11
 
 - **New: Automatic Workout preset switching** (F7 > Outfit Lock > Contextual Presets). When the current

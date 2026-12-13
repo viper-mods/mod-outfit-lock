@@ -51,14 +51,17 @@ const PROW_EQUIP_OUTSIDE: usize = 5;
 const PROW_ADD_HOME: usize = 6;
 const PROW_HOMES: usize = 7;
 const PROW_AUTO_HOME_OUTSIDE: usize = 8;
-const PROW_AUTO_WORKOUT: usize = 9;
-const PROW_WORKOUT_MODE: usize = 10;
-const PROW_MARK_GYM: usize = 11;
-const PROW_CLAIM_LEGACY: usize = 12;
+const PROW_HOME_SWITCH_MODE: usize = 9;
+const PROW_HOME_EXIT_BUFFER: usize = 10;
+const PROW_AUTO_WORKOUT: usize = 11;
+const PROW_WORKOUT_MODE: usize = 12;
+const PROW_MARK_GYM: usize = 13;
+const PROW_CLAIM_LEGACY: usize = 14;
 
-// Homes page rows: "Add current spot", then one row per Home.
+// Homes page rows: "Add current spot", "Home Exit Buffer", then one row per Home.
 const HROW_ADD: usize = 0;
-const HROW_FIRST_HOME: usize = 1;
+const HROW_EXIT_BUFFER: usize = 1;
+const HROW_FIRST_HOME: usize = 2;
 
 // One Home's page rows.
 const EROW_RADIUS: usize = 0;
@@ -66,15 +69,19 @@ const EROW_MOVE_HERE: usize = 1;
 const EROW_REMOVE: usize = 2;
 
 /// The radii a Home cycles through (metres). 18 m is the radius every Home had before 0.5.10.
-const HOME_RADII: [f32; 8] = [10.0, 18.0, 25.0, 40.0, 60.0, 100.0, 150.0, 250.0];
+const HOME_RADII: [f32; 9] = [5.0, 10.0, 18.0, 25.0, 40.0, 60.0, 100.0, 150.0, 250.0];
 const DEFAULT_HOME_RADIUS: f32 = 18.0;
-/// You leave a Home this far past its radius (hysteresis, so its edge doesn't flip-flop).
+/// You leave a Home this far past its radius when Home Exit Buffer is on (hysteresis).
 const HOME_EXIT_MARGIN: f32 = 6.0;
 const MAX_HOMES: usize = 10;
 /// `x,y,z,radius;x,y,z,radius;...`
 const KEY_HOMES: &str = "outfit_lock.homes";
 /// Before 0.5.10: the one Home zone, `x,y,z` (radius 18 m). Migrated to [`KEY_HOMES`].
 const KEY_HOME_POS_LEGACY: &str = "outfit_lock.home_pos";
+const KEY_HOME_EXIT_BUFFER: &str = "outfit_lock.home_exit_buffer";
+const KEY_HOME_SWITCH_MODE: &str = "outfit_lock.home_switch_mode";
+const SETTING_HOME_EXIT_BUFFER: &str = "home_exit_buffer";
+const SETTING_HOME_SWITCH_MODE: &str = "home_switch_mode";
 
 const COOLDOWN_TICKS: u8 = 4; // ~1.6s grace window after each restore
 const HEAT_CLEAR_COOLDOWN_MS: u64 = 3_000;
@@ -135,6 +142,68 @@ const WORKOUT_SWAP_GRACE_TICKS: u8 = 6;
 /// Walking this far from where a `GameGymSwap` started exits the workout session (with hysteresis).
 const WORKOUT_SWAP_WALK_DIST: f32 = 8.0;
 const MAX_WORKOUT_NAME_CACHE: usize = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeSwitchMode {
+    /// Default: equips Home preset inside any Home, Outside preset when leaving.
+    Both,
+    /// Equips Home preset on entering a Home, and restores whatever outfit the player was
+    /// wearing right before entering (including native wardrobe outfits) when leaving.
+    HomeOnly,
+    /// Leaves clothes untouched inside Homes; equips Outside preset when transitioning outside.
+    OutsideOnly,
+}
+
+impl HomeSwitchMode {
+    const fn key(self) -> &'static str {
+        match self {
+            HomeSwitchMode::Both => "both",
+            HomeSwitchMode::HomeOnly => "home_only",
+            HomeSwitchMode::OutsideOnly => "outside_only",
+        }
+    }
+
+    fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "both" | "home_and_outside" | "all" => Some(HomeSwitchMode::Both),
+            "home_only" | "home" => Some(HomeSwitchMode::HomeOnly),
+            "outside_only" | "outside" => Some(HomeSwitchMode::OutsideOnly),
+            _ => None,
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            HomeSwitchMode::Both => HomeSwitchMode::HomeOnly,
+            HomeSwitchMode::HomeOnly => HomeSwitchMode::OutsideOnly,
+            HomeSwitchMode::OutsideOnly => HomeSwitchMode::Both,
+        }
+    }
+
+    fn label_tr(self) -> String {
+        TR.t(match self {
+            HomeSwitchMode::Both => "lock.home_mode.both",
+            HomeSwitchMode::HomeOnly => "lock.home_mode.home_only",
+            HomeSwitchMode::OutsideOnly => "lock.home_mode.outside_only",
+        })
+    }
+}
+
+/// Active in-memory `HomeOnly` session for one protagonist: holds the temporary Home preset and
+/// the exact outfit worn right before entering Home (so persisted `locked_items` is untouched).
+#[derive(Clone, Debug, PartialEq)]
+struct HomeOnlySession {
+    home_items: Vec<Item>,
+    pre_home_items: Vec<Item>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum HomeSwitchAction {
+    None,
+    EquipPreset { kind: PresetKind, items: Vec<Item> },
+    EquipHomeOnly { items: Vec<Item> },
+    RestorePreHome { items: Vec<Item> },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkoutMode {
@@ -790,7 +859,7 @@ fn merge_locked_slots(
     Some((merged, first_slot))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresetKind {
     Home = 0,
     Workout = 1,
@@ -958,6 +1027,14 @@ pub struct LockState {
     clear_heat_on_swap: bool,
     last_heat_clear_ms: Option<u64>,
     auto_home_outside: bool,
+    /// When true (default), leaving a Home requires passing radius + 6 m; when false, exact radius.
+    home_exit_buffer: bool,
+    /// Decoupled Home / Outside Auto-Switch behavior (`Both`, `HomeOnly`, `OutsideOnly`).
+    home_switch_mode: HomeSwitchMode,
+    /// Per-protagonist active `HomeOnly` sessions (pre-home outfit snapshot + temporary Home preset).
+    home_only_sessions: BTreeMap<String, HomeOnlySession>,
+    /// Per-protagonist Home-zone tracking for "Also Apply to the Other Protagonist".
+    other_in_home: BTreeMap<String, bool>,
     /// Automatically equip the saved Workout preset during workouts and restore after.
     auto_workout: bool,
     workout_mode: WorkoutMode,
@@ -1041,9 +1118,19 @@ impl Home {
         self.dist(p) < self.radius
     }
 
-    /// Clearly out of the Home (past the radius plus the margin).
+    /// Clearly out of the Home: past the radius plus `margin` (or at/past exact radius when `margin == 0`).
+    fn left_with_margin(&self, p: Vec3, margin: f32) -> bool {
+        if margin <= 0.0 {
+            self.dist(p) >= self.radius
+        } else {
+            self.dist(p) > self.radius + margin
+        }
+    }
+
+    /// Clearly out of the Home with the default hysteresis margin.
+    #[cfg(test)]
     fn left(&self, p: Vec3) -> bool {
-        self.dist(p) > self.radius + HOME_EXIT_MARGIN
+        self.left_with_margin(p, HOME_EXIT_MARGIN)
     }
 
     /// The next radius in [`HOME_RADII`] (wrapping round).
@@ -1139,6 +1226,10 @@ impl LockState {
             clear_heat_on_swap: false,
             last_heat_clear_ms: None,
             auto_home_outside: false,
+            home_exit_buffer: true,
+            home_switch_mode: HomeSwitchMode::Both,
+            home_only_sessions: BTreeMap::new(),
+            other_in_home: BTreeMap::new(),
             auto_workout: true,
             workout_mode: WorkoutMode::EquipmentAndGyms,
             gyms: Vec::new(),
@@ -1262,6 +1353,8 @@ impl LockState {
         s.set_bool("outfit_lock.allow_cutscene", self.allow_cutscenes);
         s.set_bool(KEY_CLEAR_HEAT_ON_SWAP, self.clear_heat_on_swap);
         s.set_bool("outfit_lock.auto_home_outside", self.auto_home_outside);
+        s.set_bool(KEY_HOME_EXIT_BUFFER, self.home_exit_buffer);
+        s.set_str(KEY_HOME_SWITCH_MODE, self.home_switch_mode.key());
         s.set_bool(KEY_AUTO_WORKOUT, self.auto_workout);
         s.set_str(KEY_WORKOUT_MODE, self.workout_mode.key());
         if self.gyms.is_empty() {
@@ -1321,8 +1414,10 @@ impl LockState {
         self.save_to(&mut s);
     }
 
-    fn save_workout_settings(&self, g: &Game<'_>) {
+    fn save_auto_settings(&self, g: &Game<'_>) {
         let cfg = g.settings();
+        let _ = cfg.set(SETTING_HOME_EXIT_BUFFER, self.home_exit_buffer);
+        let _ = cfg.set(SETTING_HOME_SWITCH_MODE, self.home_switch_mode.key());
         let _ = cfg.set(SETTING_AUTO_WORKOUT, self.auto_workout);
         let _ = cfg.set(SETTING_WORKOUT_MODE, self.workout_mode.key());
         let _ = cfg.save();
@@ -1335,6 +1430,11 @@ impl LockState {
         self.allow_cutscenes = s.get_bool("outfit_lock.allow_cutscene").unwrap_or(true);
         self.clear_heat_on_swap = s.get_bool(KEY_CLEAR_HEAT_ON_SWAP).unwrap_or(false);
         self.auto_home_outside = s.get_bool("outfit_lock.auto_home_outside").unwrap_or(false);
+        self.home_exit_buffer = s.get_bool(KEY_HOME_EXIT_BUFFER).unwrap_or(true);
+        self.home_switch_mode = s
+            .get_str(KEY_HOME_SWITCH_MODE)
+            .and_then(|raw| HomeSwitchMode::from_key(&raw))
+            .unwrap_or(HomeSwitchMode::Both);
         self.auto_workout = s.get_bool(KEY_AUTO_WORKOUT).unwrap_or(true);
         self.workout_mode = s
             .get_str(KEY_WORKOUT_MODE)
@@ -1399,6 +1499,12 @@ impl LockState {
         let s = g.store();
         let mask = self.load_from(&s);
         let cfg = g.settings();
+        if let Some(v) = cfg.get_bool(SETTING_HOME_EXIT_BUFFER) {
+            self.home_exit_buffer = v;
+        }
+        if let Some(mode) = cfg.get(SETTING_HOME_SWITCH_MODE).and_then(|raw| HomeSwitchMode::from_key(&raw)) {
+            self.home_switch_mode = mode;
+        }
         if let Some(v) = cfg.get_bool(SETTING_AUTO_WORKOUT) {
             self.auto_workout = v;
         }
@@ -1408,13 +1514,15 @@ impl LockState {
         let locked = self.locked_items.clone();
         self.refresh_piece_slots_for(&locked);
         viper::log!(
-            "outfit-lock: restored saved state ({} locked items, full={}, clothing_only={}, clear_heat={}, mask=0x{:02x}, auto_home={}, auto_workout={}, workout_mode={}, gyms={}, homes=[{}])",
+            "outfit-lock: restored saved state ({} locked items, full={}, clothing_only={}, clear_heat={}, mask=0x{:02x}, auto_home={}, home_mode={}, exit_buf={}, auto_workout={}, workout_mode={}, gyms={}, homes=[{}])",
             self.locked_items.len(),
             self.full_lock,
             self.clothing_only,
             self.clear_heat_on_swap,
             mask,
             self.auto_home_outside,
+            self.home_switch_mode.key(),
+            self.home_exit_buffer,
             self.auto_workout,
             self.workout_mode.key(),
             self.gyms.len(),
@@ -1518,20 +1626,98 @@ impl LockState {
         }
     }
 
+    /// Active exit hysteresis buffer (metres): `+6 m` when Home Exit Buffer is on, `0 m` when off.
+    fn home_exit_margin(&self) -> f32 {
+        if self.home_exit_buffer {
+            HOME_EXIT_MARGIN
+        } else {
+            0.0
+        }
+    }
+
     /// Auto-Switch at `pos`: `Some(true)` to switch to Home (inside any Home's radius),
-    /// `Some(false)` to switch to Outside (past every Home's radius plus the margin), `None` to stay
-    /// (no Homes, no change, or in a Home's margin band).
+    /// `Some(false)` to switch to Outside (past every Home's radius plus the configured exit
+    /// buffer), `None` to stay (no Homes, no change, or inside the exit buffer band).
     fn home_switch(&self, pos: Vec3) -> Option<bool> {
         if self.homes.is_empty() {
             return None;
         }
+        let margin = self.home_exit_margin();
         let inside = self.homes.iter().any(|h| h.contains(pos));
-        let outside = self.homes.iter().all(|h| h.left(pos));
+        let outside = self.homes.iter().all(|h| h.left_with_margin(pos, margin));
         match self.in_home_zone {
             Some(true) if outside => Some(false),
             Some(false) | None if inside => Some(true),
             None if outside => Some(false),
             _ => None,
+        }
+    }
+
+    /// Evaluates one Home <-> Outside transition for `who` at `pos`, respecting `home_switch_mode`
+    /// (`Both`, `HomeOnly` with live pre-home snapshot & restore, `OutsideOnly`) and
+    /// `home_exit_buffer`. Pure (no game calls) so every mode & edge case is unit-tested.
+    fn evaluate_home_switch(&mut self, who: Character, model: Model, cur_items: &[Item], pos: Vec3) -> HomeSwitchAction {
+        if !self.auto_home_outside {
+            return HomeSwitchAction::None;
+        }
+        let Some(now_home) = self.home_switch(pos) else {
+            return HomeSwitchAction::None;
+        };
+        self.in_home_zone = Some(now_home);
+        match (self.home_switch_mode, now_home) {
+            (HomeSwitchMode::Both, true) => {
+                let items = self.preset(who, PresetKind::Home);
+                if items.is_empty() {
+                    HomeSwitchAction::None
+                } else {
+                    HomeSwitchAction::EquipPreset {
+                        kind: PresetKind::Home,
+                        items,
+                    }
+                }
+            }
+            (HomeSwitchMode::Both | HomeSwitchMode::OutsideOnly, false) => {
+                let items = self.preset(who, PresetKind::Outside);
+                if items.is_empty() {
+                    HomeSwitchAction::None
+                } else {
+                    HomeSwitchAction::EquipPreset {
+                        kind: PresetKind::Outside,
+                        items,
+                    }
+                }
+            }
+            (HomeSwitchMode::OutsideOnly, true) => HomeSwitchAction::None,
+            (HomeSwitchMode::HomeOnly, true) => {
+                let home_preset = self.preset(who, PresetKind::Home);
+                if home_preset.is_empty() {
+                    return HomeSwitchAction::None;
+                }
+                let key = who.key();
+                let pre_home_items = match self.home_only_sessions.get(&key) {
+                    Some(existing) => existing.pre_home_items.clone(),
+                    None => cur_items.to_vec(),
+                };
+                let target = self.merge_workout_target(model, cur_items, &home_preset);
+                self.home_only_sessions.insert(
+                    key,
+                    HomeOnlySession {
+                        home_items: home_preset,
+                        pre_home_items,
+                    },
+                );
+                HomeSwitchAction::EquipHomeOnly { items: target }
+            }
+            (HomeSwitchMode::HomeOnly, false) => {
+                let Some(sess) = self.home_only_sessions.remove(&who.key()) else {
+                    return HomeSwitchAction::None;
+                };
+                if sess.pre_home_items.is_empty() {
+                    return HomeSwitchAction::None;
+                }
+                let target = self.merge_workout_target(model, cur_items, &sess.pre_home_items);
+                HomeSwitchAction::RestorePreHome { items: target }
+            }
         }
     }
 
@@ -1645,11 +1831,11 @@ impl LockState {
         keep_live_kinds(cur_items, &base, &self.kept_kinds, &memory)
     }
 
-    /// Chooses what outfit to restore when a workout session ends: Home or Outside preset if
-    /// Auto-Switch Home <-> Outside is active and saved for this character, otherwise the saved
+    /// Chooses what outfit to restore when a workout session ends: Home or Outside preset (or the
+    /// captured pre-home outfit in `HomeOnly` mode) if Auto-Switch is active, otherwise the saved
     /// pre-workout outfit (`session.restore_items`).
     fn build_workout_restore(
-        &self,
+        &mut self,
         who: Character,
         model: Model,
         cur_items: &[Item],
@@ -1658,8 +1844,9 @@ impl LockState {
     ) -> (Vec<Item>, &'static str, Option<bool>) {
         if self.auto_home_outside && !self.homes.is_empty() {
             if let Some(p) = pos {
+                let margin = self.home_exit_margin();
                 let inside_home = self.homes.iter().any(|h| h.contains(p));
-                let outside_all = self.homes.iter().all(|h| h.left(p));
+                let outside_all = self.homes.iter().all(|h| h.left_with_margin(p, margin));
                 let now_home = if inside_home {
                     true
                 } else if outside_all {
@@ -1667,11 +1854,38 @@ impl LockState {
                 } else {
                     self.in_home_zone.unwrap_or(false)
                 };
-                let kind = if now_home { PresetKind::Home } else { PresetKind::Outside };
-                let preset = self.preset(who, kind);
-                if !preset.is_empty() {
-                    let target = self.merge_workout_target(model, cur_items, &preset);
-                    return (target, kind.name(), Some(now_home));
+                match (self.home_switch_mode, now_home) {
+                    (HomeSwitchMode::Both, _) => {
+                        let kind = if now_home { PresetKind::Home } else { PresetKind::Outside };
+                        let preset = self.preset(who, kind);
+                        if !preset.is_empty() {
+                            let target = self.merge_workout_target(model, cur_items, &preset);
+                            return (target, kind.name(), Some(now_home));
+                        }
+                    }
+                    (HomeSwitchMode::HomeOnly, true) => {
+                        let preset = self.preset(who, PresetKind::Home);
+                        if !preset.is_empty() {
+                            let target = self.merge_workout_target(model, cur_items, &preset);
+                            return (target, PresetKind::Home.name(), Some(true));
+                        }
+                    }
+                    (HomeSwitchMode::HomeOnly, false) => {
+                        if let Some(sess) = self.home_only_sessions.remove(&who.key()) {
+                            if !sess.pre_home_items.is_empty() {
+                                let target = self.merge_workout_target(model, cur_items, &sess.pre_home_items);
+                                return (target, "previous outfit", Some(false));
+                            }
+                        }
+                    }
+                    (HomeSwitchMode::OutsideOnly, false) => {
+                        let preset = self.preset(who, PresetKind::Outside);
+                        if !preset.is_empty() {
+                            let target = self.merge_workout_target(model, cur_items, &preset);
+                            return (target, PresetKind::Outside.name(), Some(false));
+                        }
+                    }
+                    (HomeSwitchMode::OutsideOnly, true) => {}
                 }
             }
         }
@@ -2301,7 +2515,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                 if let Some(now_home) = update_home_zone {
                     let mut st = state.borrow_mut();
                     st.in_home_zone = Some(now_home);
-                    if st.full_lock || st.slot_locks.iter().any(|&b| b) {
+                    if st.home_switch_mode != HomeSwitchMode::HomeOnly && (st.full_lock || st.slot_locks.iter().any(|&b| b)) {
                         st.set_locked_items(g, model, items.clone());
                     }
                 }
@@ -2321,30 +2535,67 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         }
     }
 
-    // Auto-switch Home <-> Outside preset: Home inside any Home's radius, Outside once past every
-    // Home's radius plus the margin (hysteresis).
+    // Auto-switch Home <-> Outside preset (respecting HomeSwitchMode and Home Exit Buffer).
     if auto_home {
         if let Ok(pos) = me.position() {
-            let switch_to = state.borrow().home_switch(pos);
-            if let Some(now_home) = switch_to {
-                let kind = if now_home { PresetKind::Home } else { PresetKind::Outside };
-                let items = {
-                    let mut st = state.borrow_mut();
-                    st.in_home_zone = Some(now_home);
+            let (action, summary) = {
+                let mut st = state.borrow_mut();
+                for kind in [PresetKind::Home, PresetKind::Outside] {
+                    let p = st.preset(who, kind);
+                    if !p.is_empty() {
+                        st.refresh_piece_slots_for(&p);
+                    }
+                }
+                let act = st.evaluate_home_switch(who, model, cur_items, pos);
+                let sum = if !matches!(act, HomeSwitchAction::None) {
+                    st.homes_summary(pos)
+                } else {
+                    String::new()
+                };
+                (act, sum)
+            };
+            match action {
+                HomeSwitchAction::EquipPreset { kind, items } => {
                     viper::log!(
                         "outfit-lock: auto-switch -> {} at ({:.1}, {:.1}, {:.1}); {}",
                         kind.name(),
                         pos.x,
                         pos.y,
                         pos.z,
-                        st.homes_summary(pos)
+                        summary
                     );
-                    st.preset(who, kind)
-                };
-                if !items.is_empty() {
                     let _ = equip_preset_items(g, app, model, items, false, kind.name());
                     return true;
                 }
+                HomeSwitchAction::EquipHomeOnly { items } => {
+                    viper::log!(
+                        "outfit-lock: auto-switch (Home Only) -> Home at ({:.1}, {:.1}, {:.1}); {}",
+                        pos.x,
+                        pos.y,
+                        pos.z,
+                        summary
+                    );
+                    if items != cur_items {
+                        let _ = apply_items(g, app, items, false, true, PresetKind::Home.name());
+                        return true;
+                    }
+                    return false;
+                }
+                HomeSwitchAction::RestorePreHome { items } => {
+                    viper::log!(
+                        "outfit-lock: auto-switch (Home Only) -> previous outfit at ({:.1}, {:.1}, {:.1}); {}",
+                        pos.x,
+                        pos.y,
+                        pos.z,
+                        summary
+                    );
+                    if items != cur_items {
+                        let _ = apply_items(g, app, items, false, true, "previous outfit");
+                        return true;
+                    }
+                    return false;
+                }
+                HomeSwitchAction::None => {}
             }
         }
     }
@@ -2358,7 +2609,11 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
 
     {
         let mut st = state.borrow_mut();
-        let locked = st.locked_items.clone();
+        let locked = st
+            .home_only_sessions
+            .get(&who.key())
+            .map(|s| s.home_items.clone())
+            .unwrap_or_else(|| st.locked_items.clone());
         st.refresh_piece_slots_for(&locked);
     }
 
@@ -2372,17 +2627,22 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
     // or a live-kept piece went missing in a forced change.
     let action: Option<(Vec<Item>, &'static str)> = {
         let st = state.borrow();
+        let effective_locked = st
+            .home_only_sessions
+            .get(&who.key())
+            .map(|s| s.home_items.as_slice())
+            .unwrap_or(st.locked_items.as_slice());
         let memory = st.kept.memory_for(model);
         let (base, drifted): (Vec<Item>, Option<&'static str>) = if full_lock {
             if st.clothing_only_active() {
-                let drift = diff_clothing_only(cur_items, &st.locked_items, &st.piece_slots).is_some();
-                let (merged, _, _) = merge_clothing_only(cur_items, &st.locked_items, &st.piece_slots);
+                let drift = diff_clothing_only(cur_items, effective_locked, &st.piece_slots).is_some();
+                let (merged, _, _) = merge_clothing_only(cur_items, effective_locked, &st.piece_slots);
                 (merged, drift.then_some("clothing"))
             } else {
-                (st.locked_items.clone(), Some("full outfit"))
+                (effective_locked.to_vec(), Some("full outfit"))
             }
         } else {
-            match merge_locked_slots(cur_items, &st.locked_items, &st.piece_slots, &st.slot_locks, st.clothing_only) {
+            match merge_locked_slots(cur_items, effective_locked, &st.piece_slots, &st.slot_locks, st.clothing_only) {
                 Some((merged, slot)) => (merged, Some(slot)),
                 None => (cur_items.to_vec(), None),
             }
@@ -2416,16 +2676,72 @@ fn other_lead_of(who: Character) -> Option<(Character, Model)> {
 }
 
 impl LockState {
-    /// What the other protagonist `who` should wear at `pos`: with Auto-Switch, their Home or
-    /// Outside preset for where they stand; else the outfit last locked or equipped on them.
-    fn other_lead_outfit(&self, who: Character, pos: Option<Vec3>) -> Option<(Vec<Item>, &'static str)> {
+    /// What the other protagonist `who` should wear at `pos`: with Auto-Switch, respects
+    /// `home_switch_mode` (`Both`, `HomeOnly` with per-protagonist pre-home snapshot, `OutsideOnly`)
+    /// and `home_exit_buffer`; else the outfit last locked or equipped on them.
+    fn other_lead_outfit(&mut self, who: Character, cur: &[Item], pos: Option<Vec3>) -> Option<(Vec<Item>, &'static str)> {
         if self.auto_home_outside && !self.homes.is_empty() {
             if let Some(p) = pos {
-                let home = self.homes.iter().any(|h| h.contains(p));
-                let kind = if home { PresetKind::Home } else { PresetKind::Outside };
-                let items = self.preset(who, kind);
-                if !items.is_empty() {
-                    return Some((items, kind.name()));
+                let key = who.key();
+                let margin = self.home_exit_margin();
+                let inside = self.homes.iter().any(|h| h.contains(p));
+                let outside = self.homes.iter().all(|h| h.left_with_margin(p, margin));
+                let now_home = if inside {
+                    Some(true)
+                } else if outside {
+                    Some(false)
+                } else {
+                    self.other_in_home.get(&key).copied()
+                };
+                if let Some(h) = now_home {
+                    self.other_in_home.insert(key.clone(), h);
+                }
+                match (self.home_switch_mode, now_home) {
+                    (HomeSwitchMode::Both, Some(home)) => {
+                        let kind = if home { PresetKind::Home } else { PresetKind::Outside };
+                        let items = self.preset(who, kind);
+                        if !items.is_empty() {
+                            return Some((items, kind.name()));
+                        }
+                    }
+                    (HomeSwitchMode::HomeOnly, Some(true)) => {
+                        let items = self.preset(who, PresetKind::Home);
+                        if !items.is_empty() {
+                            if !self.home_only_sessions.contains_key(&key) {
+                                let pre = if !cur.is_empty() {
+                                    cur.to_vec()
+                                } else {
+                                    self.lead_locks.get(&key).cloned().unwrap_or_default()
+                                };
+                                self.home_only_sessions.insert(
+                                    key,
+                                    HomeOnlySession {
+                                        home_items: items.clone(),
+                                        pre_home_items: pre,
+                                    },
+                                );
+                            }
+                            return Some((items, PresetKind::Home.name()));
+                        }
+                    }
+                    (HomeSwitchMode::HomeOnly, Some(false)) => {
+                        if let Some(sess) = self.home_only_sessions.remove(&key) {
+                            if !sess.pre_home_items.is_empty() {
+                                return Some((sess.pre_home_items, "previous outfit"));
+                            }
+                        }
+                    }
+                    (HomeSwitchMode::OutsideOnly, Some(false)) => {
+                        let items = self.preset(who, PresetKind::Outside);
+                        if !items.is_empty() {
+                            return Some((items, PresetKind::Outside.name()));
+                        }
+                    }
+                    (HomeSwitchMode::OutsideOnly, Some(true)) => {
+                        // OutsideOnly leaves clothes untouched inside Home.
+                        return None;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2519,7 +2835,7 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model) -> bool {
         st.refresh_piece_slots_for(&cur);
         let LockState { other_kept, kept_kinds, .. } = &mut *st;
         other_kept.observe(other_model, &cur, kept_kinds);
-        let Some((wanted, reason)) = st.other_lead_outfit(other_who, pos) else {
+        let Some((wanted, reason)) = st.other_lead_outfit(other_who, &cur, pos) else {
             return false;
         };
         st.refresh_piece_slots_for(&wanted);
@@ -2656,7 +2972,7 @@ fn preset_rows(st: &LockState) -> Vec<Row> {
         &[("who", &name)],
     );
     let save_desc = TR.f("lock.save_desc", &[("who", &name)]);
-    let mut rows = Vec::with_capacity(13);
+    let mut rows = Vec::with_capacity(15);
     for kind in PresetKind::ALL {
         let preset = kind.name_tr();
         rows.push(
@@ -2677,6 +2993,17 @@ fn preset_rows(st: &LockState) -> Vec<Row> {
             .description(TR.t("lock.homes_desc")),
     );
     rows.push(Row::toggle(TR.t("lock.auto_switch"), st.auto_home_outside).description(TR.t("lock.auto_switch_desc")));
+    rows.push(
+        Row::action(TR.t("lock.home_mode"))
+            .detail(st.home_switch_mode.label_tr())
+            .description(TR.t("lock.home_mode_desc")),
+    );
+    rows.push(
+        Row::toggle(TR.t("lock.home_exit_buffer"), st.home_exit_buffer).description(TR.f(
+            "lock.home_exit_buffer_desc",
+            &[("margin", &metres(HOME_EXIT_MARGIN))],
+        )),
+    );
     rows.push(Row::toggle(TR.t("lock.auto_workout"), st.auto_workout).description(TR.t("lock.auto_workout_desc")));
     rows.push(
         Row::action(TR.t("lock.workout_mode"))
@@ -2721,16 +3048,23 @@ fn metres(v: f32) -> String {
     format!("{v:.0}")
 }
 
-/// The Homes page: "Add Current Spot as a Home", then each Home with its radius and how far the
-/// player (at `pos`) is from it.
+/// The Homes page: "Add Current Spot as a Home", "Home Exit Buffer", then each Home with its
+/// radius and how far the player (at `pos`) is from it.
 fn homes_rows(st: &LockState, pos: Option<Vec3>) -> Vec<Row> {
-    let mut rows = Vec::with_capacity(st.homes.len() + 1);
+    let mut rows = Vec::with_capacity(st.homes.len() + 2);
     rows.push(
         Row::action(TR.t("lock.add_home"))
             .detail(homes_count(st))
             .description(TR.t("lock.add_home_desc")),
     );
+    rows.push(
+        Row::toggle(TR.t("lock.home_exit_buffer"), st.home_exit_buffer).description(TR.f(
+            "lock.home_exit_buffer_desc",
+            &[("margin", &metres(HOME_EXIT_MARGIN))],
+        )),
+    );
     let here = pos.and_then(|p| st.home_at(p));
+    let margin = st.home_exit_margin();
     for (i, h) in st.homes.iter().enumerate() {
         let n = format!("{}", i + 1);
         let detail = match pos {
@@ -2748,7 +3082,7 @@ fn homes_rows(st: &LockState, pos: Option<Vec3>) -> Vec<Row> {
                 ("y", &metres(h.pos.y)),
                 ("z", &metres(h.pos.z)),
                 ("radius", &metres(h.radius)),
-                ("exit", &metres(h.radius + HOME_EXIT_MARGIN)),
+                ("exit", &metres(h.radius + margin)),
             ],
         )));
     }
@@ -2761,10 +3095,15 @@ fn home_rows(st: &LockState, pos: Option<Vec3>) -> Vec<Row> {
         return Vec::new();
     };
     let radii: Vec<String> = HOME_RADII.iter().map(|&r| metres(r)).collect();
-    let mut radius = Row::action(TR.f("lock.home_radius", &[("radius", &metres(h.radius))])).description(TR.f(
-        "lock.home_radius_desc",
-        &[("radii", &radii.join(" / ")), ("margin", &metres(HOME_EXIT_MARGIN))],
-    ));
+    let desc = if st.home_exit_buffer {
+        TR.f(
+            "lock.home_radius_desc",
+            &[("radii", &radii.join(" / ")), ("margin", &metres(HOME_EXIT_MARGIN))],
+        )
+    } else {
+        TR.f("lock.home_radius_desc_exact", &[("radii", &radii.join(" / "))])
+    };
+    let mut radius = Row::action(TR.f("lock.home_radius", &[("radius", &metres(h.radius))])).description(desc);
     if let Some(p) = pos {
         radius = radius.detail(TR.f("lock.home_dist", &[("dist", &metres(h.dist(p)))]));
     }
@@ -3011,7 +3350,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                     &[("preset", &kind.name_tr()), ("who", &who.title_tr())],
                 ));
             } else {
-                app.lock.borrow_mut().cancel_workout_session(true);
+                {
+                    let mut st = app.lock.borrow_mut();
+                    st.cancel_workout_session(true);
+                    st.home_only_sessions.remove(&who.key());
+                }
                 equip_preset_items(g, app, model, items, true, kind.name())?;
             }
         }
@@ -3165,6 +3508,10 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 let mut st = app.lock.borrow_mut();
                 st.auto_home_outside = on;
                 st.in_home_zone = None;
+                if !on {
+                    st.home_only_sessions.clear();
+                    st.other_in_home.clear();
+                }
                 st.save(g);
             }
             app.sync_watcher(g);
@@ -3173,6 +3520,49 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             } else {
                 "lock.auto_switch_off"
             }));
+            refresh(g, app, menu);
+        }
+        Event::Selected {
+            page: PRESETS,
+            row: PROW_HOME_SWITCH_MODE,
+        } => {
+            let mode = {
+                let mut st = app.lock.borrow_mut();
+                st.home_switch_mode = st.home_switch_mode.next();
+                st.in_home_zone = None;
+                st.home_only_sessions.clear();
+                st.other_in_home.clear();
+                st.save(g);
+                st.save_auto_settings(g);
+                st.home_switch_mode
+            };
+            let _ = g.notify(&TR.f("lock.home_mode_set", &[("mode", &mode.label_tr())]));
+            refresh(g, app, menu);
+        }
+        Event::Toggled {
+            page: PRESETS,
+            row: PROW_HOME_EXIT_BUFFER,
+            on,
+        }
+        | Event::Toggled {
+            page: HOMES,
+            row: HROW_EXIT_BUFFER,
+            on,
+        } => {
+            {
+                let mut st = app.lock.borrow_mut();
+                st.home_exit_buffer = on;
+                st.in_home_zone = None;
+                st.other_in_home.clear();
+                st.save(g);
+                st.save_auto_settings(g);
+            }
+            let msg = if on {
+                TR.f("lock.home_exit_buffer_on", &[("margin", &metres(HOME_EXIT_MARGIN))])
+            } else {
+                TR.t("lock.home_exit_buffer_off")
+            };
+            let _ = g.notify(&msg);
             refresh(g, app, menu);
         }
         Event::Toggled {
@@ -3187,7 +3577,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                     st.cancel_workout_session(false);
                 }
                 st.save(g);
-                st.save_workout_settings(g);
+                st.save_auto_settings(g);
             }
             app.sync_watcher(g);
             let _ = g.notify(&TR.t(if on {
@@ -3206,7 +3596,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.workout_mode = st.workout_mode.next();
                 st.workout_zone_ticks = 0;
                 st.save(g);
-                st.save_workout_settings(g);
+                st.save_auto_settings(g);
                 st.workout_mode
             };
             let _ = g.notify(&TR.f("lock.workout_mode_set", &[("mode", &mode.label_tr())]));
@@ -3271,6 +3661,9 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             let count = {
                 let mut st = app.lock.borrow_mut();
                 st.cancel_workout_session(true);
+                if let Some(who) = st.character {
+                    st.home_only_sessions.remove(&who.key());
+                }
                 snapshot_current(g, &mut st)?
             };
             let _ = g.notify(&TR.n("lock.resnapshotted", count as u64, &[]));
@@ -3335,6 +3728,8 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.locked_items.clear();
                 st.locked_model = None;
                 st.lead_locks.clear();
+                st.home_only_sessions.clear();
+                st.other_in_home.clear();
                 st.cancel_workout_session(true);
                 st.keep_locked_sets();
                 st.core.borrow_mut().set_keep(Keeper::Other, &[]);
@@ -4088,7 +4483,7 @@ mod tests {
         assert!(other_lead_of(Character::Other(1)).is_none());
 
         // Nothing locked on Lucia yet: nothing to do.
-        assert!(st.other_lead_outfit(Character::Lucia, None).is_none());
+        assert!(st.other_lead_outfit(Character::Lucia, &[], None).is_none());
 
         // Lucia's outfit (locked while playing her) persists, off by default, and round-trips.
         st.lead_locks.insert(Character::Lucia.key(), vec![hair, shirt_a]);
@@ -4102,7 +4497,7 @@ mod tests {
         assert!(!reloaded.lead_locks.contains_key("jason"));
 
         // The game puts her in shirt B: full lock brings back shirt A.
-        let (wanted, reason) = st.other_lead_outfit(Character::Lucia, None).unwrap();
+        let (wanted, reason) = st.other_lead_outfit(Character::Lucia, &[], None).unwrap();
         assert_eq!(reason, "locked outfit");
         let cur = vec![hair, shirt_b];
         let mut want = vec![hair, shirt_a];
@@ -4115,10 +4510,14 @@ mod tests {
         st.auto_home_outside = true;
         st.homes = vec![Home::new(Vec3::new(0.0, 0.0, 0.0))];
         st.set_preset(Character::Lucia, PresetKind::Home, vec![shirt_b]);
-        let (home, r) = st.other_lead_outfit(Character::Lucia, Some(Vec3::new(1.0, 1.0, 0.0))).unwrap();
+        let (home, r) = st
+            .other_lead_outfit(Character::Lucia, &cur, Some(Vec3::new(1.0, 1.0, 0.0)))
+            .unwrap();
         assert_eq!((home, r), (vec![shirt_b], "Home"));
         // Outside with no Outside preset: the locked outfit.
-        let (_, r) = st.other_lead_outfit(Character::Lucia, Some(Vec3::new(100.0, 0.0, 0.0))).unwrap();
+        let (_, r) = st
+            .other_lead_outfit(Character::Lucia, &cur, Some(Vec3::new(100.0, 0.0, 0.0)))
+            .unwrap();
         assert_eq!(r, "locked outfit");
     }
 
@@ -4215,7 +4614,7 @@ mod tests {
             h.radius = h.next_radius();
             seen.push(h.radius);
         }
-        assert_eq!(seen, vec![18.0, 25.0, 40.0, 60.0, 100.0, 150.0, 250.0, 10.0, 18.0]);
+        assert_eq!(seen, vec![18.0, 25.0, 40.0, 60.0, 100.0, 150.0, 250.0, 5.0, 10.0, 18.0]);
 
         // Persisted and read back.
         let mut store = MemStore::default();
@@ -4886,5 +5285,326 @@ mod tests {
         assert!(!is_workout_activity_name("GYM_MEMBERSHIP_UI"));
         assert!(!is_workout_activity_name("ambient_gym_guest"));
         assert!(!is_workout_activity_name("tattoo_gym_arm"));
+    }
+
+    #[test]
+    fn home_five_metre_radius_and_exit_buffer_toggle() {
+        let mut st = workout_test_state();
+        st.homes = vec![Home {
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            radius: 5.0,
+        }];
+        assert!(HOME_RADII.contains(&5.0));
+        assert_eq!(st.homes[0].next_radius(), 10.0);
+
+        // With Home Exit Buffer ON (default, +6 m): inside < 5 m, buffer band 5..=11 m, outside > 11 m.
+        assert!(st.home_exit_buffer);
+        st.in_home_zone = None;
+        assert_eq!(st.home_switch(Vec3::new(4.9, 0.0, 0.0)), Some(true));
+        st.in_home_zone = Some(true);
+        assert_eq!(st.home_switch(Vec3::new(5.1, 0.0, 0.0)), None);
+        assert_eq!(st.home_switch(Vec3::new(10.9, 0.0, 0.0)), None);
+        assert_eq!(st.home_switch(Vec3::new(11.1, 0.0, 0.0)), Some(false));
+
+        // With Home Exit Buffer OFF (0 m exact): leaving triggers immediately at >= 5.0 m!
+        st.home_exit_buffer = false;
+        st.in_home_zone = None;
+        assert_eq!(st.home_switch(Vec3::new(4.9, 0.0, 0.0)), Some(true));
+        st.in_home_zone = Some(true);
+        assert_eq!(st.home_switch(Vec3::new(4.95, 0.0, 0.0)), None);
+        assert_eq!(st.home_switch(Vec3::new(5.0, 0.0, 0.0)), Some(false));
+        assert_eq!(st.home_switch(Vec3::new(5.05, 0.0, 0.0)), Some(false));
+        st.in_home_zone = Some(false);
+        assert_eq!(st.home_switch(Vec3::new(4.95, 0.0, 0.0)), Some(true));
+    }
+
+    #[test]
+    fn home_switch_mode_both_home_only_and_outside_only() {
+        let mut st = workout_test_state();
+        st.auto_home_outside = true;
+        st.home_exit_buffer = false;
+        st.homes = vec![Home {
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            radius: 5.0,
+        }];
+
+        let native_wardrobe = vec![item(0x2002, 3), item(0x3001, 2), item(0x5002, 1), item(0x7001, 5), item(0x8001, 0)];
+        let home_preset = vec![item(0x2001, 0), item(0x3001, 0), item(0x5001, 0), item(0x7001, 0), item(0x8001, 0)];
+        let outside_preset = vec![item(0x2002, 0), item(0x3001, 1), item(0x5002, 0), item(0x7001, 0), item(0x8001, 0)];
+        st.set_preset(Character::Jason, PresetKind::Home, home_preset.clone());
+        st.set_preset(Character::Jason, PresetKind::Outside, outside_preset.clone());
+
+        let inside = Vec3::new(2.0, 0.0, 0.0);
+        let outside = Vec3::new(6.0, 0.0, 0.0);
+
+        // 1. Both (default): equips Home inside, Outside outside.
+        assert_eq!(st.home_switch_mode, HomeSwitchMode::Both);
+        assert_eq!(
+            st.evaluate_home_switch(Character::Jason, LEAD_MAN, &native_wardrobe, inside),
+            HomeSwitchAction::EquipPreset {
+                kind: PresetKind::Home,
+                items: home_preset.clone(),
+            }
+        );
+        assert_eq!(
+            st.evaluate_home_switch(Character::Jason, LEAD_MAN, &home_preset, outside),
+            HomeSwitchAction::EquipPreset {
+                kind: PresetKind::Outside,
+                items: outside_preset.clone(),
+            }
+        );
+
+        // 2. HomeOnly: captures live pre-home native wardrobe outfit on entry, equips Home
+        //    (respecting Clothing Only without overwriting locked_items), and restores exact
+        //    pre-home outfit when leaving!
+        st.home_switch_mode = HomeSwitchMode::HomeOnly;
+        st.clothing_only = true;
+        st.in_home_zone = Some(false);
+        st.locked_items = vec![item(0x2002, 9)];
+        let entered = st.evaluate_home_switch(Character::Jason, LEAD_MAN, &native_wardrobe, inside);
+        let expected_home_clothing_only = vec![
+            item(0x2001, 0), // home shirt
+            item(0x3001, 0), // home pants
+            item(0x5001, 0), // home shoes
+            item(0x7001, 5), // live hair preserved (Clothing Only!)
+            item(0x8001, 0), // live head preserved
+        ];
+        assert_eq!(
+            entered,
+            HomeSwitchAction::EquipHomeOnly {
+                items: expected_home_clothing_only.clone(),
+            }
+        );
+        // Persisted locked_items was NOT overwritten!
+        assert_eq!(st.locked_items, vec![item(0x2002, 9)]);
+        assert!(st.home_only_sessions.contains_key("jason"));
+
+        // Leaving Home restores the exact pre-home native wardrobe outfit (even if player got a haircut inside).
+        let home_with_new_hair = vec![item(0x2001, 0), item(0x3001, 0), item(0x5001, 0), item(0x7001, 8), item(0x8001, 0)];
+        let left = st.evaluate_home_switch(Character::Jason, LEAD_MAN, &home_with_new_hair, outside);
+        let expected_restored = vec![
+            item(0x2002, 3), // pre-home jacket restored
+            item(0x3001, 2), // pre-home pants restored
+            item(0x5002, 1), // pre-home boots restored
+            item(0x7001, 8), // live hair preserved
+            item(0x8001, 0), // live head preserved
+        ];
+        assert_eq!(left, HomeSwitchAction::RestorePreHome { items: expected_restored });
+        assert!(!st.home_only_sessions.contains_key("jason"));
+
+        // 3. OutsideOnly: entering Home does nothing (leaves native wardrobe untouched), leaving equips Outside.
+        st.home_switch_mode = HomeSwitchMode::OutsideOnly;
+        st.in_home_zone = Some(false);
+        assert_eq!(
+            st.evaluate_home_switch(Character::Jason, LEAD_MAN, &native_wardrobe, inside),
+            HomeSwitchAction::None
+        );
+        assert_eq!(st.in_home_zone, Some(true));
+        assert_eq!(
+            st.evaluate_home_switch(Character::Jason, LEAD_MAN, &native_wardrobe, outside),
+            HomeSwitchAction::EquipPreset {
+                kind: PresetKind::Outside,
+                items: outside_preset,
+            }
+        );
+        assert_eq!(st.in_home_zone, Some(false));
+    }
+
+    #[test]
+    fn home_only_interacts_cleanly_with_workout_and_other_protagonist() {
+        let mut st = workout_test_state();
+        st.auto_home_outside = true;
+        st.home_switch_mode = HomeSwitchMode::HomeOnly;
+        st.home_exit_buffer = false;
+        st.homes = vec![Home {
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            radius: 5.0,
+        }];
+
+        let jason_street = vec![item(0x2002, 3), item(0x3001, 2), item(0x5002, 1), item(0x8001, 0)];
+        let jason_home = vec![item(0x2001, 0), item(0x3001, 0), item(0x5001, 0), item(0x8001, 0)];
+        let jason_workout = vec![item(0x2004, 1), item(0x3003, 2), item(0x5001, 0), item(0x8001, 0)];
+        let lucia_street = vec![item(0x2002, 7), item(0x3001, 4), item(0x5002, 2), item(0x8001, 0)];
+        let lucia_home = vec![item(0x2001, 5), item(0x3001, 5), item(0x5001, 5), item(0x8001, 0)];
+        st.set_preset(Character::Jason, PresetKind::Home, jason_home.clone());
+        st.set_preset(Character::Jason, PresetKind::Workout, jason_workout.clone());
+        st.set_preset(Character::Lucia, PresetKind::Home, lucia_home.clone());
+
+        let inside = Vec3::new(2.0, 0.0, 0.0);
+        let outside = Vec3::new(8.0, 0.0, 0.0);
+
+        // Jason walks into Home in HomeOnly mode -> captures jason_street, equips jason_home.
+        st.in_home_zone = Some(false);
+        assert_eq!(
+            st.evaluate_home_switch(Character::Jason, LEAD_MAN, &jason_street, inside),
+            HomeSwitchAction::EquipHomeOnly { items: jason_home.clone() }
+        );
+
+        // Jason starts a home gym workout inside Home -> equips jason_workout.
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &jason_home,
+                WorkoutSignals {
+                    activity: true,
+                    pos: Some(inside),
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::EquipWorkout {
+                items: jason_workout.clone(),
+                trigger: WorkoutTrigger::Activity,
+            }
+        );
+
+        // Jason finishes workout while still inside Home -> restores Home preset, keeping jason_street!
+        for _ in 0..(WORKOUT_EXIT_TICKS - 1) {
+            assert_eq!(
+                st.evaluate_workout(
+                    Character::Jason,
+                    LEAD_MAN,
+                    &jason_workout,
+                    WorkoutSignals {
+                        pos: Some(inside),
+                        ..Default::default()
+                    }
+                ),
+                WorkoutAction::None
+            );
+        }
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &jason_workout,
+                WorkoutSignals {
+                    pos: Some(inside),
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::Restore {
+                items: jason_home.clone(),
+                reason: "Home",
+                update_home_zone: Some(true),
+            }
+        );
+        assert!(st.home_only_sessions.contains_key("jason"));
+
+        // Lucia (other protagonist) independently enters Home in HomeOnly mode -> gets her own session!
+        assert_eq!(
+            st.other_lead_outfit(Character::Lucia, &lucia_street, Some(inside)),
+            Some((lucia_home.clone(), "Home"))
+        );
+        assert!(st.home_only_sessions.contains_key("lucia"));
+        assert!(st.home_only_sessions.contains_key("jason"));
+
+        // Lucia walks out -> restores lucia_street without touching Jason's session!
+        assert_eq!(
+            st.other_lead_outfit(Character::Lucia, &lucia_home, Some(outside)),
+            Some((lucia_street.clone(), "previous outfit"))
+        );
+        assert!(!st.home_only_sessions.contains_key("lucia"));
+        assert!(st.home_only_sessions.contains_key("jason"));
+
+        // Jason walks out of Home after his workout -> restores jason_street!
+        assert_eq!(
+            st.evaluate_home_switch(Character::Jason, LEAD_MAN, &jason_home, outside),
+            HomeSwitchAction::RestorePreHome { items: jason_street.clone() }
+        );
+        assert!(!st.home_only_sessions.contains_key("jason"));
+
+        // Also test: walking out of Home while finishing a workout in HomeOnly mode restores pre-home directly!
+        assert_eq!(
+            st.evaluate_home_switch(Character::Jason, LEAD_MAN, &jason_street, inside),
+            HomeSwitchAction::EquipHomeOnly { items: jason_home.clone() }
+        );
+        assert!(matches!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &jason_home,
+                WorkoutSignals {
+                    activity: true,
+                    pos: Some(inside),
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::EquipWorkout { .. }
+        ));
+        for _ in 0..(WORKOUT_EXIT_TICKS - 1) {
+            assert_eq!(
+                st.evaluate_workout(
+                    Character::Jason,
+                    LEAD_MAN,
+                    &jason_workout,
+                    WorkoutSignals {
+                        pos: Some(outside),
+                        ..Default::default()
+                    }
+                ),
+                WorkoutAction::None
+            );
+        }
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &jason_workout,
+                WorkoutSignals {
+                    pos: Some(outside),
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::Restore {
+                items: jason_street,
+                reason: "previous outfit",
+                update_home_zone: Some(false),
+            }
+        );
+        assert!(!st.home_only_sessions.contains_key("jason"));
+
+        // OutsideOnly leaves the other protagonist untouched inside Home!
+        st.home_switch_mode = HomeSwitchMode::OutsideOnly;
+        assert_eq!(st.other_lead_outfit(Character::Lucia, &lucia_street, Some(inside)), None);
+    }
+
+    #[test]
+    fn home_exit_buffer_and_switch_mode_persistence_round_trip() {
+        let mut st = workout_test_state();
+        assert!(st.home_exit_buffer);
+        assert_eq!(st.home_switch_mode, HomeSwitchMode::Both);
+
+        st.home_exit_buffer = false;
+        st.home_switch_mode = HomeSwitchMode::HomeOnly;
+        st.homes = vec![Home {
+            pos: Vec3::new(12.5, -34.0, 4.0),
+            radius: 5.0,
+        }];
+        let mut store = MemStore::default();
+        st.save_to(&mut store);
+        assert_eq!(store.get_bool(KEY_HOME_EXIT_BUFFER), Some(false));
+        assert_eq!(store.get_str(KEY_HOME_SWITCH_MODE).as_deref(), Some("home_only"));
+        assert_eq!(store.get_str(KEY_HOMES).as_deref(), Some("12.50,-34.00,4.00,5"));
+
+        let mut reloaded = workout_test_state();
+        reloaded.load_from(&store);
+        assert!(!reloaded.home_exit_buffer);
+        assert_eq!(reloaded.home_switch_mode, HomeSwitchMode::HomeOnly);
+        assert_eq!(reloaded.homes, st.homes);
+
+        // Cycle mode: HomeOnly -> OutsideOnly -> Both -> HomeOnly
+        assert_eq!(HomeSwitchMode::Both.next(), HomeSwitchMode::HomeOnly);
+        assert_eq!(HomeSwitchMode::HomeOnly.next(), HomeSwitchMode::OutsideOnly);
+        assert_eq!(HomeSwitchMode::OutsideOnly.next(), HomeSwitchMode::Both);
+
+        // OutsideOnly round-trip
+        reloaded.home_switch_mode = HomeSwitchMode::OutsideOnly;
+        reloaded.home_exit_buffer = true;
+        reloaded.save_to(&mut store);
+        let mut reloaded2 = workout_test_state();
+        reloaded2.load_from(&store);
+        assert!(reloaded2.home_exit_buffer);
+        assert_eq!(reloaded2.home_switch_mode, HomeSwitchMode::OutsideOnly);
     }
 }
