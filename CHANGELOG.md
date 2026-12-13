@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.5.11
+
+- **New: Automatic Workout preset switching** (F7 > Outfit Lock > Contextual Presets). When the current
+  character has a saved **Workout** preset, Outfit Lock now automatically equips and protects it during
+  home or public gym workouts and restores your Home, Outside, Locked, or pre-workout outfit once you
+  finish (with debounce/hysteresis so there is zero flicker):
+  - Detects active GTA VI workout activities (`Gym`, `GymBenchPress`, `GymBike`, `GymPullups`,
+    `GymPullupsHigh`, `GymTreadmill`, workout AnimScenes, and the `CHARACTER_PLAYER_OUTFIT_WORKOUT`
+    outfit state).
+  - Detects when the game auto-equips its default sports/gym outfit on home gym equipment (works even
+    while Full Outfit Lock is on, overriding the game's default gym clothes with your custom Workout
+    preset instead of keeping street clothes on).
+  - Auto-detects public gym interiors (including locker rooms) via live gym staff NPCs, and lets you
+    manually toggle **Mark Current Gym / Workout Spot** for custom interiors or outdoor spots (25 m).
+  - **Auto-Switch Workout Outfit** toggle (ON by default; a complete no-op until you save a Workout
+    preset) and **Workout Trigger** mode (**Equipment & Gyms** vs **Equipment Only**), persisted in
+    mod settings (`viper.toml` / `settings.toml`) and store, with full translations across all 21
+    languages.
+
 ## v0.5.10
 
 - **New: several Homes, each with its own radius** (F7 > Outfit Lock > Contextual Presets). Auto-Switch

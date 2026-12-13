@@ -203,6 +203,11 @@ const VARIANT_SIZE: usize = 0xB8;
 const PROPS_OFF: usize = 0x30;
 const PROP_COUNT_OFF: usize = 0x38;
 const PROP_DEFAULT: u32 = 0x1C65_C1AA;
+/// Piece property key carrying garment style/category tags (e.g. sports / track wear).
+const PROP_TAG_KEY: u32 = 0xA947_3AB4;
+const PROP_TAG_SPORTS_A: u32 = 0x3513_91B1;
+const PROP_TAG_SPORTS_B: u32 = 0x18C3_233D;
+const PROP_TAG_TRACK: u32 = 0x3435_5B73;
 const USUAL_VARIANT: u32 = 0x44E2_1C90;
 const TEMPLATES: [u32; 2] = [0x8D68_149D, 0xDC0F_0754];
 
@@ -269,6 +274,40 @@ fn resolve_kind(m: &mut SafeMem, recs: &BTreeMap<u32, usize>, rec: usize) -> u32
             .and_then(|h| recs.get(&h).copied());
     }
     0
+}
+
+/// Whether the piece (or an ancestor) carries GTA VI's verified sports / track garment property
+/// (`0xA947_3AB4` = `0x3513_91B1` / `0x18C3_233D` / `0x3435_5B73`).
+fn resolve_is_sports(m: &mut SafeMem, recs: &BTreeMap<u32, usize>, rec: usize) -> bool {
+    let mut at = Some(rec);
+    for _ in 0..8 {
+        let Some(r) = at else { break };
+        let props = m.get::<usize>(r + PROPS_OFF).unwrap_or(0);
+        let np = m.get::<u16>(r + PROP_COUNT_OFF).unwrap_or(0) as usize;
+        if np <= 64 && props != 0 {
+            for i in 0..np {
+                let q = props + i * 24;
+                if m.get::<u32>(q) == Some(PROP_TAG_KEY) {
+                    let cnt = (m.get::<u32>(q + 12).unwrap_or(0) as usize).min(32);
+                    let vals = m.get::<usize>(q + 16).unwrap_or(0);
+                    if vals != 0 {
+                        for j in 0..cnt {
+                            if let Some(v) = m.get::<u32>(vals + 4 * j) {
+                                if matches!(v, PROP_TAG_SPORTS_A | PROP_TAG_SPORTS_B | PROP_TAG_TRACK) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        at = m
+            .get::<u32>(r + PIECE_PARENT)
+            .filter(|h| *h != 0)
+            .and_then(|h| recs.get(&h).copied());
+    }
+    false
 }
 
 fn resolve_default_variant(m: &mut SafeMem, recs: &BTreeMap<u32, usize>, rec: usize) -> Option<u32> {
@@ -359,6 +398,44 @@ fn read_names_for(m: &mut SafeMem, wanted_hashes: &BTreeSet<u32>) -> BTreeMap<u3
         }
     }
     out
+}
+
+/// Resolves a single hash in GTA VI's global name dictionary (`NAMES_GLOBAL`), if present.
+pub fn resolve_name(hash: u32) -> Option<String> {
+    let mut m = SafeMem::default();
+    let mut wanted = BTreeSet::new();
+    wanted.insert(hash);
+    read_names_for(&mut m, &wanted).remove(&hash)
+}
+
+/// Name hashes of currently active (starting or playing, states 6..=9) animated scenes.
+pub fn active_anim_scene_hashes() -> Vec<u32> {
+    let lo = cmd::anim_scene::STATE_STARTING;
+    let hi = cmd::anim_scene::STATE_PLAYING + 1;
+    engine::anim_scenes()
+        .into_iter()
+        .filter(|s| (lo..=hi).contains(&s.state) && s.name_hash != 0)
+        .map(|s| s.name_hash)
+        .collect()
+}
+
+/// Location and 64-bit name hash of a live interior handle (`GET_INTERIOR_LOCATION_AND_NAME`).
+pub fn interior_info(interior_id: u32) -> Option<(viper::Vec3, u64)> {
+    if interior_id == 0 {
+        return None;
+    }
+    let mut out = [0u64; 3];
+    let p = out.as_mut_ptr();
+    let mut a = Args::new();
+    // SAFETY: inside `out`: a 16-byte vector and a u64.
+    a.u32(interior_id).ptr(p).ptr(unsafe { p.add(2) });
+    // SAFETY: (i32, *mut Vec3, *mut u64).
+    unsafe { raw::call(&cmd::GET_INTERIOR_LOCATION_AND_NAME, &a, 0) };
+    if out[2] == 0 {
+        return None;
+    }
+    let f = |v: u64| f32::from_bits(v as u32);
+    Some((viper::Vec3::new(f(out[0]), f(out[0] >> 32), f(out[1])), out[2]))
 }
 
 fn prettify_piece_name(raw: &str) -> String {
@@ -560,6 +637,8 @@ impl NpcCache {
 pub struct Catalog {
     /// Piece hash -> kind hash (0: the piece has no kind).
     kinds: BTreeMap<u32, u32>,
+    /// Piece hashes tagged as sports / track wear in the live wardrobe catalog.
+    sports_pieces: BTreeSet<u32>,
     /// The first scan ran.
     scanned: bool,
     last_scan_ms: u64,
@@ -590,7 +669,15 @@ impl Catalog {
             return false;
         };
         for (&hash, &rec) in &recs {
-            self.kinds.entry(hash).or_insert_with(|| resolve_kind(&mut m, &recs, rec));
+            let is_new = !self.kinds.contains_key(&hash);
+            if is_new {
+                self.kinds.insert(hash, resolve_kind(&mut m, &recs, rec));
+            }
+            if is_new || !self.sports_pieces.contains(&hash) {
+                if resolve_is_sports(&mut m, &recs, rec) {
+                    self.sports_pieces.insert(hash);
+                }
+            }
         }
         true
     }
@@ -598,7 +685,11 @@ impl Catalog {
     fn ensure(&mut self, now: u64) {
         if !self.scanned {
             self.rescan(now);
-            viper::log!("outfit-tools: indexed {} wardrobe pieces", self.kinds.len());
+            viper::log!(
+                "outfit-tools: indexed {} wardrobe pieces ({} sports)",
+                self.kinds.len(),
+                self.sports_pieces.len()
+            );
         }
     }
 
@@ -641,6 +732,16 @@ impl Catalog {
         self.kinds.iter().map(|(&h, &k)| (h, k))
     }
 
+    /// Whether `hash` carries GTA VI's sports / track garment property.
+    pub fn is_sports(&self, hash: u32) -> bool {
+        self.sports_pieces.contains(&hash)
+    }
+
+    /// Every classified sports / track piece hash.
+    pub fn sports_entries(&self) -> impl Iterator<Item = u32> + '_ {
+        self.sports_pieces.iter().copied()
+    }
+
     /// Whether the game marks `kind` as body/skin (never clothing); `None` if unknown.
     pub fn kind_is_body(&mut self, kind: u32) -> Option<bool> {
         if self.kind_flags.is_none() {
@@ -652,8 +753,14 @@ impl Catalog {
 
     #[cfg(test)]
     pub fn with_kinds(kinds: &[(u32, u32)]) -> Self {
+        Self::with_kinds_and_sports(kinds, &[])
+    }
+
+    #[cfg(test)]
+    pub fn with_kinds_and_sports(kinds: &[(u32, u32)], sports: &[u32]) -> Self {
         Self {
             kinds: kinds.iter().copied().collect(),
+            sports_pieces: sports.iter().copied().collect(),
             scanned: true,
             npc: Some(NpcCache::default()),
             ..Self::default()

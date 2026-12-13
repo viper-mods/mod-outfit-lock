@@ -51,7 +51,10 @@ const PROW_EQUIP_OUTSIDE: usize = 5;
 const PROW_ADD_HOME: usize = 6;
 const PROW_HOMES: usize = 7;
 const PROW_AUTO_HOME_OUTSIDE: usize = 8;
-const PROW_CLAIM_LEGACY: usize = 9;
+const PROW_AUTO_WORKOUT: usize = 9;
+const PROW_WORKOUT_MODE: usize = 10;
+const PROW_MARK_GYM: usize = 11;
+const PROW_CLAIM_LEGACY: usize = 12;
 
 // Homes page rows: "Add current spot", then one row per Home.
 const HROW_ADD: usize = 0;
@@ -88,6 +91,249 @@ const OTHER_FIGHT_RESTORES: usize = 3;
 const OTHER_FIGHT_WINDOW_MS: u64 = 60_000;
 const OTHER_BACKOFF_MS: u64 = 180_000;
 const KEY_CLEAR_HEAT_ON_SWAP: &str = "outfit_lock.clear_heat_on_swap";
+
+// Auto-Switch Workout constants (all hashes verified directly against GTA VI's live memory).
+const KEY_AUTO_WORKOUT: &str = "outfit_lock.auto_workout";
+const KEY_WORKOUT_MODE: &str = "outfit_lock.workout_mode";
+const KEY_GYMS: &str = "outfit_lock.gyms";
+const SETTING_AUTO_WORKOUT: &str = "auto_workout";
+const SETTING_WORKOUT_MODE: &str = "workout_mode";
+/// `CHARACTER_PLAYER_OUTFIT_WORKOUT` from GTA VI's global name dictionary (`NAMES_GLOBAL`).
+const CHARACTER_PLAYER_OUTFIT_WORKOUT: u32 = 0x5A9A_00A4;
+/// Verified GTA VI gym/workout activity, script, and AnimScene name hashes (`NAMES_GLOBAL`).
+const WORKOUT_ACTIVITY_HASHES: [u32; 11] = [
+    0x0474_30EA, // Gym
+    0xDE5B_B51D, // GymBenchPress
+    0x2F84_BFE0, // GymBike
+    0x6CDF_0456, // GymPullups
+    0x438A_F1AC, // GymPullupsHigh
+    0xF5F1_BE35, // GymTreadmill
+    0xEF16_8A41, // AWARD_SWITCH_SCENE_WORKOUT_BENCH_001
+    0xE466_65FC, // AWARD_SWITCH_SCENE_WORKOUT_BENCH_BASEMENT_001
+    0x954C_D286, // AWARD_SWITCH_SCENE_WORKOUT_LEG_PRESS_001
+    0x628C_CAFF, // AWARD_SWITCH_SCENE_WORKOUT_PULLUP_001
+    0xAFD5_ADEB, // AWARD_SWITCH_SCENE_WORKOUT_PULLUP_BASEMENT_001
+];
+/// Verified GTA VI public gym staff NPC models (used to auto-detect public gym interiors).
+const GYM_STAFF_MODELS: [Model; 4] = [
+    Model::from_hash(0x0237_0CF1_84B2_5628), // s_f_x_aa_gymstaffhigh_00
+    Model::from_hash(0x26F7_75E4_D8D5_6413), // s_f_x_aa_gymstaffcasual_00
+    Model::from_hash(0x7C7B_C910_976E_E5FC), // s_m_x_aa_gymstaffcasual_00
+    Model::from_hash(0x9558_BC9C_C4E7_FB41), // s_m_x_aa_gymstaffhigh_00
+];
+const KIND_BRAS: u32 = 0xA997_270C;
+const DEFAULT_GYM_RADIUS: f32 = 25.0;
+const GYM_EXIT_MARGIN: f32 = 6.0;
+const MAX_GYMS: usize = 10;
+const GYM_STAFF_SCAN_MS: u64 = 1_600;
+/// Ticks inside a gym zone before entering Workout (~0.8 s at 400 ms watcher tick).
+const WORKOUT_ZONE_ENTER_TICKS: u8 = 2;
+/// Consecutive ticks with no workout signal before restoring the previous outfit (~2.4 s).
+const WORKOUT_EXIT_TICKS: u8 = 6;
+/// Minimum ticks before a non-sports outfit swap ends a `GameGymSwap`-triggered session (~2.4 s).
+const WORKOUT_SWAP_GRACE_TICKS: u8 = 6;
+/// Walking this far from where a `GameGymSwap` started exits the workout session (with hysteresis).
+const WORKOUT_SWAP_WALK_DIST: f32 = 8.0;
+const MAX_WORKOUT_NAME_CACHE: usize = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkoutMode {
+    /// Switch to Workout on gym equipment/activities, game gym outfit swaps, AND inside gyms.
+    EquipmentAndGyms,
+    /// Switch to Workout only on gym equipment/activities and game gym outfit swaps.
+    EquipmentOnly,
+}
+
+impl WorkoutMode {
+    const fn key(self) -> &'static str {
+        match self {
+            WorkoutMode::EquipmentAndGyms => "equipment_and_gyms",
+            WorkoutMode::EquipmentOnly => "equipment_only",
+        }
+    }
+
+    fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "equipment_and_gyms" | "both" | "all" => Some(WorkoutMode::EquipmentAndGyms),
+            "equipment_only" | "equipment" => Some(WorkoutMode::EquipmentOnly),
+            _ => None,
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            WorkoutMode::EquipmentAndGyms => WorkoutMode::EquipmentOnly,
+            WorkoutMode::EquipmentOnly => WorkoutMode::EquipmentAndGyms,
+        }
+    }
+
+    fn label_tr(self) -> String {
+        TR.t(match self {
+            WorkoutMode::EquipmentAndGyms => "lock.workout_mode.both",
+            WorkoutMode::EquipmentOnly => "lock.workout_mode.equipment",
+        })
+    }
+}
+
+/// A player-marked Gym / Workout spot: an interior (by 64-bit name hash) or an outdoor radius.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GymZone {
+    Interior(u64),
+    Outdoor { pos: Vec3, radius: f32 },
+}
+
+impl GymZone {
+    fn contains_outdoor(&self, p: Vec3, extra_margin: f32) -> bool {
+        match *self {
+            GymZone::Outdoor { pos, radius } => pos.distance(p) < radius + extra_margin,
+            GymZone::Interior(_) => false,
+        }
+    }
+}
+
+fn encode_gyms(gyms: &[GymZone]) -> String {
+    let parts: Vec<String> = gyms
+        .iter()
+        .map(|z| match *z {
+            GymZone::Interior(h) => format!("i:{h:016x}"),
+            GymZone::Outdoor { pos, radius } => {
+                format!("p:{:.2},{:.2},{:.2},{:.0}", pos.x, pos.y, pos.z, radius)
+            }
+        })
+        .collect();
+    parts.join(";")
+}
+
+fn decode_gyms(raw: &str) -> Vec<GymZone> {
+    let mut out = Vec::new();
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some(hex) = part.strip_prefix("i:") {
+            if let Ok(h) = u64::from_str_radix(hex.trim(), 16) {
+                if h != 0 {
+                    out.push(GymZone::Interior(h));
+                }
+            }
+        } else if let Some(coords) = part.strip_prefix("p:") {
+            let nums: Vec<f32> = coords.split(',').filter_map(|n| n.trim().parse::<f32>().ok()).collect();
+            if nums.len() >= 3 && nums.len() == coords.split(',').count() && nums.iter().all(|n| n.is_finite()) {
+                let radius = nums.get(3).copied().filter(|r| *r >= 1.0).unwrap_or(DEFAULT_GYM_RADIUS);
+                out.push(GymZone::Outdoor {
+                    pos: Vec3::new(nums[0], nums[1], nums[2]),
+                    radius,
+                });
+            }
+        }
+        if out.len() == MAX_GYMS {
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkoutTrigger {
+    Activity,
+    GameGymSwap,
+    GymZone,
+}
+
+impl WorkoutTrigger {
+    const fn name(self) -> &'static str {
+        match self {
+            WorkoutTrigger::Activity => "activity",
+            WorkoutTrigger::GameGymSwap => "game gym outfit swap",
+            WorkoutTrigger::GymZone => "gym interior/spot",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct WorkoutSignals {
+    activity: bool,
+    interior_hash: Option<u64>,
+    in_gym_zone: bool,
+    pos: Option<Vec3>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct WorkoutSession {
+    trigger: WorkoutTrigger,
+    /// The saved Workout preset items being protected for this session.
+    active_items: Vec<Item>,
+    /// What to put back on when the workout finishes (unless Auto-Home/Outside picks a zone preset).
+    restore_items: Vec<Item>,
+    /// Where the workout started (used for `GameGymSwap` walk-away exit).
+    start_pos: Option<Vec3>,
+    /// Consecutive ticks without an active workout signal (exit hysteresis).
+    absent_ticks: u8,
+    /// Total ticks elapsed in this workout session.
+    age_ticks: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum WorkoutAction {
+    None,
+    EquipWorkout {
+        items: Vec<Item>,
+        trigger: WorkoutTrigger,
+    },
+    EnforceWorkout {
+        items: Vec<Item>,
+    },
+    Restore {
+        items: Vec<Item>,
+        reason: &'static str,
+        update_home_zone: Option<bool>,
+    },
+}
+
+fn is_known_workout_hash(hash: u32) -> bool {
+    WORKOUT_ACTIVITY_HASHES.contains(&hash)
+}
+
+/// Dynamic matcher for unseen GTA VI workout/gym script or AnimScene names resolved from
+/// `NAMES_GLOBAL`. Excludes NPC/ambient/shop/membership/tattoo/flirt names to prevent false triggers.
+fn is_workout_activity_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    for reject in [
+        "staff",
+        "guest",
+        "tattoo",
+        "membership",
+        "award_flow",
+        "flirt",
+        "shop",
+        "shooting",
+        "npc",
+        "ambient",
+        "manager",
+        "reception",
+        "clerk",
+        "ped_",
+        "clothing",
+        "mannequin",
+    ] {
+        if lower.contains(reject) {
+            return false;
+        }
+    }
+    lower.contains("workout")
+        || lower.starts_with("gym")
+        || lower.contains("_gym_")
+        || lower.ends_with("_gym")
+        || lower.contains("benchpress")
+        || lower.contains("bench_press")
+        || lower.contains("treadmill")
+        || lower.contains("pullup")
+        || lower.contains("leg_press")
+        || lower.contains("legpress")
+        || lower.contains("punching_bag")
+        || lower.contains("punchingbag")
+        || lower.contains("exercise_bike")
+        || lower.contains("barbell")
+        || lower.contains("dumbbell")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeatClearDecision {
@@ -655,6 +901,7 @@ fn reason_text(reason: &str) -> String {
         "full outfit" => "lock.reason.full_outfit",
         "hair & piercings" => "lock.reason.hair_piercings",
         "locked outfit" => "lock.reason.locked_outfit",
+        "previous outfit" => "lock.reason.previous_outfit",
         "outfit" => "lock.reason.outfit",
         "locked slots" => "lock.reason.locked_slots",
         _ => {
@@ -711,6 +958,16 @@ pub struct LockState {
     clear_heat_on_swap: bool,
     last_heat_clear_ms: Option<u64>,
     auto_home_outside: bool,
+    /// Automatically equip the saved Workout preset during workouts and restore after.
+    auto_workout: bool,
+    workout_mode: WorkoutMode,
+    /// Player-marked gym interiors and outdoor workout spots.
+    gyms: Vec<GymZone>,
+    /// Public gym interior name hashes discovered via gym staff NPCs (cached per session).
+    detected_gym_interiors: BTreeSet<u64>,
+    last_gym_scan_ms: u64,
+    /// Session cache of `NAMES_GLOBAL` workout/gym checks for unseen script/AnimScene hashes.
+    workout_name_cache: BTreeMap<u32, bool>,
     /// The places that count as Home for Auto-Switch, each with its own radius.
     homes: Vec<Home>,
     in_home_zone: Option<bool>,
@@ -734,8 +991,22 @@ pub struct LockState {
     identity_pieces: BTreeSet<u32>,
     /// Shower/swim/scuba event pieces (towel, swimsuit, goggles).
     special_pieces: BTreeSet<u32>,
+    /// Bra pieces (`kind = 0xA997_270C`): paired with `sports_pieces` to catch Lucia's sports bras.
+    bra_pieces: BTreeSet<u32>,
+    /// Pieces tagged as sports/track wear in the live catalog (`0xA947_3AB4`).
+    sports_pieces: BTreeSet<u32>,
+    sports_synced: usize,
     /// How many catalog entries the maps above were built from.
     classified: usize,
+    /// Last observed player outfit for detecting single-tick game gym outfit swaps & restoring unlocked outfits.
+    last_observed_model: Option<Model>,
+    last_observed_items: Vec<Item>,
+    /// Entry debounce counter for gym zone auto-switch.
+    workout_zone_ticks: u8,
+    /// Active automatic workout session (temporarily protects Workout preset without overwriting saved lock).
+    workout_session: Option<WorkoutSession>,
+    /// Suppresses gym-zone re-entry after a manual outfit action until the player leaves the gym.
+    workout_suppressed_gym: bool,
     cooldown: u8,
     /// "Also Apply to the Other Protagonist" (off by default).
     other_lead: bool,
@@ -868,6 +1139,12 @@ impl LockState {
             clear_heat_on_swap: false,
             last_heat_clear_ms: None,
             auto_home_outside: false,
+            auto_workout: true,
+            workout_mode: WorkoutMode::EquipmentAndGyms,
+            gyms: Vec::new(),
+            detected_gym_interiors: BTreeSet::new(),
+            last_gym_scan_ms: 0,
+            workout_name_cache: BTreeMap::new(),
             homes: Vec::new(),
             in_home_zone: None,
             editing_home: 0,
@@ -882,7 +1159,15 @@ impl LockState {
             kept: KeptTracker::default(),
             identity_pieces: BTreeSet::new(),
             special_pieces: BTreeSet::new(),
+            bra_pieces: BTreeSet::new(),
+            sports_pieces: BTreeSet::new(),
+            sports_synced: 0,
             classified: 0,
+            last_observed_model: None,
+            last_observed_items: Vec::new(),
+            workout_zone_ticks: 0,
+            workout_session: None,
+            workout_suppressed_gym: false,
             cooldown: 0,
             other_lead: false,
             lead_locks: BTreeMap::new(),
@@ -895,8 +1180,17 @@ impl LockState {
         !self.locked_items.is_empty()
     }
 
+    fn has_any_workout_preset(&self) -> bool {
+        self.presets.values().any(|set| !set[PresetKind::Workout as usize].is_empty())
+            || !self.legacy_presets[PresetKind::Workout as usize].is_empty()
+    }
+
+    fn auto_workout_watching(&self) -> bool {
+        self.auto_workout && self.has_any_workout_preset()
+    }
+
     fn any_active(&self) -> bool {
-        self.full_lock || self.slot_locks.iter().any(|&b| b) || self.auto_home_outside
+        self.full_lock || self.slot_locks.iter().any(|&b| b) || self.auto_home_outside || self.auto_workout_watching()
     }
 
     /// "Allow Cutscene Outfits" is on: the lock pauses during cutscenes.
@@ -922,7 +1216,7 @@ impl LockState {
             "lock.status.full"
         } else if self.slot_locks.iter().any(|&b| b) {
             "lock.status.slots"
-        } else if self.auto_home_outside {
+        } else if self.auto_home_outside || self.auto_workout_watching() {
             "lock.status.auto_presets"
         } else {
             "status.on"
@@ -968,6 +1262,13 @@ impl LockState {
         s.set_bool("outfit_lock.allow_cutscene", self.allow_cutscenes);
         s.set_bool(KEY_CLEAR_HEAT_ON_SWAP, self.clear_heat_on_swap);
         s.set_bool("outfit_lock.auto_home_outside", self.auto_home_outside);
+        s.set_bool(KEY_AUTO_WORKOUT, self.auto_workout);
+        s.set_str(KEY_WORKOUT_MODE, self.workout_mode.key());
+        if self.gyms.is_empty() {
+            s.remove_key(KEY_GYMS);
+        } else {
+            s.set_str(KEY_GYMS, &encode_gyms(&self.gyms));
+        }
         s.set_bool(KEY_OTHER_LEAD, self.other_lead);
         for who in [Character::Jason, Character::Lucia] {
             let k = format!("{LEAD_PREFIX}{}", who.key());
@@ -1020,6 +1321,13 @@ impl LockState {
         self.save_to(&mut s);
     }
 
+    fn save_workout_settings(&self, g: &Game<'_>) {
+        let cfg = g.settings();
+        let _ = cfg.set(SETTING_AUTO_WORKOUT, self.auto_workout);
+        let _ = cfg.set(SETTING_WORKOUT_MODE, self.workout_mode.key());
+        let _ = cfg.save();
+    }
+
     fn load_from(&mut self, s: &impl StateStore) -> u8 {
         self.clothing_only = s.get_bool("outfit_lock.clothing_only").unwrap_or(false);
         self.notify_on_restore = s.get_bool("outfit_lock.notify").unwrap_or(true);
@@ -1027,6 +1335,12 @@ impl LockState {
         self.allow_cutscenes = s.get_bool("outfit_lock.allow_cutscene").unwrap_or(true);
         self.clear_heat_on_swap = s.get_bool(KEY_CLEAR_HEAT_ON_SWAP).unwrap_or(false);
         self.auto_home_outside = s.get_bool("outfit_lock.auto_home_outside").unwrap_or(false);
+        self.auto_workout = s.get_bool(KEY_AUTO_WORKOUT).unwrap_or(true);
+        self.workout_mode = s
+            .get_str(KEY_WORKOUT_MODE)
+            .and_then(|raw| WorkoutMode::from_key(&raw))
+            .unwrap_or(WorkoutMode::EquipmentAndGyms);
+        self.gyms = s.get_str(KEY_GYMS).map(|raw| decode_gyms(&raw)).unwrap_or_default();
         self.other_lead = s.get_bool(KEY_OTHER_LEAD).unwrap_or(false);
         for who in [Character::Jason, Character::Lucia] {
             if let Some(raw) = s.get_str(&format!("{LEAD_PREFIX}{}", who.key())) {
@@ -1084,16 +1398,26 @@ impl LockState {
     pub fn load_saved(&mut self, g: &Game<'_>) -> bool {
         let s = g.store();
         let mask = self.load_from(&s);
+        let cfg = g.settings();
+        if let Some(v) = cfg.get_bool(SETTING_AUTO_WORKOUT) {
+            self.auto_workout = v;
+        }
+        if let Some(mode) = cfg.get(SETTING_WORKOUT_MODE).and_then(|raw| WorkoutMode::from_key(&raw)) {
+            self.workout_mode = mode;
+        }
         let locked = self.locked_items.clone();
         self.refresh_piece_slots_for(&locked);
         viper::log!(
-            "outfit-lock: restored saved state ({} locked items, full={}, clothing_only={}, clear_heat={}, mask=0x{:02x}, auto_home={}, homes=[{}])",
+            "outfit-lock: restored saved state ({} locked items, full={}, clothing_only={}, clear_heat={}, mask=0x{:02x}, auto_home={}, auto_workout={}, workout_mode={}, gyms={}, homes=[{}])",
             self.locked_items.len(),
             self.full_lock,
             self.clothing_only,
             self.clear_heat_on_swap,
             mask,
             self.auto_home_outside,
+            self.auto_workout,
+            self.workout_mode.key(),
+            self.gyms.len(),
             encode_homes(&self.homes)
         );
         self.any_active()
@@ -1102,6 +1426,9 @@ impl LockState {
     fn classify(&mut self, hash: u32, kind: u32) {
         if matches!(kind, 0x93D8_D754 | 0x1FA3_2872 | 0x7A4C_DFC3) {
             self.special_pieces.insert(hash);
+        }
+        if kind == KIND_BRAS {
+            self.bra_pieces.insert(hash);
         }
         if is_live_kept_kind(kind) {
             self.kept_kinds.insert(hash, kind);
@@ -1123,18 +1450,31 @@ impl LockState {
         let core = Rc::clone(&self.core);
         let mut c = core.borrow_mut();
         c.know_items(items);
-        if c.catalog.len() == self.classified {
-            return;
-        }
-        self.classified = c.catalog.len();
-        let fresh: Vec<(u32, u32)> = c
-            .catalog
-            .entries()
-            .filter(|(h, _)| !self.piece_slots.contains_key(h) && !self.known_non_clothing.contains(h))
-            .collect();
+        let need_kinds = c.catalog.len() != self.classified;
+        let fresh: Vec<(u32, u32)> = if need_kinds {
+            self.classified = c.catalog.len();
+            c.catalog
+                .entries()
+                .filter(|(h, _)| !self.piece_slots.contains_key(h) && !self.known_non_clothing.contains(h))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let fresh_sports: Vec<u32> = {
+            let count = c.catalog.sports_entries().count();
+            if count != self.sports_synced {
+                self.sports_synced = count;
+                c.catalog.sports_entries().filter(|h| !self.sports_pieces.contains(h)).collect()
+            } else {
+                Vec::new()
+            }
+        };
         drop(c);
         for (hash, kind) in fresh {
             self.classify(hash, kind);
+        }
+        for hash in fresh_sports {
+            self.sports_pieces.insert(hash);
         }
     }
 
@@ -1230,6 +1570,357 @@ impl LockState {
         self.homes.push(Home::new(pos));
         self.in_home_zone = Some(true);
         Some((self.homes.len() - 1, true))
+    }
+
+    /// Whether `hash` is a sports/track top (including sports bras, excluding swimsuits).
+    fn is_sports_top(&self, hash: u32) -> bool {
+        if !self.sports_pieces.contains(&hash) || self.special_pieces.contains(&hash) {
+            return false;
+        }
+        self.piece_slots.get(&hash) == Some(&Slot::Shirt) || self.bra_pieces.contains(&hash)
+    }
+
+    /// Whether `hash` is a sports/track bottom (shorts, track pants, base sports bottoms).
+    fn is_sports_bottom(&self, hash: u32) -> bool {
+        if !self.sports_pieces.contains(&hash) || self.special_pieces.contains(&hash) {
+            return false;
+        }
+        self.piece_slots.get(&hash) == Some(&Slot::Pants)
+    }
+
+    /// True if `items` represents an active sports/gym outfit (sports top + sports bottom, OR
+    /// shirtless with sports bottoms). Never matches sports socks alone or swimsuits.
+    fn is_wearing_sports_outfit(&self, items: &[Item]) -> bool {
+        if self.sports_pieces.is_empty() {
+            return false;
+        }
+        let has_sports_top = items.iter().any(|i| self.is_sports_top(i.hash));
+        let has_sports_bottom = items.iter().any(|i| self.is_sports_bottom(i.hash));
+        let has_any_shirt = items.iter().any(|i| self.piece_slots.get(&i.hash) == Some(&Slot::Shirt));
+        (has_sports_top && has_sports_bottom) || (has_sports_bottom && !has_any_shirt)
+    }
+
+    /// Detects a single-tick transition where GTA VI auto-equips its default gym outfit (e.g.
+    /// stepping onto home gym equipment): newly added items contain BOTH a sports top and sports
+    /// bottom, OR a sports bottom while stripping the previous shirt. Ignores sports socks alone,
+    /// swimsuits, and outfits that already match the player's saved Workout preset.
+    fn is_game_gym_outfit_swap(&self, prev: &[Item], cur: &[Item], workout_preset: &[Item]) -> bool {
+        if prev.is_empty() || prev == cur || self.sports_pieces.is_empty() {
+            return false;
+        }
+        if self.is_special_event_outfit(cur) {
+            return false;
+        }
+        // Already wearing the player's own Workout preset.
+        if cur == workout_preset
+            || (!self.piece_slots.is_empty() && diff_clothing_only(cur, workout_preset, &self.piece_slots).is_none())
+        {
+            return false;
+        }
+        // Must be a fresh transition into sports wear (not already wearing a sports outfit).
+        if self.is_wearing_sports_outfit(prev) {
+            return false;
+        }
+        let added_sports_top = cur.iter().any(|i| !prev.contains(i) && self.is_sports_top(i.hash));
+        let added_sports_bottom = cur.iter().any(|i| !prev.contains(i) && self.is_sports_bottom(i.hash));
+        if added_sports_top && added_sports_bottom {
+            return true;
+        }
+        let removed_shirt = prev
+            .iter()
+            .any(|i| !cur.contains(i) && self.piece_slots.get(&i.hash) == Some(&Slot::Shirt));
+        let has_any_shirt = cur.iter().any(|i| self.piece_slots.get(&i.hash) == Some(&Slot::Shirt));
+        added_sports_bottom && removed_shirt && !has_any_shirt
+    }
+
+    /// Merges a target preset or restore outfit onto `cur_items` respecting Clothing Only and
+    /// live-kept body/genital hair & piercings.
+    fn merge_workout_target(&self, model: Model, cur_items: &[Item], target_items: &[Item]) -> Vec<Item> {
+        let memory = self.kept.memory_for(model);
+        let base = if self.clothing_only_active() {
+            merge_clothing_only(cur_items, target_items, &self.piece_slots).0
+        } else {
+            target_items.to_vec()
+        };
+        keep_live_kinds(cur_items, &base, &self.kept_kinds, &memory)
+    }
+
+    /// Chooses what outfit to restore when a workout session ends: Home or Outside preset if
+    /// Auto-Switch Home <-> Outside is active and saved for this character, otherwise the saved
+    /// pre-workout outfit (`session.restore_items`).
+    fn build_workout_restore(
+        &self,
+        who: Character,
+        model: Model,
+        cur_items: &[Item],
+        session: &WorkoutSession,
+        pos: Option<Vec3>,
+    ) -> (Vec<Item>, &'static str, Option<bool>) {
+        if self.auto_home_outside && !self.homes.is_empty() {
+            if let Some(p) = pos {
+                let inside_home = self.homes.iter().any(|h| h.contains(p));
+                let outside_all = self.homes.iter().all(|h| h.left(p));
+                let now_home = if inside_home {
+                    true
+                } else if outside_all {
+                    false
+                } else {
+                    self.in_home_zone.unwrap_or(false)
+                };
+                let kind = if now_home { PresetKind::Home } else { PresetKind::Outside };
+                let preset = self.preset(who, kind);
+                if !preset.is_empty() {
+                    let target = self.merge_workout_target(model, cur_items, &preset);
+                    return (target, kind.name(), Some(now_home));
+                }
+            }
+        }
+        let target = self.merge_workout_target(model, cur_items, &session.restore_items);
+        let reason = if self.full_lock && self.locked_model == Some(model) && !self.locked_items.is_empty() {
+            "locked outfit"
+        } else {
+            "previous outfit"
+        };
+        (target, reason, None)
+    }
+
+    /// Cancels any active automatic workout session (e.g. when the player manually equips a preset,
+    /// re-snapshots, clears locks, or switches characters).
+    fn cancel_workout_session(&mut self, suppress_current_gym: bool) {
+        self.workout_session = None;
+        self.workout_zone_ticks = 0;
+        if suppress_current_gym {
+            self.workout_suppressed_gym = true;
+        }
+    }
+
+    /// Evaluates one tick of the automatic Workout preset state machine. Pure (no game calls) so
+    /// every transition, debounce, hysteresis, and restore path is directly unit-tested.
+    fn evaluate_workout(&mut self, who: Character, model: Model, cur_items: &[Item], signals: WorkoutSignals) -> WorkoutAction {
+        if self.last_observed_model != Some(model) {
+            self.last_observed_model = Some(model);
+            self.last_observed_items.clear();
+            self.workout_zone_ticks = 0;
+            self.workout_session = None;
+            self.workout_suppressed_gym = false;
+        }
+
+        let workout_preset = self.preset(who, PresetKind::Workout);
+        if !self.auto_workout || workout_preset.is_empty() {
+            self.workout_session = None;
+            self.workout_zone_ticks = 0;
+            self.last_observed_items = cur_items.to_vec();
+            return WorkoutAction::None;
+        }
+
+        let in_effective_gym = self.workout_mode == WorkoutMode::EquipmentAndGyms && signals.in_gym_zone;
+        if !in_effective_gym {
+            self.workout_suppressed_gym = false;
+        }
+        let special = self.allow_special_events && self.is_special_event_outfit(cur_items);
+
+        // Active workout session: enforce Workout preset and handle clean debounced exit.
+        if let Some(mut session) = self.workout_session.take() {
+            session.age_ticks = session.age_ticks.saturating_add(1);
+            if signals.activity {
+                session.trigger = WorkoutTrigger::Activity;
+                session.absent_ticks = 0;
+            } else if in_effective_gym {
+                if session.trigger == WorkoutTrigger::GameGymSwap {
+                    session.trigger = WorkoutTrigger::GymZone;
+                }
+                session.absent_ticks = 0;
+            }
+
+            let mut still_active = signals.activity || in_effective_gym;
+            let mut immediate_exit = false;
+
+            if !still_active && session.trigger == WorkoutTrigger::GameGymSwap {
+                let target_now = self.merge_workout_target(model, cur_items, &session.active_items);
+                let drifted = !special && target_now != cur_items;
+                if drifted && session.age_ticks >= WORKOUT_SWAP_GRACE_TICKS && !self.is_wearing_sports_outfit(cur_items) {
+                    // Game swapped the player out of workout gear back into regular clothes.
+                    immediate_exit = true;
+                } else {
+                    let walked_away = match (session.start_pos, signals.pos) {
+                        (Some(a), Some(b)) => a.distance(b) > WORKOUT_SWAP_WALK_DIST,
+                        _ => false,
+                    };
+                    if !walked_away {
+                        still_active = true;
+                    }
+                }
+            }
+
+            if !immediate_exit && still_active {
+                session.absent_ticks = 0;
+                let action = if !special {
+                    let target = self.merge_workout_target(model, cur_items, &session.active_items);
+                    if target != cur_items {
+                        WorkoutAction::EnforceWorkout { items: target }
+                    } else {
+                        WorkoutAction::None
+                    }
+                } else {
+                    WorkoutAction::None
+                };
+                self.workout_session = Some(session);
+                self.last_observed_items = cur_items.to_vec();
+                return action;
+            }
+
+            if !immediate_exit {
+                session.absent_ticks = session.absent_ticks.saturating_add(1);
+                if session.absent_ticks < WORKOUT_EXIT_TICKS {
+                    self.workout_session = Some(session);
+                    self.last_observed_items = cur_items.to_vec();
+                    return WorkoutAction::None;
+                }
+            }
+
+            // Workout ended: restore Home / Outside / Locked / pre-workout outfit.
+            let (restore_target, reason, update_home_zone) =
+                self.build_workout_restore(who, model, cur_items, &session, signals.pos);
+            self.last_observed_items = cur_items.to_vec();
+            if special {
+                return WorkoutAction::None;
+            }
+            return WorkoutAction::Restore {
+                items: restore_target,
+                reason,
+                update_home_zone,
+            };
+        }
+
+        // Not currently in a workout session: check entry signals.
+        if special {
+            self.workout_zone_ticks = 0;
+            self.last_observed_items = cur_items.to_vec();
+            return WorkoutAction::None;
+        }
+
+        let game_swap = self.is_game_gym_outfit_swap(&self.last_observed_items, cur_items, &workout_preset);
+        let trigger = if signals.activity {
+            self.workout_zone_ticks = 0;
+            Some(WorkoutTrigger::Activity)
+        } else if game_swap {
+            self.workout_zone_ticks = 0;
+            Some(WorkoutTrigger::GameGymSwap)
+        } else if in_effective_gym && !self.workout_suppressed_gym {
+            self.workout_zone_ticks = self.workout_zone_ticks.saturating_add(1);
+            if self.workout_zone_ticks >= WORKOUT_ZONE_ENTER_TICKS {
+                self.workout_zone_ticks = 0;
+                Some(WorkoutTrigger::GymZone)
+            } else {
+                None
+            }
+        } else {
+            self.workout_zone_ticks = 0;
+            None
+        };
+
+        let Some(trigger) = trigger else {
+            self.last_observed_items = cur_items.to_vec();
+            return WorkoutAction::None;
+        };
+
+        let restore_items = if self.full_lock && self.locked_model == Some(model) && !self.locked_items.is_empty() {
+            self.locked_items.clone()
+        } else if !self.last_observed_items.is_empty() {
+            self.last_observed_items.clone()
+        } else if self.locked_model == Some(model) && !self.locked_items.is_empty() {
+            self.locked_items.clone()
+        } else {
+            cur_items.to_vec()
+        };
+
+        let workout_target = self.merge_workout_target(model, cur_items, &workout_preset);
+        self.workout_session = Some(WorkoutSession {
+            trigger,
+            active_items: workout_preset,
+            restore_items,
+            start_pos: signals.pos,
+            absent_ticks: 0,
+            age_ticks: 0,
+        });
+        self.last_observed_items = cur_items.to_vec();
+        WorkoutAction::EquipWorkout {
+            items: workout_target,
+            trigger,
+        }
+    }
+
+    /// Checks whether a script or AnimScene name hash is a verified or dynamically resolved GTA VI
+    /// workout/gym activity (caching unseen hashes after a single `NAMES_GLOBAL` lookup).
+    fn is_workout_hash(&mut self, hash: u32) -> bool {
+        if hash == 0 {
+            return false;
+        }
+        if is_known_workout_hash(hash) {
+            return true;
+        }
+        if let Some(&cached) = self.workout_name_cache.get(&hash) {
+            return cached;
+        }
+        let matched = shared::resolve_name(hash).is_some_and(|n| is_workout_activity_name(&n));
+        if self.workout_name_cache.len() < MAX_WORKOUT_NAME_CACHE {
+            self.workout_name_cache.insert(hash, matched);
+        }
+        matched
+    }
+
+    /// Whether `interior_hash` or `pos` lies inside a detected public gym or player-marked gym spot.
+    fn in_gym_zone(&self, interior_hash: Option<u64>, pos: Option<Vec3>) -> bool {
+        if let Some(h) = interior_hash {
+            if self.detected_gym_interiors.contains(&h)
+                || self.gyms.iter().any(|z| matches!(*z, GymZone::Interior(zh) if zh == h))
+            {
+                return true;
+            }
+        }
+        if let Some(p) = pos {
+            let margin = if self
+                .workout_session
+                .as_ref()
+                .is_some_and(|s| s.trigger == WorkoutTrigger::GymZone)
+            {
+                GYM_EXIT_MARGIN
+            } else {
+                0.0
+            };
+            if self.gyms.iter().any(|z| z.contains_outdoor(p, margin)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Adds or removes the current interior (or outdoor 25 m spot) from `self.gyms`.
+    /// Returns `Ok((added, is_interior))` or `Err(())` when `MAX_GYMS` is reached.
+    fn toggle_mark_gym(&mut self, interior_hash: Option<u64>, pos: Vec3) -> core::result::Result<(bool, bool), ()> {
+        if let Some(h) = interior_hash {
+            if let Some(idx) = self.gyms.iter().position(|z| matches!(*z, GymZone::Interior(zh) if zh == h)) {
+                self.gyms.remove(idx);
+                return Ok((false, true));
+            }
+            if self.gyms.len() >= MAX_GYMS {
+                return Err(());
+            }
+            self.gyms.push(GymZone::Interior(h));
+            return Ok((true, true));
+        }
+        if let Some(idx) = self.gyms.iter().position(|z| z.contains_outdoor(pos, 0.0)) {
+            self.gyms.remove(idx);
+            return Ok((false, false));
+        }
+        if self.gyms.len() >= MAX_GYMS {
+            return Err(());
+        }
+        self.gyms.push(GymZone::Outdoor {
+            pos,
+            radius: DEFAULT_GYM_RADIUS,
+        });
+        Ok((true, false))
     }
 
     fn preset(&self, who: Character, kind: PresetKind) -> Vec<Item> {
@@ -1416,8 +2107,9 @@ fn sync_character(g: &Game<'_>, state: &Rc<RefCell<LockState>>, live: Option<(Mo
     let mut st = state.borrow_mut();
     if st.character != Some(who) {
         if st.character.is_some() {
-            // Switched character: the new one's Home/Outside preset applies afresh.
+            // Switched character: the new one's Home/Outside and Workout state apply afresh.
             st.in_home_zone = None;
+            st.cancel_workout_session(false);
         }
         st.character = Some(who);
     }
@@ -1463,6 +2155,83 @@ fn equip_preset_items(g: &Game<'_>, app: &App, model: Model, preset_items: Vec<I
     apply_items(g, app, preset_items, announce, true, reason)
 }
 
+/// Reads GTA VI's live workout/gym signals for the player:
+/// - Signal A: `me.is_wearing(CHARACTER_PLAYER_OUTFIT_WORKOUT)`, active workout scripts (`g.scripts()`),
+///   or active workout `AnimScene`s (`shared::active_anim_scene_hashes()`).
+/// - Signal C: player is inside a detected public gym interior (auto-identified via gym staff NPCs)
+///   or a player-marked gym interior / outdoor workout spot.
+fn collect_workout_signals(g: &Game<'_>, state: &Rc<RefCell<LockState>>, me: &Ped<'_>) -> WorkoutSignals {
+    let pos = me.position().ok();
+    let mut activity = me.is_wearing(CHARACTER_PLAYER_OUTFIT_WORKOUT).unwrap_or(false);
+    if !activity {
+        let scripts = g.scripts();
+        let mut st = state.borrow_mut();
+        for s in scripts {
+            if st.is_workout_hash(s.name_hash()) {
+                activity = true;
+                break;
+            }
+        }
+    }
+    if !activity {
+        let scenes = shared::active_anim_scene_hashes();
+        if !scenes.is_empty() {
+            let mut st = state.borrow_mut();
+            for h in scenes {
+                if st.is_workout_hash(h) {
+                    activity = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let interior_id = me.entity().interior().ok().flatten();
+    let interior_hash = interior_id.and_then(shared::interior_info).map(|(_, h)| h);
+
+    let mut in_gym_zone = state.borrow().in_gym_zone(interior_hash, pos);
+    if !in_gym_zone {
+        if let (Some(int_id), Some(int_hash)) = (interior_id, interior_hash) {
+            let now = g.now_ms();
+            let should_scan = {
+                let mut st = state.borrow_mut();
+                if st.workout_mode == WorkoutMode::EquipmentAndGyms
+                    && now.saturating_sub(st.last_gym_scan_ms) >= GYM_STAFF_SCAN_MS
+                {
+                    st.last_gym_scan_ms = now;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_scan {
+                let me_addr = me.entity().address();
+                let has_gym_staff = g.peds().into_iter().any(|p| {
+                    p.entity().address() != me_addr
+                        && p.is_alive()
+                        && p.model().ok().is_some_and(|m| GYM_STAFF_MODELS.contains(&m))
+                        && p.entity().interior().ok().flatten() == Some(int_id)
+                });
+                if has_gym_staff {
+                    state.borrow_mut().detected_gym_interiors.insert(int_hash);
+                    viper::log!(
+                        "outfit-lock: auto-detected public gym interior {:016x} via gym staff NPC",
+                        int_hash
+                    );
+                    in_gym_zone = true;
+                }
+            }
+        }
+    }
+
+    WorkoutSignals {
+        activity,
+        interior_hash,
+        in_gym_zone,
+        pos,
+    }
+}
+
 /// One watcher tick for Outfit Lock, on the player's current outfit (`cur_items`, sorted). The
 /// caller checked that the lock is watching, nothing is being applied, and (with "Allow Cutscene
 /// Outfits") no cutscene plays. Returns whether it started dressing the player.
@@ -1494,6 +2263,63 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
     let Some(who) = sync_character(g, state, Some((model, cur_items))) else {
         return false;
     };
+
+    // Auto-switch Workout preset: runs BEFORE Full Lock / Slot Locks and Auto-Home so game-forced
+    // gym swaps and gym equipment activities cleanly switch to the player's Workout preset (when
+    // saved) and restore their Home / Outside / Locked / previous outfit when done.
+    let should_eval_workout = {
+        let mut st = state.borrow_mut();
+        let preset = st.preset(who, PresetKind::Workout);
+        if !preset.is_empty() {
+            st.refresh_piece_slots_for(&preset);
+        }
+        (st.auto_workout && !preset.is_empty()) || st.workout_session.is_some()
+    };
+    if should_eval_workout {
+        let signals = collect_workout_signals(g, state, me);
+        let action = state.borrow_mut().evaluate_workout(who, model, cur_items, signals);
+        match action {
+            WorkoutAction::EquipWorkout { items, trigger } => {
+                viper::log!("outfit-lock: auto-switch -> Workout ({})", trigger.name());
+                if items != cur_items {
+                    let _ = apply_items(g, app, items, false, false, PresetKind::Workout.name());
+                    return true;
+                }
+                return false;
+            }
+            WorkoutAction::EnforceWorkout { items } => {
+                viper::log!("outfit-lock: enforcing Workout preset during active workout");
+                let _ = apply_items(g, app, items, false, false, PresetKind::Workout.name());
+                return true;
+            }
+            WorkoutAction::Restore {
+                items,
+                reason,
+                update_home_zone,
+            } => {
+                viper::log!("outfit-lock: workout finished -> restoring {reason}");
+                if let Some(now_home) = update_home_zone {
+                    let mut st = state.borrow_mut();
+                    st.in_home_zone = Some(now_home);
+                    if st.full_lock || st.slot_locks.iter().any(|&b| b) {
+                        st.set_locked_items(g, model, items.clone());
+                    }
+                }
+                if items != cur_items {
+                    let _ = apply_items(g, app, items, false, false, reason);
+                    return true;
+                }
+                return false;
+            }
+            WorkoutAction::None => {
+                // While an automatic workout session is active, pause Home <-> Outside and
+                // normal lock restoration so they don't fight the Workout preset.
+                if state.borrow().workout_session.is_some() {
+                    return false;
+                }
+            }
+        }
+    }
 
     // Auto-switch Home <-> Outside preset: Home inside any Home's radius, Outside once past every
     // Home's radius plus the margin (hysteresis).
@@ -1830,7 +2656,7 @@ fn preset_rows(st: &LockState) -> Vec<Row> {
         &[("who", &name)],
     );
     let save_desc = TR.f("lock.save_desc", &[("who", &name)]);
-    let mut rows = Vec::with_capacity(9);
+    let mut rows = Vec::with_capacity(13);
     for kind in PresetKind::ALL {
         let preset = kind.name_tr();
         rows.push(
@@ -1851,6 +2677,17 @@ fn preset_rows(st: &LockState) -> Vec<Row> {
             .description(TR.t("lock.homes_desc")),
     );
     rows.push(Row::toggle(TR.t("lock.auto_switch"), st.auto_home_outside).description(TR.t("lock.auto_switch_desc")));
+    rows.push(Row::toggle(TR.t("lock.auto_workout"), st.auto_workout).description(TR.t("lock.auto_workout_desc")));
+    rows.push(
+        Row::action(TR.t("lock.workout_mode"))
+            .detail(st.workout_mode.label_tr())
+            .description(TR.t("lock.workout_mode_desc")),
+    );
+    rows.push(
+        Row::action(TR.t("lock.mark_gym"))
+            .detail(gyms_count(st))
+            .description(TR.t("lock.mark_gym_desc")),
+    );
     let legacy = st.legacy_count();
     if legacy > 0 {
         rows.push(
@@ -1860,6 +2697,15 @@ fn preset_rows(st: &LockState) -> Vec<Row> {
         );
     }
     rows
+}
+
+/// "Saved: 2" / "None yet".
+fn gyms_count(st: &LockState) -> String {
+    if st.gyms.is_empty() {
+        TR.t("lock.homes_none")
+    } else {
+        TR.f("lock.homes_count", &[("count", &format!("{}", st.gyms.len()))])
+    }
 }
 
 /// "2 Homes" / "No Home yet".
@@ -2140,6 +2986,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                     st.set_preset(who, kind, items);
                     st.save(g);
                 }
+                app.sync_watcher(g);
                 let _ = g.notify(&TR.n(
                     "lock.preset_saved",
                     n as u64,
@@ -2164,6 +3011,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                     &[("preset", &kind.name_tr()), ("who", &who.title_tr())],
                 ));
             } else {
+                app.lock.borrow_mut().cancel_workout_session(true);
                 equip_preset_items(g, app, model, items, true, kind.name())?;
             }
         }
@@ -2328,6 +3176,83 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             refresh(g, app, menu);
         }
         Event::Toggled {
+            page: PRESETS,
+            row: PROW_AUTO_WORKOUT,
+            on,
+        } => {
+            {
+                let mut st = app.lock.borrow_mut();
+                st.auto_workout = on;
+                if !on {
+                    st.cancel_workout_session(false);
+                }
+                st.save(g);
+                st.save_workout_settings(g);
+            }
+            app.sync_watcher(g);
+            let _ = g.notify(&TR.t(if on {
+                "lock.auto_workout_on"
+            } else {
+                "lock.auto_workout_off"
+            }));
+            refresh(g, app, menu);
+        }
+        Event::Selected {
+            page: PRESETS,
+            row: PROW_WORKOUT_MODE,
+        } => {
+            let mode = {
+                let mut st = app.lock.borrow_mut();
+                st.workout_mode = st.workout_mode.next();
+                st.workout_zone_ticks = 0;
+                st.save(g);
+                st.save_workout_settings(g);
+                st.workout_mode
+            };
+            let _ = g.notify(&TR.f("lock.workout_mode_set", &[("mode", &mode.label_tr())]));
+            refresh(g, app, menu);
+        }
+        Event::Selected {
+            page: PRESETS,
+            row: PROW_MARK_GYM,
+        } => {
+            let me = g.player()?;
+            let pos = me.position()?;
+            let interior_hash = me
+                .entity()
+                .interior()
+                .ok()
+                .flatten()
+                .and_then(shared::interior_info)
+                .map(|(_, h)| h);
+            let res = {
+                let mut st = app.lock.borrow_mut();
+                let r = st.toggle_mark_gym(interior_hash, pos);
+                if r.is_ok() {
+                    st.workout_suppressed_gym = false;
+                    st.save(g);
+                }
+                viper::log!(
+                    "outfit-lock: toggle gym spot at ({:.1}, {:.1}, {:.1}) interior={:?}: {:?}; gyms=[{}]",
+                    pos.x,
+                    pos.y,
+                    pos.z,
+                    interior_hash,
+                    r,
+                    encode_gyms(&st.gyms)
+                );
+                r
+            };
+            let msg = match res {
+                Ok((true, true)) => TR.t("lock.gym_added_interior"),
+                Ok((true, false)) => TR.f("lock.gym_added_spot", &[("radius", &metres(DEFAULT_GYM_RADIUS))]),
+                Ok((false, _)) => TR.t("lock.gym_removed"),
+                Err(()) => TR.f("lock.gyms_full", &[("max", &format!("{MAX_GYMS}"))]),
+            };
+            let _ = g.notify(&msg);
+            refresh(g, app, menu);
+        }
+        Event::Toggled {
             page: MAIN,
             row: ROW_NOTIFY,
             on,
@@ -2345,6 +3270,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
         } => {
             let count = {
                 let mut st = app.lock.borrow_mut();
+                st.cancel_workout_session(true);
                 snapshot_current(g, &mut st)?
             };
             let _ = g.notify(&TR.n("lock.resnapshotted", count as u64, &[]));
@@ -2409,6 +3335,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.locked_items.clear();
                 st.locked_model = None;
                 st.lead_locks.clear();
+                st.cancel_workout_session(true);
                 st.keep_locked_sets();
                 st.core.borrow_mut().set_keep(Keeper::Other, &[]);
                 st.save(g);
@@ -3330,5 +4257,634 @@ mod tests {
             ]
         );
         assert!(decode_homes("").is_empty());
+    }
+
+    /// Helper: a test LockState with a populated catalog including sports tops/bottoms/bras/socks
+    /// and a swimsuit (special event piece).
+    fn workout_test_state() -> LockState {
+        let mut core = Core::default();
+        let kinds: &[(u32, u32)] = &[
+            (0x2001, 0xB717_4333), // casual tshirt -> Shirt
+            (0x2002, 0xB82D_0DBA), // casual jacket -> Shirt
+            (0x2003, 0x3F50_F104), // tanktop sports -> Shirt (sports)
+            (0x2004, 0x3F50_F104), // player's custom workout tanktop -> Shirt (sports)
+            (0x3001, 0x1D4C_528A), // casual pants -> Pants
+            (0x3002, 0x9173_11A8), // shorts sports -> Pants (sports)
+            (0x3003, 0x9173_11A8), // player's custom workout shorts -> Pants (sports)
+            (0x3004, 0x4E34_7DC1), // basebottoms sports -> Pants (sports)
+            (0x4002, 0x7B42_0F92), // socks sports -> Underwear (sports)
+            (0x4003, 0xA997_270C), // bras sports -> Underwear + bra_pieces (sports top)
+            (0x5001, 0xD7C6_BADD), // shoes -> Shoes
+            (0x5002, 0x777E_C6EF), // boots -> Shoes
+            (0x7001, 0x864B_03AE), // hair -> Hair
+            (0x8001, 0x378A_D10C), // head -> non-clothing
+            (0x9901, 0x1FA3_2872), // swimsuit sport -> special event (must NOT trigger workout)
+        ];
+        let sports: &[u32] = &[0x2003, 0x2004, 0x3002, 0x3003, 0x3004, 0x4002, 0x4003, 0x9901];
+        core.catalog = crate::shared::Catalog::with_kinds_and_sports(kinds, sports);
+        let mut st = LockState::new(Rc::new(RefCell::new(core)));
+        st.refresh_piece_slots_for(&[]);
+        st
+    }
+
+    #[test]
+    fn workout_noop_when_no_workout_preset_or_disabled() {
+        let mut st = workout_test_state();
+        assert!(st.auto_workout);
+        assert!(!st.auto_workout_watching());
+        assert!(!st.any_active());
+
+        let casual = vec![item(0x2001, 0), item(0x3001, 0), item(0x5001, 0), item(0x8001, 0)];
+        let game_gym = vec![item(0x2003, 0), item(0x3002, 0), item(0x5001, 0), item(0x8001, 0)];
+
+        // No Workout preset saved: activity, gym zone, and sports swap are all no-ops.
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &casual,
+                WorkoutSignals {
+                    activity: true,
+                    in_gym_zone: true,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::None
+        );
+        assert_eq!(
+            st.evaluate_workout(Character::Jason, LEAD_MAN, &game_gym, WorkoutSignals::default()),
+            WorkoutAction::None
+        );
+        assert!(st.workout_session.is_none());
+
+        // Save a Workout preset for Jason: watcher becomes active, Lucia still has none.
+        let workout = vec![item(0x2004, 1), item(0x3003, 2), item(0x5001, 0), item(0x8001, 0)];
+        st.set_preset(Character::Jason, PresetKind::Workout, workout);
+        assert!(st.auto_workout_watching());
+        assert!(st.any_active());
+
+        // Lucia still has no Workout preset -> no-op.
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Lucia,
+                LEAD_WOMAN,
+                &casual,
+                WorkoutSignals {
+                    activity: true,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::None
+        );
+
+        // Disabled -> no-op even for Jason.
+        st.auto_workout = false;
+        assert!(!st.auto_workout_watching());
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &casual,
+                WorkoutSignals {
+                    activity: true,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::None
+        );
+    }
+
+    #[test]
+    fn workout_activity_auto_entry_hysteresis_and_restore_to_locked_outfit() {
+        let mut st = workout_test_state();
+        let locked = vec![item(0x2001, 1), item(0x3001, 0), item(0x5001, 0), item(0x8001, 0)];
+        let workout = vec![item(0x2004, 1), item(0x3003, 2), item(0x5001, 0), item(0x8001, 0)];
+        let game_gym = vec![item(0x2003, 0), item(0x3002, 0), item(0x5001, 0), item(0x8001, 0)];
+        st.full_lock = true;
+        st.locked_model = Some(LEAD_MAN);
+        st.locked_items = locked.clone();
+        st.set_preset(Character::Jason, PresetKind::Workout, workout.clone());
+
+        // Baseline idle tick: no trigger.
+        assert_eq!(
+            st.evaluate_workout(Character::Jason, LEAD_MAN, &locked, WorkoutSignals::default()),
+            WorkoutAction::None
+        );
+
+        // Active workout script/scene starts -> immediate Workout switch (1 tick).
+        let act = st.evaluate_workout(
+            Character::Jason,
+            LEAD_MAN,
+            &locked,
+            WorkoutSignals {
+                activity: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            act,
+            WorkoutAction::EquipWorkout {
+                items: workout.clone(),
+                trigger: WorkoutTrigger::Activity,
+            }
+        );
+        assert!(st.workout_session.is_some());
+        // Saved locked_items must NOT be overwritten during the workout.
+        assert_eq!(st.locked_items, locked);
+
+        // Mid-workout: game tries to force its default gym clothes -> Workout preset enforced.
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &game_gym,
+                WorkoutSignals {
+                    activity: true,
+                    ..Default::default()
+                },
+            ),
+            WorkoutAction::EnforceWorkout { items: workout.clone() }
+        );
+
+        // Brief signal dropout (3 ticks < WORKOUT_EXIT_TICKS): stays in workout (hysteresis).
+        for _ in 0..3 {
+            assert_eq!(
+                st.evaluate_workout(Character::Jason, LEAD_MAN, &workout, WorkoutSignals::default()),
+                WorkoutAction::None
+            );
+            assert!(st.workout_session.is_some());
+        }
+
+        // Signal resumes -> resets absent counter cleanly.
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &workout,
+                WorkoutSignals {
+                    activity: true,
+                    ..Default::default()
+                },
+            ),
+            WorkoutAction::None
+        );
+        assert_eq!(st.workout_session.as_ref().unwrap().absent_ticks, 0);
+
+        // Workout ends: requires WORKOUT_EXIT_TICKS continuous absent ticks before restoring.
+        for _ in 0..(WORKOUT_EXIT_TICKS - 1) {
+            assert_eq!(
+                st.evaluate_workout(Character::Jason, LEAD_MAN, &workout, WorkoutSignals::default()),
+                WorkoutAction::None
+            );
+            assert!(st.workout_session.is_some());
+        }
+        let restore = st.evaluate_workout(Character::Jason, LEAD_MAN, &workout, WorkoutSignals::default());
+        assert_eq!(
+            restore,
+            WorkoutAction::Restore {
+                items: locked.clone(),
+                reason: "locked outfit",
+                update_home_zone: None,
+            }
+        );
+        assert!(st.workout_session.is_none());
+        assert!(st.full_lock);
+        assert_eq!(st.locked_items, locked);
+    }
+
+    #[test]
+    fn workout_game_gym_swap_detects_sports_and_shirtless_without_false_positives() {
+        let mut st = workout_test_state();
+        let casual = vec![item(0x2001, 0), item(0x3001, 0), item(0x5001, 0), item(0x8001, 0)];
+        let casual_with_sports_socks = vec![
+            item(0x2001, 0),
+            item(0x3001, 0),
+            item(0x4002, 0), // SOCKSSPORTS alone
+            item(0x5001, 0),
+            item(0x8001, 0),
+        ];
+        let swimsuit_outfit = vec![item(0x3002, 0), item(0x5001, 0), item(0x8001, 0), item(0x9901, 0)];
+        let game_gym_jason = vec![item(0x2003, 0), item(0x3002, 0), item(0x5001, 0), item(0x8001, 0)];
+        let game_gym_shirtless = vec![item(0x3002, 0), item(0x5001, 0), item(0x8001, 0)];
+        let game_gym_lucia = vec![item(0x3004, 0), item(0x4003, 0), item(0x5001, 0), item(0x8001, 0)];
+        let workout = vec![item(0x2004, 1), item(0x3003, 2), item(0x5001, 0), item(0x8001, 0)];
+        st.set_preset(Character::Jason, PresetKind::Workout, workout.clone());
+        st.set_preset(Character::Lucia, PresetKind::Workout, workout.clone());
+
+        // Unlocked player: tick 0 already wearing sports clothes must NOT false-trigger.
+        assert_eq!(
+            st.evaluate_workout(Character::Jason, LEAD_MAN, &game_gym_jason, WorkoutSignals::default()),
+            WorkoutAction::None
+        );
+
+        // Normal casual clothes + putting on sports socks alone must NOT trigger.
+        let mut st = workout_test_state();
+        st.set_preset(Character::Jason, PresetKind::Workout, workout.clone());
+        st.set_preset(Character::Lucia, PresetKind::Workout, workout.clone());
+        let gym_pos = Some(Vec3::new(10.0, 20.0, 3.0));
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &casual,
+                WorkoutSignals {
+                    pos: gym_pos,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::None
+        );
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &casual_with_sports_socks,
+                WorkoutSignals {
+                    pos: gym_pos,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::None
+        );
+        // Swimsuit sport must NOT trigger.
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &swimsuit_outfit,
+                WorkoutSignals {
+                    pos: gym_pos,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::None
+        );
+
+        // Back to casual, then game auto-equips sports tank + sports shorts -> immediate GameGymSwap!
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &casual,
+                WorkoutSignals {
+                    pos: gym_pos,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::None
+        );
+        let entered = st.evaluate_workout(
+            Character::Jason,
+            LEAD_MAN,
+            &game_gym_jason,
+            WorkoutSignals {
+                pos: gym_pos,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            entered,
+            WorkoutAction::EquipWorkout {
+                items: workout.clone(),
+                trigger: WorkoutTrigger::GameGymSwap,
+            }
+        );
+
+        // Staying next to equipment keeps Workout active; walking >8m away exits after hysteresis
+        // and restores the unlocked pre-workout casual outfit without enabling full_lock.
+        for _ in 0..WORKOUT_SWAP_GRACE_TICKS {
+            assert_eq!(
+                st.evaluate_workout(
+                    Character::Jason,
+                    LEAD_MAN,
+                    &workout,
+                    WorkoutSignals {
+                        pos: gym_pos,
+                        ..Default::default()
+                    }
+                ),
+                WorkoutAction::None
+            );
+        }
+        let far_pos = Some(Vec3::new(30.0, 20.0, 3.0));
+        for _ in 0..(WORKOUT_EXIT_TICKS - 1) {
+            assert_eq!(
+                st.evaluate_workout(
+                    Character::Jason,
+                    LEAD_MAN,
+                    &workout,
+                    WorkoutSignals {
+                        pos: far_pos,
+                        ..Default::default()
+                    }
+                ),
+                WorkoutAction::None
+            );
+        }
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &workout,
+                WorkoutSignals {
+                    pos: far_pos,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::Restore {
+                items: casual.clone(),
+                reason: "previous outfit",
+                update_home_zone: None,
+            }
+        );
+        assert!(!st.full_lock);
+        assert!(st.locked_items.is_empty());
+
+        // Shirtless swap (shirt stripped + sports shorts added) also triggers GameGymSwap, and
+        // game swapping back to non-sports clothes after grace period ends the workout cleanly.
+        assert_eq!(
+            st.evaluate_workout(Character::Jason, LEAD_MAN, &casual, WorkoutSignals { pos: gym_pos, ..Default::default() }),
+            WorkoutAction::None
+        );
+        assert!(matches!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &game_gym_shirtless,
+                WorkoutSignals {
+                    pos: gym_pos,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::EquipWorkout {
+                trigger: WorkoutTrigger::GameGymSwap,
+                ..
+            }
+        ));
+        for _ in 0..WORKOUT_SWAP_GRACE_TICKS {
+            assert_eq!(
+                st.evaluate_workout(
+                    Character::Jason,
+                    LEAD_MAN,
+                    &workout,
+                    WorkoutSignals {
+                        pos: gym_pos,
+                        ..Default::default()
+                    }
+                ),
+                WorkoutAction::None
+            );
+        }
+        // Game swaps player back to non-sports outfit while still standing near bench -> restores casual.
+        let other_casual = vec![item(0x2002, 0), item(0x3001, 0), item(0x5002, 0), item(0x8001, 0)];
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &other_casual,
+                WorkoutSignals {
+                    pos: gym_pos,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::Restore {
+                items: casual.clone(),
+                reason: "previous outfit",
+                update_home_zone: None,
+            }
+        );
+
+        // Lucia sports bra + sports base bottoms swap triggers GameGymSwap too!
+        assert_eq!(
+            st.evaluate_workout(Character::Lucia, LEAD_WOMAN, &casual, WorkoutSignals::default()),
+            WorkoutAction::None
+        );
+        assert!(matches!(
+            st.evaluate_workout(Character::Lucia, LEAD_WOMAN, &game_gym_lucia, WorkoutSignals::default()),
+            WorkoutAction::EquipWorkout {
+                trigger: WorkoutTrigger::GameGymSwap,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn workout_restore_respects_auto_home_and_outside_presets() {
+        let mut st = workout_test_state();
+        let home_outfit = vec![item(0x2001, 0), item(0x3001, 0), item(0x5001, 0), item(0x8001, 0)];
+        let outside_outfit = vec![item(0x2002, 0), item(0x3001, 1), item(0x5002, 0), item(0x8001, 0)];
+        let workout = vec![item(0x2004, 1), item(0x3003, 2), item(0x5001, 0), item(0x8001, 0)];
+        st.auto_home_outside = true;
+        st.homes = vec![Home::new(Vec3::new(0.0, 0.0, 0.0))];
+        st.set_preset(Character::Jason, PresetKind::Home, home_outfit.clone());
+        st.set_preset(Character::Jason, PresetKind::Outside, outside_outfit.clone());
+        st.set_preset(Character::Jason, PresetKind::Workout, workout.clone());
+
+        // 1. Workout inside Home -> restores Home preset.
+        let at_home = Some(Vec3::new(2.0, 0.0, 0.0));
+        assert!(matches!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &home_outfit,
+                WorkoutSignals {
+                    activity: true,
+                    pos: at_home,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::EquipWorkout { .. }
+        ));
+        for _ in 0..(WORKOUT_EXIT_TICKS - 1) {
+            assert_eq!(
+                st.evaluate_workout(
+                    Character::Jason,
+                    LEAD_MAN,
+                    &workout,
+                    WorkoutSignals {
+                        pos: at_home,
+                        ..Default::default()
+                    }
+                ),
+                WorkoutAction::None
+            );
+        }
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &workout,
+                WorkoutSignals {
+                    pos: at_home,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::Restore {
+                items: home_outfit.clone(),
+                reason: "Home",
+                update_home_zone: Some(true),
+            }
+        );
+
+        // 2. Workout at a public gym outside all Homes -> restores Outside preset.
+        let at_gym = Some(Vec3::new(500.0, 500.0, 0.0));
+        assert!(matches!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &outside_outfit,
+                WorkoutSignals {
+                    activity: true,
+                    pos: at_gym,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::EquipWorkout { .. }
+        ));
+        for _ in 0..(WORKOUT_EXIT_TICKS - 1) {
+            assert_eq!(
+                st.evaluate_workout(
+                    Character::Jason,
+                    LEAD_MAN,
+                    &workout,
+                    WorkoutSignals {
+                        pos: at_gym,
+                        ..Default::default()
+                    }
+                ),
+                WorkoutAction::None
+            );
+        }
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &workout,
+                WorkoutSignals {
+                    pos: at_gym,
+                    ..Default::default()
+                }
+            ),
+            WorkoutAction::Restore {
+                items: outside_outfit,
+                reason: "Outside",
+                update_home_zone: Some(false),
+            }
+        );
+    }
+
+    #[test]
+    fn workout_gym_zone_debounce_mode_toggle_and_manual_suppress() {
+        let mut st = workout_test_state();
+        let casual = vec![item(0x2001, 0), item(0x3001, 0), item(0x5001, 0), item(0x8001, 0)];
+        let workout = vec![item(0x2004, 1), item(0x3003, 2), item(0x5001, 0), item(0x8001, 0)];
+        st.set_preset(Character::Jason, PresetKind::Workout, workout.clone());
+
+        let gym_sig = WorkoutSignals {
+            in_gym_zone: true,
+            interior_hash: Some(0x1122_3344_5566_7788),
+            ..Default::default()
+        };
+
+        // EquipmentOnly ignores gym interior entry (only triggers on equipment/activity).
+        st.workout_mode = WorkoutMode::EquipmentOnly;
+        for _ in 0..5 {
+            assert_eq!(
+                st.evaluate_workout(Character::Jason, LEAD_MAN, &casual, gym_sig),
+                WorkoutAction::None
+            );
+        }
+
+        // EquipmentAndGyms requires WORKOUT_ZONE_ENTER_TICKS (2) ticks before switching.
+        st.workout_mode = WorkoutMode::EquipmentAndGyms;
+        assert_eq!(
+            st.evaluate_workout(Character::Jason, LEAD_MAN, &casual, gym_sig),
+            WorkoutAction::None
+        );
+        assert_eq!(
+            st.evaluate_workout(Character::Jason, LEAD_MAN, &casual, gym_sig),
+            WorkoutAction::EquipWorkout {
+                items: workout.clone(),
+                trigger: WorkoutTrigger::GymZone,
+            }
+        );
+
+        // Manual cancel while inside gym suppresses gym-zone re-entry until leaving...
+        st.cancel_workout_session(true);
+        for _ in 0..4 {
+            assert_eq!(
+                st.evaluate_workout(Character::Jason, LEAD_MAN, &casual, gym_sig),
+                WorkoutAction::None
+            );
+        }
+        // ...but actively using gym equipment still switches immediately!
+        assert_eq!(
+            st.evaluate_workout(
+                Character::Jason,
+                LEAD_MAN,
+                &casual,
+                WorkoutSignals {
+                    activity: true,
+                    ..gym_sig
+                }
+            ),
+            WorkoutAction::EquipWorkout {
+                items: workout,
+                trigger: WorkoutTrigger::Activity,
+            }
+        );
+
+        // Leaving the gym clears suppression.
+        st.cancel_workout_session(true);
+        assert!(st.workout_suppressed_gym);
+        assert_eq!(
+            st.evaluate_workout(Character::Jason, LEAD_MAN, &casual, WorkoutSignals::default()),
+            WorkoutAction::None
+        );
+        assert!(!st.workout_suppressed_gym);
+    }
+
+    #[test]
+    fn workout_settings_gyms_and_dynamic_names_round_trip() {
+        let mut st = workout_test_state();
+        assert!(st.auto_workout);
+        assert_eq!(st.workout_mode, WorkoutMode::EquipmentAndGyms);
+
+        // Toggle indoor gym interior and outdoor spot.
+        assert_eq!(st.toggle_mark_gym(Some(0xDEAD_BEEF_CAFE_BABE), Vec3::default()), Ok((true, true)));
+        assert_eq!(st.toggle_mark_gym(None, Vec3::new(100.0, 200.0, 5.0)), Ok((true, false)));
+        assert!(st.in_gym_zone(Some(0xDEAD_BEEF_CAFE_BABE), None));
+        assert!(st.in_gym_zone(None, Some(Vec3::new(110.0, 200.0, 5.0))));
+        assert!(!st.in_gym_zone(None, Some(Vec3::new(200.0, 200.0, 5.0))));
+
+        // Persist & reload.
+        st.auto_workout = false;
+        st.workout_mode = WorkoutMode::EquipmentOnly;
+        let mut store = MemStore::default();
+        st.save_to(&mut store);
+
+        let mut reloaded = workout_test_state();
+        reloaded.load_from(&store);
+        assert!(!reloaded.auto_workout);
+        assert_eq!(reloaded.workout_mode, WorkoutMode::EquipmentOnly);
+        assert_eq!(reloaded.gyms, st.gyms);
+
+        // Removing existing gym interior toggles it off.
+        assert_eq!(
+            reloaded.toggle_mark_gym(Some(0xDEAD_BEEF_CAFE_BABE), Vec3::default()),
+            Ok((false, true))
+        );
+        assert!(!reloaded.in_gym_zone(Some(0xDEAD_BEEF_CAFE_BABE), None));
+
+        // Verified workout hashes & dynamic name filter.
+        assert!(is_known_workout_hash(0xDE5B_B51D)); // GymBenchPress
+        assert!(is_known_workout_hash(0xF5F1_BE35)); // GymTreadmill
+        assert!(is_workout_activity_name("GymBenchPress"));
+        assert!(is_workout_activity_name("AWARD_SWITCH_SCENE_WORKOUT_BENCH_001"));
+        assert!(is_workout_activity_name("minigame_gym_pullup"));
+        assert!(!is_workout_activity_name("s_f_x_aa_gymstaffhigh_00"));
+        assert!(!is_workout_activity_name("GYM_MEMBERSHIP_UI"));
+        assert!(!is_workout_activity_name("ambient_gym_guest"));
+        assert!(!is_workout_activity_name("tattoo_gym_arm"));
     }
 }
