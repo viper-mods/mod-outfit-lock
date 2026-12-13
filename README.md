@@ -53,3 +53,9 @@ Don't edit `.github/` or `CODEOWNERS`: they come from the VIper template.
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.
+
+## Credits
+
+- **Prince Sora** (`@princesora`, [Discord](https://discord.com/users/160186639761539072)) — Disable Forced Clothing Threshold & contextual presets request
+- **deidarazika** (`@davii02_`, [Discord](https://discord.com/users/734985859191013510)) — Better Outfit Layers request
+- **Zain** (`@zain37`, [Discord](https://discord.com/users/266222405570002949)) — NPC Slot Unequip request
