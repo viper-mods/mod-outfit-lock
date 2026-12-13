@@ -132,11 +132,17 @@ const KIND_BRAS: u32 = 0xA997_270C;
 const DEFAULT_GYM_RADIUS: f32 = 25.0;
 const GYM_EXIT_MARGIN: f32 = 6.0;
 const MAX_GYMS: usize = 10;
-const GYM_STAFF_SCAN_MS: u64 = 1_600;
+const GYM_STAFF_SCAN_MS: u64 = 4_000;
+/// Delay before flushing automatic threshold lock updates to `store.txt` (keeps swap frames
+/// free of serialization churn).
+const DEFERRED_SAVE_MS: u64 = 1_500;
 /// Ticks inside a gym zone before entering Workout (~0.8 s at 400 ms watcher tick).
 const WORKOUT_ZONE_ENTER_TICKS: u8 = 2;
 /// Consecutive ticks with no workout signal before restoring the previous outfit (~2.4 s).
 const WORKOUT_EXIT_TICKS: u8 = 6;
+/// Cadence for the other protagonist (scanned every `OTHER_SCAN_MS` = 1.2 s: ~1.2 s enter, ~2.4 s exit).
+const OTHER_WORKOUT_ENTER_TICKS: u8 = 1;
+const OTHER_WORKOUT_EXIT_TICKS: u8 = 2;
 /// Minimum ticks before a non-sports outfit swap ends a `GameGymSwap`-triggered session (~2.4 s).
 const WORKOUT_SWAP_GRACE_TICKS: u8 = 6;
 /// Walking this far from where a `GameGymSwap` started exits the workout session (with hysteresis).
@@ -518,10 +524,19 @@ const fn is_piercing_kind(kind: u32) -> bool {
     )
 }
 
-/// Kinds whose live state on the ped always wins over a snapshot or preset (body/genital hair
-/// and piercings/earrings): whatever the player picked last (e.g. in the Appearance Menu) stays.
+/// Lower-body genital shape kinds in GTA VI's wardrobe catalog (`bodygenitals`, `bodygenitals2`).
+/// Kept from the live ped alongside body/genital hair so Outfit Lock never reverts Appearance Menu
+/// body-detail choices on load, character switch, or Full Outfit Lock restore.
+const fn is_genital_shape_kind(kind: u32) -> bool {
+    matches!(kind, 0x2A7A_13A4 | 0xC8BC_4E01)
+}
+
+/// Kinds whose live state on the ped always wins over a snapshot or preset (body/genital hair,
+/// genital shape, and piercings/earrings): whatever the player picked last (e.g. in the Appearance
+/// Menu) stays, and old snapshots/presets never re-inject removed body/genital hair on startup,
+/// save load, or character switch.
 const fn is_live_kept_kind(kind: u32) -> bool {
-    is_body_hair_kind(kind) || is_piercing_kind(kind)
+    is_body_hair_kind(kind) || is_genital_shape_kind(kind) || is_piercing_kind(kind)
 }
 
 /// Kinds that identify which character a saved outfit was made on (head, upper and lower body).
@@ -735,11 +750,14 @@ fn kept_part(items: &[Item], kept_kinds: &BTreeMap<u32, u32>) -> Vec<Item> {
 }
 
 /// Builds the outfit to put on from `target` (a snapshot, preset or merge), but with every
-/// live-kept kind (body/genital hair, piercings/earrings) taken from the ped as it is now:
-/// - the ped wears that kind: keep exactly what it wears (an Appearance Menu choice wins over the
-///   snapshot's old style);
-/// - the ped lost it in a forced change: put back what it wore before (`memory`);
-/// - otherwise: what `target` has.
+/// live-kept kind (body/genital hair, genital shape, piercings/earrings) taken from the ped as it
+/// is now:
+/// - the ped wears that kind: keep exactly what it wears (save / Appearance Menu choice wins over
+///   any snapshot or preset);
+/// - the ped lost it in a mid-session forced clothing swap: put back what it wore right before
+///   (`memory`);
+/// - otherwise (e.g. shaved / removed on startup, save load, or character switch): leave it absent
+///   — NEVER fall back to old body/genital hair baked into a saved snapshot or preset!
 fn keep_live_kinds(cur_items: &[Item], target_items: &[Item], kept_kinds: &BTreeMap<u32, u32>, memory: &KeptMemory) -> Vec<Item> {
     let mut live: BTreeMap<u32, Vec<Item>> = BTreeMap::new();
     for &item in cur_items {
@@ -747,17 +765,15 @@ fn keep_live_kinds(cur_items: &[Item], target_items: &[Item], kept_kinds: &BTree
             live.entry(kind).or_default().push(item);
         }
     }
-    let mut wanted: BTreeMap<u32, Vec<Item>> = BTreeMap::new();
     let mut merged: Vec<Item> = Vec::with_capacity(target_items.len() + live.len());
     for &item in target_items {
-        match kept_kinds.get(&item.hash) {
-            Some(&kind) => wanted.entry(kind).or_default().push(item),
-            None => merged.push(item),
+        if !kept_kinds.contains_key(&item.hash) {
+            merged.push(item);
         }
     }
-    let kinds: BTreeSet<u32> = live.keys().chain(wanted.keys()).chain(memory.keys()).copied().collect();
+    let kinds: BTreeSet<u32> = live.keys().chain(memory.keys()).copied().collect();
     for kind in kinds {
-        let chosen = live.get(&kind).or_else(|| memory.get(&kind)).or_else(|| wanted.get(&kind));
+        let chosen = live.get(&kind).or_else(|| memory.get(&kind));
         if let Some(items) = chosen {
             merged.extend(items.iter().copied());
         }
@@ -767,25 +783,26 @@ fn keep_live_kinds(cur_items: &[Item], target_items: &[Item], kept_kinds: &BTree
     merged
 }
 
-/// Tracks live-kept kinds across watcher ticks so a forced outfit change that strips them (with
-/// the clothes changing in the same tick) can be undone, while the player taking one off on
-/// purpose (clothes unchanged) is respected.
+/// Per-model memory for live-kept kinds (body/genital hair, genital shape, piercings).
 #[derive(Default)]
-struct KeptTracker {
-    model: Option<Model>,
+struct ModelKept {
     memory: KeptMemory,
     last_clothes: Option<Vec<Item>>,
     last_kinds: BTreeSet<u32>,
 }
 
+/// Tracks live-kept kinds **per character model** across watcher ticks, character switches, and
+/// companion observations so switching Jason <-> Lucia never wipes either character's body/genital
+/// hair memory, a forced clothing swap that strips them can be undone, and a deliberate removal
+/// (or shaved state on startup/save load) is always respected.
+#[derive(Default)]
+struct KeptTracker {
+    by_model: BTreeMap<u64, ModelKept>,
+}
+
 impl KeptTracker {
     fn observe(&mut self, model: Model, cur_items: &[Item], kept_kinds: &BTreeMap<u32, u32>) {
-        if self.model != Some(model) {
-            *self = KeptTracker {
-                model: Some(model),
-                ..KeptTracker::default()
-            };
-        }
+        let entry = self.by_model.entry(model.hash()).or_default();
         let mut live: BTreeMap<u32, Vec<Item>> = BTreeMap::new();
         let mut clothes: Vec<Item> = Vec::new();
         for &item in cur_items {
@@ -795,26 +812,25 @@ impl KeptTracker {
             }
         }
         clothes.sort_unstable_by_key(|i| (i.hash, i.variant));
-        let forced = self.last_clothes.as_ref().is_some_and(|last| *last != clothes);
-        for &kind in &self.last_kinds {
+        let forced = entry.last_clothes.as_ref().is_some_and(|last| *last != clothes);
+        for &kind in &entry.last_kinds {
             if !live.contains_key(&kind) && !forced {
-                // Gone while the clothes stayed: the player took it off.
-                self.memory.insert(kind, Vec::new());
+                // Gone while the clothes stayed: the player took it off on purpose.
+                entry.memory.insert(kind, Vec::new());
             }
         }
-        self.last_kinds = live.keys().copied().collect();
+        entry.last_kinds = live.keys().copied().collect();
         for (kind, items) in live {
-            self.memory.insert(kind, items);
+            entry.memory.insert(kind, items);
         }
-        self.last_clothes = Some(clothes);
+        entry.last_clothes = Some(clothes);
     }
 
     fn memory_for(&self, model: Model) -> KeptMemory {
-        if self.model == Some(model) {
-            self.memory.clone()
-        } else {
-            KeptMemory::new()
-        }
+        self.by_model
+            .get(&model.hash())
+            .map(|e| e.memory.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -1043,6 +1059,10 @@ pub struct LockState {
     /// Public gym interior name hashes discovered via gym staff NPCs (cached per session).
     detected_gym_interiors: BTreeSet<u64>,
     last_gym_scan_ms: u64,
+    last_gym_scan_interior: Option<u64>,
+    /// Active player's current gym context `(interior_hash, pos)` so a companion protagonist at the
+    /// same gym switches into their own Workout preset in sync.
+    last_player_gym_context: Option<(Option<u64>, Option<Vec3>)>,
     /// Session cache of `NAMES_GLOBAL` workout/gym checks for unseen script/AnimScene hashes.
     workout_name_cache: BTreeMap<u32, bool>,
     /// The places that count as Home for Auto-Switch, each with its own radius.
@@ -1075,22 +1095,22 @@ pub struct LockState {
     sports_synced: usize,
     /// How many catalog entries the maps above were built from.
     classified: usize,
-    /// Last observed player outfit for detecting single-tick game gym outfit swaps & restoring unlocked outfits.
-    last_observed_model: Option<Model>,
-    last_observed_items: Vec<Item>,
-    /// Entry debounce counter for gym zone auto-switch.
-    workout_zone_ticks: u8,
-    /// Active automatic workout session (temporarily protects Workout preset without overwriting saved lock).
-    workout_session: Option<WorkoutSession>,
-    /// Suppresses gym-zone re-entry after a manual outfit action until the player leaves the gym.
-    workout_suppressed_gym: bool,
+    /// Last observed outfit per protagonist (`Character::key`) for detecting single-tick game gym
+    /// outfit swaps & restoring unlocked outfits without cross-character wipes.
+    last_observed_items: BTreeMap<String, Vec<Item>>,
+    /// Per-protagonist entry debounce counter for gym zone auto-switch.
+    workout_zone_ticks: BTreeMap<String, u8>,
+    /// Per-protagonist active automatic workout session (survives character switching mid-gym!).
+    workout_sessions: BTreeMap<String, WorkoutSession>,
+    /// Per-protagonist gym-zone re-entry suppression after a manual outfit action.
+    workout_suppressed_gym: BTreeMap<String, bool>,
+    /// Generation counter for coalescing deferred automatic threshold store saves.
+    deferred_save_gen: u64,
     cooldown: u8,
     /// "Also Apply to the Other Protagonist" (off by default).
     other_lead: bool,
     /// The outfit last locked or equipped on Jason / Lucia, by `Character::key`.
     lead_locks: BTreeMap<String, Vec<Item>>,
-    /// Body hair / piercings memory for the other protagonist's ped.
-    other_kept: KeptTracker,
     other: OtherWatch,
 }
 
@@ -1235,6 +1255,8 @@ impl LockState {
             gyms: Vec::new(),
             detected_gym_interiors: BTreeSet::new(),
             last_gym_scan_ms: 0,
+            last_gym_scan_interior: None,
+            last_player_gym_context: None,
             workout_name_cache: BTreeMap::new(),
             homes: Vec::new(),
             in_home_zone: None,
@@ -1254,15 +1276,14 @@ impl LockState {
             sports_pieces: BTreeSet::new(),
             sports_synced: 0,
             classified: 0,
-            last_observed_model: None,
-            last_observed_items: Vec::new(),
-            workout_zone_ticks: 0,
-            workout_session: None,
-            workout_suppressed_gym: false,
+            last_observed_items: BTreeMap::new(),
+            workout_zone_ticks: BTreeMap::new(),
+            workout_sessions: BTreeMap::new(),
+            workout_suppressed_gym: BTreeMap::new(),
+            deferred_save_gen: 0,
             cooldown: 0,
             other_lead: false,
             lead_locks: BTreeMap::new(),
-            other_kept: KeptTracker::default(),
             other: OtherWatch::default(),
         }
     }
@@ -1294,9 +1315,11 @@ impl LockState {
         self.enabled && (self.any_active() || self.other_lead)
     }
 
-    /// "Also Apply to the Other Protagonist" is on (and Outfit Lock too).
+    /// The watcher has work for the other protagonist: either "Also Apply to the Other
+    /// Protagonist" is on, or Auto-Switch Workout is active (so both Jason & Lucia auto-switch
+    /// into their own Workout presets when they go to the gym together).
     pub fn watches_other(&self) -> bool {
-        self.enabled && self.other_lead
+        self.enabled && (self.other_lead || self.auto_workout_watching() || !self.workout_sessions.is_empty())
     }
 
     /// For the root menu.
@@ -1553,11 +1576,23 @@ impl LockState {
 
     /// Ensures every hash in `items` is classified (the shared catalog reads NPC-only pieces from
     /// the NPC index and rescans the live wardrobe catalog for newly streamed ones), then brings
-    /// the slot maps up to date with the catalog.
+    /// the slot maps up to date with the catalog. Fast-paths with zero allocations when every hash
+    /// is already classified and the catalog hasn't grown.
     fn refresh_piece_slots_for(&mut self, items: &[Item]) {
+        let all_known = items
+            .iter()
+            .all(|i| self.piece_slots.contains_key(&i.hash) || self.known_non_clothing.contains(&i.hash));
+        {
+            let c = self.core.borrow();
+            if all_known && c.catalog.len() == self.classified && c.catalog.sports_len() == self.sports_synced {
+                return;
+            }
+        }
         let core = Rc::clone(&self.core);
         let mut c = core.borrow_mut();
-        c.know_items(items);
+        if !all_known {
+            c.know_items(items);
+        }
         let need_kinds = c.catalog.len() != self.classified;
         let fresh: Vec<(u32, u32)> = if need_kinds {
             self.classified = c.catalog.len();
@@ -1569,7 +1604,7 @@ impl LockState {
             Vec::new()
         };
         let fresh_sports: Vec<u32> = {
-            let count = c.catalog.sports_entries().count();
+            let count = c.catalog.sports_len();
             if count != self.sports_synced {
                 self.sports_synced = count;
                 c.catalog.sports_entries().filter(|h| !self.sports_pieces.contains(h)).collect()
@@ -1898,43 +1933,80 @@ impl LockState {
         (target, reason, None)
     }
 
-    /// Cancels any active automatic workout session (e.g. when the player manually equips a preset,
-    /// re-snapshots, clears locks, or switches characters).
-    fn cancel_workout_session(&mut self, suppress_current_gym: bool) {
-        self.workout_session = None;
-        self.workout_zone_ticks = 0;
+    /// Cancels an active automatic workout session for `who` (e.g. manual preset equip or re-snapshot).
+    fn cancel_workout_session_for(&mut self, who: Character, suppress_current_gym: bool) {
+        let key = who.key();
+        self.workout_sessions.remove(&key);
+        self.workout_zone_ticks.remove(&key);
         if suppress_current_gym {
-            self.workout_suppressed_gym = true;
+            self.workout_suppressed_gym.insert(key, true);
         }
     }
 
-    /// Evaluates one tick of the automatic Workout preset state machine. Pure (no game calls) so
-    /// every transition, debounce, hysteresis, and restore path is directly unit-tested.
-    fn evaluate_workout(&mut self, who: Character, model: Model, cur_items: &[Item], signals: WorkoutSignals) -> WorkoutAction {
-        if self.last_observed_model != Some(model) {
-            self.last_observed_model = Some(model);
-            self.last_observed_items.clear();
-            self.workout_zone_ticks = 0;
-            self.workout_session = None;
-            self.workout_suppressed_gym = false;
+    /// Cancels every protagonist's active automatic workout session (e.g. toggling Auto-Workout off
+    /// or clearing all locks).
+    fn cancel_all_workout_sessions(&mut self, suppress_current_gym: bool) {
+        self.workout_sessions.clear();
+        self.workout_zone_ticks.clear();
+        if suppress_current_gym {
+            for who in [Character::Jason, Character::Lucia] {
+                self.workout_suppressed_gym.insert(who.key(), true);
+            }
+            if let Some(who) = self.character {
+                self.workout_suppressed_gym.insert(who.key(), true);
+            }
+        } else {
+            self.workout_suppressed_gym.clear();
         }
+    }
 
+    fn has_workout_session(&self, who: Character) -> bool {
+        self.workout_sessions.contains_key(&who.key())
+    }
+
+    /// Evaluates one tick of the automatic Workout preset state machine for `who` (default active
+    /// player cadence). Pure (no game calls) so every transition, debounce, hysteresis, and
+    /// dual-protagonist path is directly unit-tested.
+    fn evaluate_workout(&mut self, who: Character, model: Model, cur_items: &[Item], signals: WorkoutSignals) -> WorkoutAction {
+        self.evaluate_workout_with_cadence(
+            who,
+            model,
+            cur_items,
+            signals,
+            WORKOUT_ZONE_ENTER_TICKS,
+            WORKOUT_EXIT_TICKS,
+        )
+    }
+
+    /// Evaluates one tick of the per-protagonist automatic Workout state machine with configurable
+    /// entry/exit debounce tick counts (so active player at 400 ms and companion protagonist at
+    /// 1200 ms share the exact same ~1 s enter / ~2.4 s exit real-time feel).
+    fn evaluate_workout_with_cadence(
+        &mut self,
+        who: Character,
+        model: Model,
+        cur_items: &[Item],
+        signals: WorkoutSignals,
+        enter_ticks: u8,
+        exit_ticks: u8,
+    ) -> WorkoutAction {
+        let key = who.key();
         let workout_preset = self.preset(who, PresetKind::Workout);
         if !self.auto_workout || workout_preset.is_empty() {
-            self.workout_session = None;
-            self.workout_zone_ticks = 0;
-            self.last_observed_items = cur_items.to_vec();
+            self.workout_sessions.remove(&key);
+            self.workout_zone_ticks.remove(&key);
+            self.last_observed_items.insert(key, cur_items.to_vec());
             return WorkoutAction::None;
         }
 
         let in_effective_gym = self.workout_mode == WorkoutMode::EquipmentAndGyms && signals.in_gym_zone;
         if !in_effective_gym {
-            self.workout_suppressed_gym = false;
+            self.workout_suppressed_gym.remove(&key);
         }
         let special = self.allow_special_events && self.is_special_event_outfit(cur_items);
 
-        // Active workout session: enforce Workout preset and handle clean debounced exit.
-        if let Some(mut session) = self.workout_session.take() {
+        // Active workout session for `who`: enforce Workout preset and handle clean debounced exit.
+        if let Some(mut session) = self.workout_sessions.remove(&key) {
             session.age_ticks = session.age_ticks.saturating_add(1);
             if signals.activity {
                 session.trigger = WorkoutTrigger::Activity;
@@ -1953,7 +2025,7 @@ impl LockState {
                 let target_now = self.merge_workout_target(model, cur_items, &session.active_items);
                 let drifted = !special && target_now != cur_items;
                 if drifted && session.age_ticks >= WORKOUT_SWAP_GRACE_TICKS && !self.is_wearing_sports_outfit(cur_items) {
-                    // Game swapped the player out of workout gear back into regular clothes.
+                    // Game swapped the character out of workout gear back into regular clothes.
                     immediate_exit = true;
                 } else {
                     let walked_away = match (session.start_pos, signals.pos) {
@@ -1978,24 +2050,24 @@ impl LockState {
                 } else {
                     WorkoutAction::None
                 };
-                self.workout_session = Some(session);
-                self.last_observed_items = cur_items.to_vec();
+                self.workout_sessions.insert(key.clone(), session);
+                self.last_observed_items.insert(key, cur_items.to_vec());
                 return action;
             }
 
             if !immediate_exit {
                 session.absent_ticks = session.absent_ticks.saturating_add(1);
-                if session.absent_ticks < WORKOUT_EXIT_TICKS {
-                    self.workout_session = Some(session);
-                    self.last_observed_items = cur_items.to_vec();
+                if session.absent_ticks < exit_ticks {
+                    self.workout_sessions.insert(key.clone(), session);
+                    self.last_observed_items.insert(key, cur_items.to_vec());
                     return WorkoutAction::None;
                 }
             }
 
-            // Workout ended: restore Home / Outside / Locked / pre-workout outfit.
+            // Workout ended for `who`: restore Home / Outside / Locked / pre-workout outfit.
             let (restore_target, reason, update_home_zone) =
                 self.build_workout_restore(who, model, cur_items, &session, signals.pos);
-            self.last_observed_items = cur_items.to_vec();
+            self.last_observed_items.insert(key, cur_items.to_vec());
             if special {
                 return WorkoutAction::None;
             }
@@ -2006,42 +2078,47 @@ impl LockState {
             };
         }
 
-        // Not currently in a workout session: check entry signals.
+        // Not currently in a workout session for `who`: check entry signals.
         if special {
-            self.workout_zone_ticks = 0;
-            self.last_observed_items = cur_items.to_vec();
+            self.workout_zone_ticks.remove(&key);
+            self.last_observed_items.insert(key, cur_items.to_vec());
             return WorkoutAction::None;
         }
 
-        let game_swap = self.is_game_gym_outfit_swap(&self.last_observed_items, cur_items, &workout_preset);
+        let prev_items = self.last_observed_items.get(&key).map(|v| v.as_slice()).unwrap_or(&[]);
+        let game_swap = self.is_game_gym_outfit_swap(prev_items, cur_items, &workout_preset);
+        let suppressed = self.workout_suppressed_gym.get(&key).copied().unwrap_or(false);
         let trigger = if signals.activity {
-            self.workout_zone_ticks = 0;
+            self.workout_zone_ticks.remove(&key);
             Some(WorkoutTrigger::Activity)
         } else if game_swap {
-            self.workout_zone_ticks = 0;
+            self.workout_zone_ticks.remove(&key);
             Some(WorkoutTrigger::GameGymSwap)
-        } else if in_effective_gym && !self.workout_suppressed_gym {
-            self.workout_zone_ticks = self.workout_zone_ticks.saturating_add(1);
-            if self.workout_zone_ticks >= WORKOUT_ZONE_ENTER_TICKS {
-                self.workout_zone_ticks = 0;
+        } else if in_effective_gym && !suppressed {
+            let ticks = self.workout_zone_ticks.entry(key.clone()).or_insert(0);
+            *ticks = ticks.saturating_add(1);
+            if *ticks >= enter_ticks {
+                *ticks = 0;
                 Some(WorkoutTrigger::GymZone)
             } else {
                 None
             }
         } else {
-            self.workout_zone_ticks = 0;
+            self.workout_zone_ticks.remove(&key);
             None
         };
 
         let Some(trigger) = trigger else {
-            self.last_observed_items = cur_items.to_vec();
+            self.last_observed_items.insert(key, cur_items.to_vec());
             return WorkoutAction::None;
         };
 
         let restore_items = if self.full_lock && self.locked_model == Some(model) && !self.locked_items.is_empty() {
             self.locked_items.clone()
-        } else if !self.last_observed_items.is_empty() {
-            self.last_observed_items.clone()
+        } else if let Some(prev) = self.last_observed_items.get(&key).filter(|v| !v.is_empty()) {
+            prev.clone()
+        } else if let Some(lead) = self.lead_locks.get(&key).filter(|v| !v.is_empty()) {
+            lead.clone()
         } else if self.locked_model == Some(model) && !self.locked_items.is_empty() {
             self.locked_items.clone()
         } else {
@@ -2049,15 +2126,18 @@ impl LockState {
         };
 
         let workout_target = self.merge_workout_target(model, cur_items, &workout_preset);
-        self.workout_session = Some(WorkoutSession {
-            trigger,
-            active_items: workout_preset,
-            restore_items,
-            start_pos: signals.pos,
-            absent_ticks: 0,
-            age_ticks: 0,
-        });
-        self.last_observed_items = cur_items.to_vec();
+        self.workout_sessions.insert(
+            key.clone(),
+            WorkoutSession {
+                trigger,
+                active_items: workout_preset,
+                restore_items,
+                start_pos: signals.pos,
+                absent_ticks: 0,
+                age_ticks: 0,
+            },
+        );
+        self.last_observed_items.insert(key, cur_items.to_vec());
         WorkoutAction::EquipWorkout {
             items: workout_target,
             trigger,
@@ -2083,8 +2163,9 @@ impl LockState {
         matched
     }
 
-    /// Whether `interior_hash` or `pos` lies inside a detected public gym or player-marked gym spot.
-    fn in_gym_zone(&self, interior_hash: Option<u64>, pos: Option<Vec3>) -> bool {
+    /// Whether `interior_hash` or `pos` lies inside a detected public gym or player-marked gym spot
+    /// for `who` (applying exit margin when `who` is already in a `GymZone` session).
+    fn in_gym_zone_for(&self, who: Character, interior_hash: Option<u64>, pos: Option<Vec3>) -> bool {
         if let Some(h) = interior_hash {
             if self.detected_gym_interiors.contains(&h)
                 || self.gyms.iter().any(|z| matches!(*z, GymZone::Interior(zh) if zh == h))
@@ -2094,8 +2175,8 @@ impl LockState {
         }
         if let Some(p) = pos {
             let margin = if self
-                .workout_session
-                .as_ref()
+                .workout_sessions
+                .get(&who.key())
                 .is_some_and(|s| s.trigger == WorkoutTrigger::GymZone)
             {
                 GYM_EXIT_MARGIN
@@ -2107,6 +2188,30 @@ impl LockState {
             }
         }
         false
+    }
+
+    #[cfg(test)]
+    fn in_gym_zone(&self, interior_hash: Option<u64>, pos: Option<Vec3>) -> bool {
+        let who = self.character.unwrap_or(Character::Jason);
+        self.in_gym_zone_for(who, interior_hash, pos)
+    }
+
+    /// True when the companion protagonist at `(other_interior, other_pos)` is in the same gym as
+    /// the active player (same gym interior, or within `DEFAULT_GYM_RADIUS` of an outdoor gym).
+    fn companion_shares_player_gym(&self, other_interior: Option<u64>, other_pos: Option<Vec3>) -> bool {
+        let Some((p_int, p_pos)) = self.last_player_gym_context else {
+            return false;
+        };
+        if let Some(h) = p_int {
+            return other_interior == Some(h);
+        }
+        if other_interior.is_some() {
+            return false;
+        }
+        match (p_pos, other_pos) {
+            (Some(a), Some(b)) => a.distance(b) <= DEFAULT_GYM_RADIUS,
+            _ => false,
+        }
     }
 
     /// Adds or removes the current interior (or outdoor 25 m spot) from `self.gyms`.
@@ -2203,8 +2308,11 @@ impl LockState {
         (claimed, left)
     }
 
-    fn set_locked_items(&mut self, g: &Game<'_>, model: Model, items: Vec<Item>) {
+    fn set_locked_items_in_memory(&mut self, model: Model, items: Vec<Item>) -> bool {
         let who = Character::of(model);
+        let changed = self.locked_model != Some(model)
+            || self.locked_items != items
+            || (!matches!(who, Character::Other(_)) && self.lead_locks.get(&who.key()) != Some(&items));
         if !matches!(who, Character::Other(_)) {
             self.lead_locks.insert(who.key(), items.clone());
         }
@@ -2214,8 +2322,36 @@ impl LockState {
         let locked = self.locked_items.clone();
         self.refresh_piece_slots_for(&locked);
         self.keep_locked_sets();
-        self.save(g);
+        changed
     }
+
+    fn set_locked_items(&mut self, g: &Game<'_>, model: Model, items: Vec<Item>) {
+        if self.set_locked_items_in_memory(model, items) {
+            self.save(g);
+        }
+    }
+}
+
+/// Updates the in-memory lock snapshot and schedules a coalesced store write off the transition
+/// tick (`DEFERRED_SAVE_MS` later) so Home/Outside/Workout threshold swaps never stutter on
+/// store serialization.
+fn set_locked_items_deferred(g: &Game<'_>, state: &Rc<RefCell<LockState>>, model: Model, items: Vec<Item>) {
+    let gen = {
+        let mut st = state.borrow_mut();
+        if !st.set_locked_items_in_memory(model, items) {
+            return;
+        }
+        st.deferred_save_gen = st.deferred_save_gen.wrapping_add(1);
+        st.deferred_save_gen
+    };
+    let lock = Rc::clone(state);
+    g.after(DEFERRED_SAVE_MS, move |g| {
+        let st = lock.borrow();
+        if st.deferred_save_gen == gen {
+            st.save(g);
+        }
+        Ok(())
+    });
 }
 
 fn sorted_items(g: &Game<'_>, outfit: Outfit) -> Vec<Item> {
@@ -2321,9 +2457,9 @@ fn sync_character(g: &Game<'_>, state: &Rc<RefCell<LockState>>, live: Option<(Mo
     let mut st = state.borrow_mut();
     if st.character != Some(who) {
         if st.character.is_some() {
-            // Switched character: the new one's Home/Outside and Workout state apply afresh.
+            // Switched character: Home/Outside zone re-evaluates for the new character, while
+            // per-protagonist Workout sessions and body/genital hair memory stay intact!
             st.in_home_zone = None;
-            st.cancel_workout_session(false);
         }
         st.character = Some(who);
     }
@@ -2333,13 +2469,39 @@ fn sync_character(g: &Game<'_>, state: &Rc<RefCell<LockState>>, live: Option<(Mo
     Some(who)
 }
 
+/// Computes the merged target for equipping a preset on `cur_items` and returns `(target, changed)`.
+/// When `changed == false`, the ped already wears every piece of `target` so the caller can skip
+/// streaming/applying completely (zero hitching on no-op threshold crossings!).
+fn plan_preset_equip(
+    st: &mut LockState,
+    model: Model,
+    cur_items: &[Item],
+    preset_items: Vec<Item>,
+) -> (Vec<Item>, bool) {
+    st.refresh_piece_slots_for(&preset_items);
+    let use_clothing_only = st.clothing_only_active();
+    if !cur_items.is_empty() {
+        st.refresh_piece_slots_for(cur_items);
+        let memory = st.kept.memory_for(model);
+        let base = if use_clothing_only {
+            merge_clothing_only(cur_items, &preset_items, &st.piece_slots).0
+        } else {
+            preset_items
+        };
+        let merged = keep_live_kinds(cur_items, &base, &st.kept_kinds, &memory);
+        let changed = merged != cur_items;
+        (merged, changed)
+    } else {
+        // Never force-apply old preset body/genital hair if live items weren't readable.
+        let filtered: Vec<Item> = preset_items
+            .into_iter()
+            .filter(|i| !st.kept_kinds.contains_key(&i.hash))
+            .collect();
+        (filtered, true)
+    }
+}
+
 fn equip_preset_items(g: &Game<'_>, app: &App, model: Model, preset_items: Vec<Item>, announce: bool, reason: &'static str) -> Result<()> {
-    let state = &app.lock;
-    let use_clothing_only = {
-        let mut st = state.borrow_mut();
-        st.refresh_piece_slots_for(&preset_items);
-        st.clothing_only_active()
-    };
     let cur_items = g
         .player()
         .ok()
@@ -2350,23 +2512,36 @@ fn equip_preset_items(g: &Game<'_>, app: &App, model: Model, preset_items: Vec<I
             items
         })
         .unwrap_or_default();
-    if !cur_items.is_empty() {
-        let merged = {
-            let mut st = state.borrow_mut();
-            st.refresh_piece_slots_for(&cur_items);
-            let memory = st.kept.memory_for(model);
-            let base = if use_clothing_only {
-                merge_clothing_only(&cur_items, &preset_items, &st.piece_slots).0
-            } else {
-                preset_items
-            };
-            keep_live_kinds(&cur_items, &base, &st.kept_kinds, &memory)
-        };
-        state.borrow_mut().set_locked_items(g, model, merged.clone());
-        return apply_items(g, app, merged, announce, true, reason);
+    equip_preset_items_with_live(g, app, model, &cur_items, preset_items, announce, reason)
+}
+
+fn equip_preset_items_with_live(
+    g: &Game<'_>,
+    app: &App,
+    model: Model,
+    cur_items: &[Item],
+    preset_items: Vec<Item>,
+    announce: bool,
+    reason: &'static str,
+) -> Result<()> {
+    let state = &app.lock;
+    let (target, changed) = {
+        let mut st = state.borrow_mut();
+        plan_preset_equip(&mut st, model, cur_items, preset_items)
+    };
+    if announce {
+        state.borrow_mut().set_locked_items(g, model, target.clone());
+    } else {
+        // Automatic threshold transition: defer store serialization off the swap frame.
+        set_locked_items_deferred(g, state, model, target.clone());
     }
-    state.borrow_mut().set_locked_items(g, model, preset_items.clone());
-    apply_items(g, app, preset_items, announce, true, reason)
+    if !changed {
+        if announce {
+            let _ = g.notify(&TR.f("lock.restored", &[("what", &reason_text(reason))]));
+        }
+        return Ok(());
+    }
+    apply_items(g, app, target, announce, true, reason)
 }
 
 /// Reads GTA VI's live workout/gym signals for the player:
@@ -2374,7 +2549,7 @@ fn equip_preset_items(g: &Game<'_>, app: &App, model: Model, preset_items: Vec<I
 ///   or active workout `AnimScene`s (`shared::active_anim_scene_hashes()`).
 /// - Signal C: player is inside a detected public gym interior (auto-identified via gym staff NPCs)
 ///   or a player-marked gym interior / outdoor workout spot.
-fn collect_workout_signals(g: &Game<'_>, state: &Rc<RefCell<LockState>>, me: &Ped<'_>) -> WorkoutSignals {
+fn collect_workout_signals(g: &Game<'_>, state: &Rc<RefCell<LockState>>, who: Character, me: &Ped<'_>) -> WorkoutSignals {
     let pos = me.position().ok();
     let mut activity = me.is_wearing(CHARACTER_PLAYER_OUTFIT_WORKOUT).unwrap_or(false);
     if !activity {
@@ -2403,16 +2578,22 @@ fn collect_workout_signals(g: &Game<'_>, state: &Rc<RefCell<LockState>>, me: &Pe
     let interior_id = me.entity().interior().ok().flatten();
     let interior_hash = interior_id.and_then(shared::interior_info).map(|(_, h)| h);
 
-    let mut in_gym_zone = state.borrow().in_gym_zone(interior_hash, pos);
+    let mut in_gym_zone = state.borrow().in_gym_zone_for(who, interior_hash, pos);
     if !in_gym_zone {
         if let (Some(int_id), Some(int_hash)) = (interior_id, interior_hash) {
             let now = g.now_ms();
             let should_scan = {
                 let mut st = state.borrow_mut();
-                if st.workout_mode == WorkoutMode::EquipmentAndGyms
-                    && now.saturating_sub(st.last_gym_scan_ms) >= GYM_STAFF_SCAN_MS
+                // Never run a full ped-pool gym staff scan inside one of the player's saved Homes
+                // (avoids hitching on Home threshold crossings; home gym equipment uses Signals A/B).
+                let inside_saved_home = pos.is_some_and(|p| st.homes.iter().any(|h| h.contains(p)));
+                let entered_new_interior = st.last_gym_scan_interior != Some(int_hash);
+                if !inside_saved_home
+                    && st.workout_mode == WorkoutMode::EquipmentAndGyms
+                    && (entered_new_interior || now.saturating_sub(st.last_gym_scan_ms) >= GYM_STAFF_SCAN_MS)
                 {
                     st.last_gym_scan_ms = now;
+                    st.last_gym_scan_interior = Some(int_hash);
                     true
                 } else {
                     false
@@ -2435,8 +2616,16 @@ fn collect_workout_signals(g: &Game<'_>, state: &Rc<RefCell<LockState>>, me: &Pe
                     in_gym_zone = true;
                 }
             }
+        } else {
+            state.borrow_mut().last_gym_scan_interior = None;
         }
     }
+
+    state.borrow_mut().last_player_gym_context = if in_gym_zone {
+        Some((interior_hash, pos))
+    } else {
+        None
+    };
 
     WorkoutSignals {
         activity,
@@ -2487,14 +2676,14 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         if !preset.is_empty() {
             st.refresh_piece_slots_for(&preset);
         }
-        (st.auto_workout && !preset.is_empty()) || st.workout_session.is_some()
+        (st.auto_workout && !preset.is_empty()) || st.has_workout_session(who)
     };
     if should_eval_workout {
-        let signals = collect_workout_signals(g, state, me);
+        let signals = collect_workout_signals(g, state, who, me);
         let action = state.borrow_mut().evaluate_workout(who, model, cur_items, signals);
         match action {
             WorkoutAction::EquipWorkout { items, trigger } => {
-                viper::log!("outfit-lock: auto-switch -> Workout ({})", trigger.name());
+                viper::log!("outfit-lock: auto-switch -> {} Workout ({})", who.name(), trigger.name());
                 if items != cur_items {
                     let _ = apply_items(g, app, items, false, false, PresetKind::Workout.name());
                     return true;
@@ -2502,7 +2691,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                 return false;
             }
             WorkoutAction::EnforceWorkout { items } => {
-                viper::log!("outfit-lock: enforcing Workout preset during active workout");
+                viper::log!("outfit-lock: enforcing {} Workout preset during active workout", who.name());
                 let _ = apply_items(g, app, items, false, false, PresetKind::Workout.name());
                 return true;
             }
@@ -2511,12 +2700,16 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                 reason,
                 update_home_zone,
             } => {
-                viper::log!("outfit-lock: workout finished -> restoring {reason}");
+                viper::log!("outfit-lock: {} workout finished -> restoring {reason}", who.name());
                 if let Some(now_home) = update_home_zone {
-                    let mut st = state.borrow_mut();
-                    st.in_home_zone = Some(now_home);
-                    if st.home_switch_mode != HomeSwitchMode::HomeOnly && (st.full_lock || st.slot_locks.iter().any(|&b| b)) {
-                        st.set_locked_items(g, model, items.clone());
+                    let should_update_lock = {
+                        let mut st = state.borrow_mut();
+                        st.in_home_zone = Some(now_home);
+                        st.home_switch_mode != HomeSwitchMode::HomeOnly
+                            && (st.full_lock || st.slot_locks.iter().any(|&b| b))
+                    };
+                    if should_update_lock {
+                        set_locked_items_deferred(g, state, model, items.clone());
                     }
                 }
                 if items != cur_items {
@@ -2526,13 +2719,17 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                 return false;
             }
             WorkoutAction::None => {
-                // While an automatic workout session is active, pause Home <-> Outside and
-                // normal lock restoration so they don't fight the Workout preset.
-                if state.borrow().workout_session.is_some() {
+                // While an automatic workout session is active for `who`, pause Home <-> Outside
+                // and normal lock restoration so they don't fight the Workout preset.
+                if state.borrow().has_workout_session(who) {
                     return false;
                 }
             }
         }
+    } else if state.borrow().auto_workout_watching() {
+        // Active player has no Workout preset, but the companion protagonist does: still detect
+        // public gym interiors so the companion auto-switches when visiting a gym together.
+        let _ = collect_workout_signals(g, state, who, me);
     }
 
     // Auto-switch Home <-> Outside preset (respecting HomeSwitchMode and Home Exit Buffer).
@@ -2564,7 +2761,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                         pos.z,
                         summary
                     );
-                    let _ = equip_preset_items(g, app, model, items, false, kind.name());
+                    let _ = equip_preset_items_with_live(g, app, model, cur_items, items, false, kind.name());
                     return true;
                 }
                 HomeSwitchAction::EquipHomeOnly { items } => {
@@ -2766,16 +2963,96 @@ impl LockState {
         } else {
             wanted.to_vec()
         };
-        let memory = self.other_kept.memory_for(model);
+        let memory = self.kept.memory_for(model);
         let mut target = keep_live_kinds(cur, &base, &self.kept_kinds, &memory);
         target.sort_unstable_by_key(|i| (i.hash, i.variant));
         (target != cur).then_some(target)
     }
+
+    /// Evaluates one companion-protagonist watcher decision for `other_who` (`other_model`) at
+    /// `(other_interior, pos)` with live `cur` items and optional workout `activity`.
+    /// Returns `Some((target, reason, intentional_transition))` when the companion should be dressed.
+    /// Pure (no game calls) so simultaneous Jason + Lucia gym/Home transitions are unit-tested.
+    fn evaluate_other_lead(
+        &mut self,
+        other_who: Character,
+        other_model: Model,
+        cur: &[Item],
+        other_interior: Option<u64>,
+        pos: Option<Vec3>,
+        workout_activity: bool,
+    ) -> Option<(Vec<Item>, &'static str, bool)> {
+        self.refresh_piece_slots_for(cur);
+        let LockState { kept, kept_kinds, .. } = self;
+        kept.observe(other_model, cur, kept_kinds);
+
+        // 1. Dual-protagonist Gym / Workout Auto-Switch (works whenever `auto_workout` is ON and
+        //    the other protagonist has a saved Workout preset, even if `other_lead` is OFF!).
+        let other_workout_preset = self.preset(other_who, PresetKind::Workout);
+        if !other_workout_preset.is_empty() {
+            self.refresh_piece_slots_for(&other_workout_preset);
+        }
+        if (self.auto_workout && !other_workout_preset.is_empty()) || self.has_workout_session(other_who) {
+            let in_gym_zone = self.in_gym_zone_for(other_who, other_interior, pos)
+                || self.companion_shares_player_gym(other_interior, pos);
+            let signals = WorkoutSignals {
+                activity: workout_activity,
+                interior_hash: other_interior,
+                in_gym_zone,
+                pos,
+            };
+            match self.evaluate_workout_with_cadence(
+                other_who,
+                other_model,
+                cur,
+                signals,
+                OTHER_WORKOUT_ENTER_TICKS,
+                OTHER_WORKOUT_EXIT_TICKS,
+            ) {
+                WorkoutAction::EquipWorkout { items, .. } => {
+                    return (items != cur).then_some((items, PresetKind::Workout.name(), true));
+                }
+                WorkoutAction::EnforceWorkout { items } => {
+                    return (items != cur).then_some((items, PresetKind::Workout.name(), false));
+                }
+                WorkoutAction::Restore {
+                    items,
+                    reason,
+                    update_home_zone,
+                } => {
+                    if let Some(now_home) = update_home_zone {
+                        self.other_in_home.insert(other_who.key(), now_home);
+                    }
+                    return (items != cur).then_some((items, reason, true));
+                }
+                WorkoutAction::None => {
+                    // While `other_who` is in an active workout session, pause Home/Outside and
+                    // normal lead-lock overrides so they don't strip their Workout preset!
+                    if self.has_workout_session(other_who) {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        // 2. General "Also Apply to the Other Protagonist" (Home/Outside + lead_locks).
+        if !self.other_lead {
+            return None;
+        }
+        let (wanted, reason) = self.other_lead_outfit(other_who, cur, pos)?;
+        self.refresh_piece_slots_for(&wanted);
+        if self.allow_special_events && self.is_special_event_outfit(cur) {
+            return None;
+        }
+        let target = self.other_lead_target(other_model, cur, &wanted)?;
+        Some((target, reason, false))
+    }
 }
 
-/// "Also Apply to the Other Protagonist": finds the protagonist the player isn't playing (one
-/// ped of that model in the world) and keeps them in their own locked outfit. The caller checked
-/// that nothing is being applied and no cutscene plays. Returns whether it started dressing.
+/// "Also Apply to the Other Protagonist" & Dual-Protagonist Gym Auto-Switch: finds the protagonist
+/// the player isn't playing (one ped of that model in the world) and keeps them in their Workout
+/// preset at gyms (and in their Home/Outside/locked outfit when `other_lead` is on). The caller
+/// checked that nothing is being applied and no cutscene plays. Returns whether it started dressing.
 pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model) -> bool {
     let state = &app.lock;
     let now = g.now_ms();
@@ -2817,6 +3094,14 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model) -> bool {
         return false;
     }
     let pos = ped.position().ok();
+    let other_interior = ped
+        .entity()
+        .interior()
+        .ok()
+        .flatten()
+        .and_then(shared::interior_info)
+        .map(|(_, h)| h);
+    let workout_activity = ped.is_wearing(CHARACTER_PLAYER_OUTFIT_WORKOUT).unwrap_or(false);
     let (target, reason) = {
         let mut st = state.borrow_mut();
         if st.other.seen != Some(addr) {
@@ -2832,31 +3117,27 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model) -> bool {
             viper::log!("outfit-lock: {}'s outfit changed:{}", other_who.name(), outfit_diff(&st.other.last_items, &cur));
         }
         st.other.last_items = cur.clone();
-        st.refresh_piece_slots_for(&cur);
-        let LockState { other_kept, kept_kinds, .. } = &mut *st;
-        other_kept.observe(other_model, &cur, kept_kinds);
-        let Some((wanted, reason)) = st.other_lead_outfit(other_who, &cur, pos) else {
+        let Some((target, reason, intentional)) =
+            st.evaluate_other_lead(other_who, other_model, &cur, other_interior, pos, workout_activity)
+        else {
             return false;
         };
-        st.refresh_piece_slots_for(&wanted);
-        if st.allow_special_events && st.is_special_event_outfit(&cur) {
-            return false;
+        if !intentional {
+            if !st.other.may_apply(now) {
+                return false;
+            }
+            if st.other.record(now) {
+                viper::log!(
+                    "outfit-lock: {}'s outfit keeps being changed (a mission?); leaving it for {} s",
+                    other_who.name(),
+                    OTHER_BACKOFF_MS / 1000
+                );
+                return false;
+            }
+        } else {
+            st.other.last_apply_ms = Some(now);
         }
-        let Some(target) = st.other_lead_target(other_model, &cur, &wanted) else {
-            return false;
-        };
-        if !st.other.may_apply(now) {
-            return false;
-        }
-        if st.other.record(now) {
-            viper::log!(
-                "outfit-lock: {}'s outfit keeps being changed (a mission?); leaving it for {} s",
-                other_who.name(),
-                OTHER_BACKOFF_MS / 1000
-            );
-            return false;
-        }
-        st.core.borrow_mut().set_keep(Keeper::Other, &wanted);
+        st.core.borrow_mut().set_keep(Keeper::Other, &target);
         // The dressed outfit is the new baseline (no "changed" line for our own change).
         st.other.last_items = target.clone();
         viper::log!("outfit-lock: {} target:{}", other_who.name(), outfit_diff(&cur, &target));
@@ -3352,7 +3633,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             } else {
                 {
                     let mut st = app.lock.borrow_mut();
-                    st.cancel_workout_session(true);
+                    st.cancel_workout_session_for(who, true);
                     st.home_only_sessions.remove(&who.key());
                 }
                 equip_preset_items(g, app, model, items, true, kind.name())?;
@@ -3574,7 +3855,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 let mut st = app.lock.borrow_mut();
                 st.auto_workout = on;
                 if !on {
-                    st.cancel_workout_session(false);
+                    st.cancel_all_workout_sessions(false);
                 }
                 st.save(g);
                 st.save_auto_settings(g);
@@ -3594,7 +3875,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             let mode = {
                 let mut st = app.lock.borrow_mut();
                 st.workout_mode = st.workout_mode.next();
-                st.workout_zone_ticks = 0;
+                st.workout_zone_ticks.clear();
                 st.save(g);
                 st.save_auto_settings(g);
                 st.workout_mode
@@ -3619,7 +3900,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 let mut st = app.lock.borrow_mut();
                 let r = st.toggle_mark_gym(interior_hash, pos);
                 if r.is_ok() {
-                    st.workout_suppressed_gym = false;
+                    st.workout_suppressed_gym.clear();
                     st.save(g);
                 }
                 viper::log!(
@@ -3660,9 +3941,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
         } => {
             let count = {
                 let mut st = app.lock.borrow_mut();
-                st.cancel_workout_session(true);
                 if let Some(who) = st.character {
+                    st.cancel_workout_session_for(who, true);
                     st.home_only_sessions.remove(&who.key());
+                } else {
+                    st.cancel_all_workout_sessions(true);
                 }
                 snapshot_current(g, &mut st)?
             };
@@ -3730,7 +4013,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.lead_locks.clear();
                 st.home_only_sessions.clear();
                 st.other_in_home.clear();
-                st.cancel_workout_session(true);
+                st.cancel_all_workout_sessions(true);
                 st.keep_locked_sets();
                 st.core.borrow_mut().set_keep(Keeper::Other, &[]);
                 st.save(g);
@@ -4714,7 +4997,7 @@ mod tests {
             st.evaluate_workout(Character::Jason, LEAD_MAN, &game_gym, WorkoutSignals::default()),
             WorkoutAction::None
         );
-        assert!(st.workout_session.is_none());
+        assert!(!st.has_workout_session(Character::Jason));
 
         // Save a Workout preset for Jason: watcher becomes active, Lucia still has none.
         let workout = vec![item(0x2004, 1), item(0x3003, 2), item(0x5001, 0), item(0x8001, 0)];
@@ -4787,7 +5070,7 @@ mod tests {
                 trigger: WorkoutTrigger::Activity,
             }
         );
-        assert!(st.workout_session.is_some());
+        assert!(st.has_workout_session(Character::Jason));
         // Saved locked_items must NOT be overwritten during the workout.
         assert_eq!(st.locked_items, locked);
 
@@ -4811,7 +5094,7 @@ mod tests {
                 st.evaluate_workout(Character::Jason, LEAD_MAN, &workout, WorkoutSignals::default()),
                 WorkoutAction::None
             );
-            assert!(st.workout_session.is_some());
+            assert!(st.has_workout_session(Character::Jason));
         }
 
         // Signal resumes -> resets absent counter cleanly.
@@ -4827,7 +5110,7 @@ mod tests {
             ),
             WorkoutAction::None
         );
-        assert_eq!(st.workout_session.as_ref().unwrap().absent_ticks, 0);
+        assert_eq!(st.workout_sessions.get("jason").unwrap().absent_ticks, 0);
 
         // Workout ends: requires WORKOUT_EXIT_TICKS continuous absent ticks before restoring.
         for _ in 0..(WORKOUT_EXIT_TICKS - 1) {
@@ -4835,7 +5118,7 @@ mod tests {
                 st.evaluate_workout(Character::Jason, LEAD_MAN, &workout, WorkoutSignals::default()),
                 WorkoutAction::None
             );
-            assert!(st.workout_session.is_some());
+            assert!(st.has_workout_session(Character::Jason));
         }
         let restore = st.evaluate_workout(Character::Jason, LEAD_MAN, &workout, WorkoutSignals::default());
         assert_eq!(
@@ -4846,7 +5129,7 @@ mod tests {
                 update_home_zone: None,
             }
         );
-        assert!(st.workout_session.is_none());
+        assert!(!st.has_workout_session(Character::Jason));
         assert!(st.full_lock);
         assert_eq!(st.locked_items, locked);
     }
@@ -5209,7 +5492,7 @@ mod tests {
         );
 
         // Manual cancel while inside gym suppresses gym-zone re-entry until leaving...
-        st.cancel_workout_session(true);
+        st.cancel_workout_session_for(Character::Jason, true);
         for _ in 0..4 {
             assert_eq!(
                 st.evaluate_workout(Character::Jason, LEAD_MAN, &casual, gym_sig),
@@ -5234,13 +5517,13 @@ mod tests {
         );
 
         // Leaving the gym clears suppression.
-        st.cancel_workout_session(true);
-        assert!(st.workout_suppressed_gym);
+        st.cancel_workout_session_for(Character::Jason, true);
+        assert!(st.workout_suppressed_gym.get("jason").copied().unwrap_or(false));
         assert_eq!(
             st.evaluate_workout(Character::Jason, LEAD_MAN, &casual, WorkoutSignals::default()),
             WorkoutAction::None
         );
-        assert!(!st.workout_suppressed_gym);
+        assert!(!st.workout_suppressed_gym.get("jason").copied().unwrap_or(false));
     }
 
     #[test]
@@ -5606,5 +5889,202 @@ mod tests {
         reloaded2.load_from(&store);
         assert!(reloaded2.home_exit_buffer);
         assert_eq!(reloaded2.home_switch_mode, HomeSwitchMode::OutsideOnly);
+    }
+
+    #[test]
+    fn body_genital_hair_never_reverts_on_startup_save_load_or_character_switch() {
+        let mut kept = kept_catalog();
+        kept.insert(0x9003, 0xA228_CC57); // bodyhair
+        kept.insert(0x9004, 0x2A7A_13A4); // bodygenitals
+        kept.insert(0x9005, 0xC8BC_4E01); // bodygenitals2
+        assert!(is_live_kept_kind(0x2A7A_13A4));
+        assert!(is_live_kept_kind(0xC8BC_4E01));
+
+        // 1. Fresh startup / save load: Lucia is shaved (no genitalhair / bodyhair on live ped),
+        //    while her saved Home preset still has old genitalhair + bodyhair baked in.
+        //    With empty KeptMemory (just loaded!), keep_live_kinds MUST NOT inject old hair!
+        let shaved_lucia_live = vec![item(0x2001, 0), item(0x3001, 0), item(0x9004, 2)];
+        let preset_with_old_hair = vec![
+            item(0x2002, 1),
+            item(0x3002, 0),
+            item(0x9001, 7), // old genitalhair in preset
+            item(0x9003, 3), // old bodyhair in preset
+            item(0x9004, 1), // old genital shape in preset
+        ];
+        let fresh_memory = KeptMemory::new();
+        let on_load = keep_live_kinds(&shaved_lucia_live, &preset_with_old_hair, &kept, &fresh_memory);
+        assert!(!on_load.contains(&item(0x9001, 7)), "old genitalhair must NOT be re-added on load");
+        assert!(!on_load.contains(&item(0x9003, 3)), "old bodyhair must NOT be re-added on load");
+        assert!(on_load.contains(&item(0x9004, 2)), "live genital shape must win over preset");
+        assert!(on_load.contains(&item(0x2002, 1)) && on_load.contains(&item(0x3002, 0)));
+
+        // 2. Character switch (Jason <-> Lucia): per-model KeptTracker keeps BOTH characters'
+        //    body/genital hair memory independently without wiping either one!
+        let mut tracker = KeptTracker::default();
+        let jason_styled = vec![item(0x2001, 0), item(0x3001, 0), item(0x9003, 5)];
+        let lucia_shaved = vec![item(0x2002, 0), item(0x3002, 0)];
+        tracker.observe(LEAD_MAN, &jason_styled, &kept);
+        // Switch to Lucia -> observe shaved Lucia -> Jason's memory MUST stay intact!
+        tracker.observe(LEAD_WOMAN, &lucia_shaved, &kept);
+        assert_eq!(
+            tracker.memory_for(LEAD_MAN).get(&0xA228_CC57),
+            Some(&vec![item(0x9003, 5)]),
+            "switching to Lucia must not wipe Jason's body hair memory"
+        );
+        // Lucia stays shaved even when equipping a preset containing old genitalhair.
+        let lucia_target = keep_live_kinds(&lucia_shaved, &preset_with_old_hair, &kept, &tracker.memory_for(LEAD_WOMAN));
+        assert!(!lucia_target.contains(&item(0x9001, 7)));
+        assert!(!lucia_target.contains(&item(0x9003, 3)));
+
+        // Switch back to Jason: suppose the character-switch outfit swap changed his clothes AND
+        // stripped his bodyhair in the same tick -> Jason's retained memory restores it!
+        let jason_force_swapped = vec![item(0x2003, 0), item(0x3002, 0)];
+        tracker.observe(LEAD_MAN, &jason_force_swapped, &kept);
+        let jason_restored = keep_live_kinds(
+            &jason_force_swapped,
+            &vec![item(0x2001, 0), item(0x3001, 0)],
+            &kept,
+            &tracker.memory_for(LEAD_MAN),
+        );
+        assert!(jason_restored.contains(&item(0x9003, 5)));
+    }
+
+    #[test]
+    fn diff_only_preset_equip_skips_redundant_apply_when_already_wearing() {
+        let mut st = workout_test_state();
+        st.clothing_only = true;
+        st.kept_kinds.insert(0x9001, 0x8C8F_5410); // genitalhair
+        st.known_non_clothing.insert(0x9001);
+
+        // Live ped already wears the exact clothing items of the Home preset, with different head
+        // hair (0x1002) and shaved genital hair (absent).
+        let live = vec![item(0x1002, 0), item(0x2001, 1), item(0x3001, 0), item(0x5001, 0)];
+        let home_preset = vec![
+            item(0x1001, 0), // old head hair (ignored in Clothing Only)
+            item(0x2001, 1),
+            item(0x3001, 0),
+            item(0x5001, 0),
+            item(0x9001, 4), // old genitalhair (never re-added)
+        ];
+        let (target, changed) = plan_preset_equip(&mut st, LEAD_WOMAN, &live, home_preset);
+        assert_eq!(target, live);
+        assert!(!changed, "must skip redundant apply when clothing already matches");
+
+        // Changing even a single clothing piece reports changed=true and builds exact merged target.
+        let outside_preset = vec![item(0x1001, 0), item(0x2002, 3), item(0x3001, 0), item(0x5001, 0)];
+        let (target2, changed2) = plan_preset_equip(&mut st, LEAD_WOMAN, &live, outside_preset);
+        assert!(changed2);
+        assert!(target2.contains(&item(0x1002, 0)));
+        assert!(target2.contains(&item(0x2002, 3)));
+        assert!(!target2.contains(&item(0x2001, 1)));
+    }
+
+    #[test]
+    fn dual_protagonist_gym_autoswitch_persists_protects_and_survives_char_switch() {
+        let mut st = workout_test_state();
+        let gym_int = 0x7777_8888_9999_AAAAu64;
+        st.detected_gym_interiors.insert(gym_int);
+        st.auto_home_outside = true;
+        st.homes = vec![Home::new(Vec3::new(0.0, 0.0, 0.0))];
+        st.other_lead = false; // Even with other_lead OFF, both protagonists switch at the gym!
+
+        let jason_outside = vec![item(0x2001, 1), item(0x3001, 0), item(0x5001, 0), item(0x8001, 0)];
+        let jason_workout = vec![item(0x2004, 1), item(0x3003, 2), item(0x5001, 0), item(0x8001, 0)];
+        let lucia_outside = vec![item(0x2002, 2), item(0x3001, 1), item(0x5001, 0), item(0x8001, 0)];
+        let lucia_workout = vec![item(0x2003, 3), item(0x3002, 1), item(0x5001, 0), item(0x8001, 0)];
+
+        // 1. Save separate Workout presets for Jason and Lucia -> persist & reload cleanly.
+        st.set_preset(Character::Jason, PresetKind::Outside, jason_outside.clone());
+        st.set_preset(Character::Jason, PresetKind::Workout, jason_workout.clone());
+        st.set_preset(Character::Lucia, PresetKind::Outside, lucia_outside.clone());
+        st.set_preset(Character::Lucia, PresetKind::Workout, lucia_workout.clone());
+
+        let mut store = MemStore::default();
+        st.save_to(&mut store);
+        assert!(store.get_str("outfit_lock.preset.jason.workout").is_some());
+        assert!(store.get_str("outfit_lock.preset.lucia.workout").is_some());
+        let mut reloaded = workout_test_state();
+        reloaded.load_from(&store);
+        assert_eq!(reloaded.preset(Character::Jason, PresetKind::Workout), jason_workout);
+        assert_eq!(reloaded.preset(Character::Lucia, PresetKind::Workout), lucia_workout);
+        assert!(reloaded.watches_other(), "dual workout presets activate companion gym watching");
+
+        // 2. Both Jason (active) and Lucia (companion) walk into the gym together.
+        let gym_pos = Vec3::new(500.0, 500.0, 10.0);
+        let gym_sig = WorkoutSignals {
+            activity: false,
+            interior_hash: Some(gym_int),
+            in_gym_zone: true,
+            pos: Some(gym_pos),
+        };
+        st.last_player_gym_context = Some((Some(gym_int), Some(gym_pos)));
+
+        // Jason enters gym (2 ticks at 400ms cadence).
+        assert_eq!(st.evaluate_workout(Character::Jason, LEAD_MAN, &jason_outside, gym_sig), WorkoutAction::None);
+        assert_eq!(
+            st.evaluate_workout(Character::Jason, LEAD_MAN, &jason_outside, gym_sig),
+            WorkoutAction::EquipWorkout {
+                items: jason_workout.clone(),
+                trigger: WorkoutTrigger::GymZone,
+            }
+        );
+
+        // Lucia (companion) enters the same gym -> switches to Lucia's Workout preset on tick 1!
+        let lucia_enter = st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &lucia_outside, Some(gym_int), Some(gym_pos), false);
+        assert_eq!(lucia_enter, Some((lucia_workout.clone(), "Workout", true)));
+        assert!(st.has_workout_session(Character::Jason));
+        assert!(st.has_workout_session(Character::Lucia));
+
+        // 3. Even with `other_lead = true`, neither character's Outside preset fights their Workout preset!
+        st.other_lead = true;
+        assert_eq!(
+            st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &lucia_workout, Some(gym_int), Some(gym_pos), false),
+            None
+        );
+
+        // 4. Character switch mid-gym (Jason -> Lucia active, Jason becomes companion):
+        //    BOTH workout sessions survive intact!
+        assert_eq!(st.evaluate_workout(Character::Lucia, LEAD_WOMAN, &lucia_workout, gym_sig), WorkoutAction::None);
+        assert_eq!(
+            st.evaluate_other_lead(Character::Jason, LEAD_MAN, &jason_workout, Some(gym_int), Some(gym_pos), false),
+            None
+        );
+        assert!(st.has_workout_session(Character::Jason));
+        assert!(st.has_workout_session(Character::Lucia));
+
+        // 5. Both leave the gym -> BOTH cleanly restore their respective Outside presets!
+        let outside_pos = Vec3::new(600.0, 600.0, 10.0);
+        let outside_sig = WorkoutSignals {
+            activity: false,
+            interior_hash: None,
+            in_gym_zone: false,
+            pos: Some(outside_pos),
+        };
+        st.last_player_gym_context = None;
+
+        // Active Lucia exits after WORKOUT_EXIT_TICKS.
+        for _ in 0..(WORKOUT_EXIT_TICKS - 1) {
+            assert_eq!(st.evaluate_workout(Character::Lucia, LEAD_WOMAN, &lucia_workout, outside_sig), WorkoutAction::None);
+        }
+        assert_eq!(
+            st.evaluate_workout(Character::Lucia, LEAD_WOMAN, &lucia_workout, outside_sig),
+            WorkoutAction::Restore {
+                items: lucia_outside.clone(),
+                reason: "Outside",
+                update_home_zone: Some(false),
+            }
+        );
+
+        // Companion Jason exits after OTHER_WORKOUT_EXIT_TICKS.
+        assert_eq!(
+            st.evaluate_other_lead(Character::Jason, LEAD_MAN, &jason_workout, None, Some(outside_pos), false),
+            None
+        );
+        assert_eq!(
+            st.evaluate_other_lead(Character::Jason, LEAD_MAN, &jason_workout, None, Some(outside_pos), false),
+            Some((jason_outside, "Outside", true))
+        );
+        assert!(!st.has_workout_session(Character::Jason));
+        assert!(!st.has_workout_session(Character::Lucia));
     }
 }

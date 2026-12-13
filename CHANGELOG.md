@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.5.13
+
+- **Fixed: body & genital hair reverting on startup / save load and character switch.**
+  - `keep_live_kinds` no longer falls back to old body/genital hair or piercings baked into saved
+    snapshots or Home/Workout/Outside presets when the live ped does not wear them (e.g. shaved
+    characters on startup, save load, or character switch). Live ped state always wins, and
+    mid-session forced strips are still undone from per-character memory.
+  - Upgraded `KeptTracker` to track live-kept body/genital hair, genital shape (`bodygenitals` /
+    `bodygenitals2`), and piercings **per character model** so switching Jason <-> Lucia never
+    wipes either protagonist's memory.
+- **Fixed: hitching during Home / Outside / Workout threshold transitions.**
+  - Upgraded `SafeMem` from a 1-slot to a 16-slot region cache (eliminating tens of thousands of
+    redundant `VirtualQuery` syscalls during wardrobe catalog scans), stopped `Catalog::rescan`
+    from re-walking all ~15,000 non-sports items on every rescan, and cached permanently unindexed
+    hashes (`misses`) with a 10 s rescan cooldown.
+  - Cached session `allow_item` unlocks in `Core` (avoiding 35–45 `OUTFIT_LOCK` acquisitions on
+    every outfit swap), added fast-path no-op diff checks in `equip_preset_items` (skipping
+    redundant outfit rebuilds when clothes already match), deferred automatic threshold store
+    saves off the swap frame (1.5 s coalesced), and skipped full ped-pool gym staff scans inside
+    saved Homes.
+- **Fixed: Gym / Workout Auto-Switch now works for BOTH protagonists simultaneously.**
+  - Stored active workout sessions, gym debounce counters, and observed baselines **per
+    protagonist** (`jason` / `lucia`) so switching characters mid-gym preserves both workout
+    sessions instead of wiping them.
+  - Extended companion protagonist watching (`tick_other`) to auto-switch and protect the other
+    protagonist's own saved `Workout` preset whenever both Jason and Lucia visit a gym together
+    (and cleanly restore each character's Home / Outside / locked / pre-workout outfit when
+    leaving).
+
 ## v0.5.12
 
 - **New: `5 m` Home radius** (F7 > Outfit Lock > Contextual Presets > Homes). Per-home radii now

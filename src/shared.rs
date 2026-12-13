@@ -23,8 +23,10 @@ use viper_rt::sys;
 const SET_LOAD_MS: u64 = 12_000;
 /// How long an applied outfit handle is kept while the game finishes dressing the ped.
 const FREE_MS: u64 = 2_000;
-/// The live catalog is read again for unknown pieces at most this often.
-const RESCAN_MIN_MS: u64 = 1_000;
+/// The live catalog is read again for newly seen unknown pieces at most this often.
+const RESCAN_MIN_MS: u64 = 10_000;
+const MAX_CATALOG_MISSES: usize = 4096;
+const MAX_ALLOWED_CACHE: usize = 4096;
 
 // --- Persistence -----------------------------------------------------------------------------------
 
@@ -138,30 +140,60 @@ pub fn parse_store_text(text: &str) -> Vec<(String, String)> {
 
 // --- Safe reads of game memory ---------------------------------------------------------------------
 
+/// Cached committed/readable memory ranges (16 slots) so multi-table catalog scans (groups,
+/// records, properties, tag arrays) hit `VirtualQuery` once per region instead of thrashing on
+/// every pointer chase.
 #[derive(Default)]
 pub struct SafeMem {
-    lo: usize,
-    hi: usize,
+    regions: [(usize, usize); 16],
+    len: usize,
+    next: usize,
 }
 
 impl SafeMem {
+    fn find_region(&self, p: usize) -> Option<(usize, usize)> {
+        for &(lo, hi) in &self.regions[..self.len] {
+            if (lo..hi).contains(&p) {
+                return Some((lo, hi));
+            }
+        }
+        None
+    }
+
+    fn remember_region(&mut self, lo: usize, hi: usize) {
+        if self.len < self.regions.len() {
+            self.regions[self.len] = (lo, hi);
+            self.len += 1;
+        } else {
+            self.regions[self.next] = (lo, hi);
+            self.next = (self.next + 1) % self.regions.len();
+        }
+    }
+
     fn ok(&mut self, at: usize, len: usize) -> bool {
         if !(0x1_0000..0x7FFF_FFFE_0000).contains(&at) {
             return false;
         }
-        let end = at + len;
+        let Some(end) = at.checked_add(len) else {
+            return false;
+        };
         let mut p = at;
         while p < end {
-            if !(self.lo..self.hi).contains(&p) {
-                match sys::query(p) {
-                    Some(r) if r.readable() => (self.lo, self.hi) = (r.base, r.base + r.size),
+            let hi = match self.find_region(p) {
+                Some((_, hi)) => hi,
+                None => match sys::query(p) {
+                    Some(r) if r.readable() => {
+                        let hi = r.base.saturating_add(r.size);
+                        self.remember_region(r.base, hi);
+                        hi
+                    }
                     _ => return false,
-                }
-            }
-            if self.hi <= p {
+                },
+            };
+            if hi <= p {
                 return false;
             }
-            p = self.hi;
+            p = hi;
         }
         true
     }
@@ -639,6 +671,9 @@ pub struct Catalog {
     kinds: BTreeMap<u32, u32>,
     /// Piece hashes tagged as sports / track wear in the live wardrobe catalog.
     sports_pieces: BTreeSet<u32>,
+    /// Piece hashes already absent after a completed live catalog rescan (prevents repeating
+    /// full 15k-entry rescans on permanently unindexed/custom hashes).
+    misses: BTreeSet<u32>,
     /// The first scan ran.
     scanned: bool,
     last_scan_ms: u64,
@@ -669,14 +704,12 @@ impl Catalog {
             return false;
         };
         for (&hash, &rec) in &recs {
-            let is_new = !self.kinds.contains_key(&hash);
-            if is_new {
+            if !self.kinds.contains_key(&hash) {
                 self.kinds.insert(hash, resolve_kind(&mut m, &recs, rec));
-            }
-            if is_new || !self.sports_pieces.contains(&hash) {
                 if resolve_is_sports(&mut m, &recs, rec) {
                     self.sports_pieces.insert(hash);
                 }
+                self.misses.remove(&hash);
             }
         }
         true
@@ -696,20 +729,26 @@ impl Catalog {
     /// Makes sure every hash is classified: from the scan, else the NPC index, else a new scan.
     pub fn know(&mut self, hashes: impl IntoIterator<Item = u32>, now: u64) {
         self.ensure(now);
-        let mut missing = false;
+        let mut missing: Vec<u32> = Vec::new();
         for h in hashes {
-            if self.kinds.contains_key(&h) {
+            if self.kinds.contains_key(&h) || self.misses.contains(&h) {
                 continue;
             }
             match self.npc().find(h) {
                 Some(p) => {
                     self.kinds.insert(h, p.kind);
                 }
-                None => missing = true,
+                None => missing.push(h),
             }
         }
-        if missing && now.saturating_sub(self.last_scan_ms) >= RESCAN_MIN_MS {
-            self.rescan(now);
+        if !missing.is_empty() && now.saturating_sub(self.last_scan_ms) >= RESCAN_MIN_MS {
+            if self.rescan(now) {
+                for h in missing {
+                    if !self.kinds.contains_key(&h) && self.misses.len() < MAX_CATALOG_MISSES {
+                        self.misses.insert(h);
+                    }
+                }
+            }
         }
     }
 
@@ -740,6 +779,11 @@ impl Catalog {
     /// Every classified sports / track piece hash.
     pub fn sports_entries(&self) -> impl Iterator<Item = u32> + '_ {
         self.sports_pieces.iter().copied()
+    }
+
+    /// Number of classified sports / track piece hashes.
+    pub fn sports_len(&self) -> usize {
+        self.sports_pieces.len()
     }
 
     /// Whether the game marks `kind` as body/skin (never clothing); `None` if unknown.
@@ -950,11 +994,26 @@ pub struct Core {
     apply_gen: u64,
     /// The last apply that finished (any part); lets a watcher take the result as its new baseline.
     pub done_gen: u64,
+    /// `(hash, variant)` pairs already passed through `allow_item` this session so repeated
+    /// Home/Outside/Workout swaps skip redundant `OUTFIT_LOCK` acquisitions.
+    allowed_items: BTreeSet<(u32, u32)>,
 }
 
 impl Core {
     pub fn applying(&self) -> bool {
         self.applying
+    }
+
+    /// Returns `true` the first time `(item.hash, item.variant)` is seen this session.
+    pub fn mark_allowed(&mut self, item: Item) -> bool {
+        let key = (item.hash, item.variant);
+        if self.allowed_items.contains(&key) {
+            return false;
+        }
+        if self.allowed_items.len() < MAX_ALLOWED_CACHE {
+            self.allowed_items.insert(key);
+        }
+        true
     }
 
     /// Makes sure `items` are classified (see [`Catalog::know`]).
@@ -1107,8 +1166,11 @@ fn stream(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, ped: Option<ScriptHa
         }
     };
     if allow_supported() {
+        let mut c = core.borrow_mut();
         for &item in &items {
-            allow_item(item);
+            if c.mark_allowed(item) {
+                allow_item(item);
+            }
         }
     }
     let outfit = match Outfit::new(g) {
@@ -1219,5 +1281,36 @@ mod tests {
         assert_eq!(c.kind(piece.hash), None);
         c.know([piece.hash], 0);
         assert_eq!(c.kind(piece.hash), Some(piece.kind));
+    }
+
+    #[test]
+    fn core_mark_allowed_deduplicates_items_across_swaps() {
+        let mut core = Core::default();
+        let shirt = Item {
+            hash: 0x2001,
+            variant: 1,
+        };
+        let shirt_alt = Item {
+            hash: 0x2001,
+            variant: 2,
+        };
+        assert!(core.mark_allowed(shirt), "first apply allows item");
+        assert!(!core.mark_allowed(shirt), "subsequent threshold swap skips redundant allow_item");
+        assert!(core.mark_allowed(shirt_alt), "different variant still gets allowed once");
+        assert!(!core.mark_allowed(shirt_alt));
+    }
+
+    #[test]
+    fn safemem_caches_multiple_regions_without_thrashing() {
+        let mut m = SafeMem::default();
+        m.remember_region(0x1000_0000, 0x1001_0000);
+        m.remember_region(0x2000_0000, 0x2001_0000);
+        m.remember_region(0x3000_0000, 0x3001_0000);
+        m.remember_region(0x4000_0000, 0x4001_0000);
+        assert_eq!(m.find_region(0x1000_0100), Some((0x1000_0000, 0x1001_0000)));
+        assert_eq!(m.find_region(0x2000_0200), Some((0x2000_0000, 0x2001_0000)));
+        assert_eq!(m.find_region(0x3000_0300), Some((0x3000_0000, 0x3001_0000)));
+        assert_eq!(m.find_region(0x4000_0400), Some((0x4000_0000, 0x4001_0000)));
+        assert_eq!(m.find_region(0x5000_0000), None);
     }
 }
