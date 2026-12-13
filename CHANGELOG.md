@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.5.14
+
+- **Fixed: companion protagonist stripping hats, glasses, and masks ~1 s after the main character equips one (with "Also Apply to the Other Protagonist" enabled).**
+  - Made companion Home <-> Outside Auto-Switch match the main protagonist's semantics: when
+    neither `Full Outfit Lock` nor any `Slot Lock` is enabled, the other protagonist only switches
+    outfits on Home <-> Outside zone crossings instead of continuously re-applying their preset or
+    falling through to stale `lead_locks` every 1.2 s (also prevents `Home Only` outside Home from
+    clobbering the restored previous outfit).
+  - Even when steady-state locking (`Full Lock` or `lead_locks`) IS active on the companion,
+    Outfit Lock now tracks hats, glasses/shades, and masks equipped on the main protagonist and
+    preserves the companion's GTA VI-synced hat/glasses/mask while the player wears theirs (still
+    blocking unrelated forced hats and motorcycle/flight helmets).
+
 ## v0.5.13
 
 - **Fixed: body & genital hair reverting on startup / save load and character switch.**

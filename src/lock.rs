@@ -544,6 +544,38 @@ const fn is_identity_kind(kind: u32) -> bool {
     matches!(kind, 0x378A_D10C | 0x3817_131D | 0x4492_5BFD)
 }
 
+/// Quick-equip headwear / eyewear / mask groups that GTA VI's duo/companion AI mirrors onto the
+/// other protagonist when the active player equips one from the item wheel. Intentionally excludes
+/// `helmets` (`0x119F_1244`) and diving `goggles` (`0x7A4C_DFC3`) so forced bike/flight helmets
+/// and scuba gear are still handled normally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum QuickGearGroup {
+    Hat = 1 << 0,
+    Glasses = 1 << 1,
+    Mask = 1 << 2,
+}
+
+fn quick_gear_group_for_kind(kind: u32) -> Option<QuickGearGroup> {
+    match kind {
+        0x9925_C067 // hats
+        | 0xB8F8_D0AE // bandanas
+        | 0xF987_293B // hatpresets
+        => Some(QuickGearGroup::Hat),
+
+        0xD49A_5421 // shades
+        | 0xAA76_2282 // specs
+        | 0xD8A1_F180 // glassesposition
+        => Some(QuickGearGroup::Glasses),
+
+        0x7505_EF42 // masks
+        | 0xBF71_8B3A // wraps
+        => Some(QuickGearGroup::Mask),
+
+        _ => None,
+    }
+}
+
 /// Maps a GTA VI wardrobe piece `kind` hash to one of the 7 user-selectable slots.
 /// Body/skin/head/face/tattoos/makeup/body-shape, all body/pubic/genital hair kinds, and body
 /// armor (`armortorso`/`armorarm`/`armorleg`/`armorloadout`) are intentionally left unclassified
@@ -1092,6 +1124,14 @@ pub struct LockState {
     bra_pieces: BTreeSet<u32>,
     /// Pieces tagged as sports/track wear in the live catalog (`0xA947_3AB4`).
     sports_pieces: BTreeSet<u32>,
+    /// Piece -> quick-equip group (hat / glasses / mask) for companion gear sync preservation.
+    quick_gear_pieces: BTreeMap<u32, QuickGearGroup>,
+    /// Protagonist model last observed by `observe_player_quick_gear`.
+    player_quick_gear_model: Option<Model>,
+    /// Active player's previous quick-equip items per `QuickGearGroup` bit.
+    player_last_quick_gear: BTreeMap<u8, Vec<Item>>,
+    /// Bitmask of `QuickGearGroup`s the active player equipped during gameplay and is still wearing.
+    player_equipped_quick_gear: u8,
     sports_synced: usize,
     /// How many catalog entries the maps above were built from.
     classified: usize,
@@ -1274,6 +1314,10 @@ impl LockState {
             special_pieces: BTreeSet::new(),
             bra_pieces: BTreeSet::new(),
             sports_pieces: BTreeSet::new(),
+            quick_gear_pieces: BTreeMap::new(),
+            player_quick_gear_model: None,
+            player_last_quick_gear: BTreeMap::new(),
+            player_equipped_quick_gear: 0,
             sports_synced: 0,
             classified: 0,
             last_observed_items: BTreeMap::new(),
@@ -1566,6 +1610,9 @@ impl LockState {
         }
         if is_identity_kind(kind) {
             self.identity_pieces.insert(hash);
+        }
+        if let Some(group) = quick_gear_group_for_kind(kind) {
+            self.quick_gear_pieces.insert(hash, group);
         }
         if let Some(s) = slot_for_kind(kind) {
             self.piece_slots.insert(hash, s);
@@ -2653,15 +2700,19 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
 
     // Watch body/genital hair and piercings every tick (also during the post-restore cooldown),
     // so a forced change that strips them can be undone and a deliberate removal is respected.
+    // Also track quick-equip hats/glasses/masks equipped on the main protagonist so `tick_other`
+    // doesn't strip the companion's GTA VI-mirrored hat/glasses/mask 1 second later.
     {
         let mut st = state.borrow_mut();
         st.refresh_piece_slots_for(cur_items);
         let LockState { kept, kept_kinds, .. } = &mut *st;
         kept.observe(model, cur_items, kept_kinds);
         if st.cooldown > 0 {
+            st.rebase_player_quick_gear(model, cur_items);
             st.cooldown -= 1;
             return false;
         }
+        st.observe_player_quick_gear(model, cur_items);
     }
     let Some(who) = sync_character(g, state, Some((model, cur_items))) else {
         return false;
@@ -2872,85 +2923,223 @@ fn other_lead_of(who: Character) -> Option<(Character, Model)> {
     }
 }
 
+/// Decision for the other protagonist when `other_lead` is enabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OtherDecision {
+    /// Intentional Home <-> Outside zone crossing: apply once (and bypass anti-fight backoff).
+    ZoneTransition { items: Vec<Item>, reason: &'static str },
+    /// Steady-state lock enforcement (Full Lock, Slot Locks, or `lead_locks` when Auto-Switch is off).
+    Enforce { items: Vec<Item>, reason: &'static str },
+}
+
 impl LockState {
-    /// What the other protagonist `who` should wear at `pos`: with Auto-Switch, respects
-    /// `home_switch_mode` (`Both`, `HomeOnly` with per-protagonist pre-home snapshot, `OutsideOnly`)
-    /// and `home_exit_buffer`; else the outfit last locked or equipped on them.
-    fn other_lead_outfit(&mut self, who: Character, cur: &[Item], pos: Option<Vec3>) -> Option<(Vec<Item>, &'static str)> {
+    fn group_quick_gear(&self, items: &[Item]) -> BTreeMap<u8, Vec<Item>> {
+        let mut by_group: BTreeMap<u8, Vec<Item>> = BTreeMap::new();
+        for &item in items {
+            if let Some(&group) = self.quick_gear_pieces.get(&item.hash) {
+                by_group.entry(group as u8).or_default().push(item);
+            }
+        }
+        for list in by_group.values_mut() {
+            list.sort_unstable_by_key(|i| (i.hash, i.variant));
+            list.dedup();
+        }
+        by_group
+    }
+
+    /// Updates the player quick-gear baseline without marking anything as newly equipped (used
+    /// during post-apply cooldown so Outfit Lock's own preset/restore swaps aren't misread as
+    /// manual quick-equip actions).
+    fn rebase_player_quick_gear(&mut self, model: Model, cur_items: &[Item]) {
+        let live = self.group_quick_gear(cur_items);
+        let live_mask: u8 = live.keys().copied().fold(0u8, |acc, bit| acc | bit);
+        if self.player_quick_gear_model != Some(model) {
+            self.player_quick_gear_model = Some(model);
+            self.player_equipped_quick_gear = 0;
+        } else {
+            self.player_equipped_quick_gear &= live_mask;
+        }
+        self.player_last_quick_gear = live;
+    }
+
+    /// Records which quick-equip gear groups (hat / glasses / mask) the active protagonist has
+    /// equipped during gameplay and is still wearing.
+    fn observe_player_quick_gear(&mut self, model: Model, cur_items: &[Item]) {
+        let live = self.group_quick_gear(cur_items);
+        if self.player_quick_gear_model != Some(model) {
+            self.player_quick_gear_model = Some(model);
+            self.player_last_quick_gear = live;
+            self.player_equipped_quick_gear = 0;
+            return;
+        }
+        let live_mask: u8 = live.keys().copied().fold(0u8, |acc, bit| acc | bit);
+        self.player_equipped_quick_gear &= live_mask;
+        for (&bit, live_items) in &live {
+            if self.player_last_quick_gear.get(&bit) != Some(live_items) {
+                self.player_equipped_quick_gear |= bit;
+            }
+        }
+        self.player_last_quick_gear = live;
+    }
+
+    /// Keeps any quick-equip hat / glasses / mask currently worn by the companion protagonist when
+    /// the active player equipped that same gear group (GTA VI's duo AI mirrors hats/glasses/masks
+    /// onto the companion; without this, `tick_other` strips them ~1 s later).
+    fn preserve_companion_quick_gear(&self, cur: &[Item], target: &mut Vec<Item>) {
+        let active_mask = self.player_equipped_quick_gear;
+        if active_mask == 0 || self.quick_gear_pieces.is_empty() {
+            return;
+        }
+        let cur_groups = self.group_quick_gear(cur);
+        for bit in [QuickGearGroup::Hat as u8, QuickGearGroup::Glasses as u8, QuickGearGroup::Mask as u8] {
+            if (active_mask & bit) == 0 {
+                continue;
+            }
+            let Some(live_items) = cur_groups.get(&bit).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            target.retain(|i| self.quick_gear_pieces.get(&i.hash).map(|&g| g as u8) != Some(bit));
+            target.extend(live_items.iter().copied());
+        }
+    }
+
+    /// Decides whether the other protagonist `who` should switch outfits for a Home <-> Outside
+    /// zone transition or be enforced under the active lock mode.
+    ///
+    /// Mirrors the main protagonist's semantics:
+    /// - When `auto_home_outside` is ON and neither `full_lock` nor any `slot_locks` is active,
+    ///   only zone crossings (`prev_home != now_home`) dress the companion — steady-state ticks
+    ///   leave them alone (so hats/glasses/masks and native outfits stay untouched).
+    /// - In `HomeOnly` mode outside Home and `OutsideOnly` mode inside Home, never falls through
+    ///   to stale `lead_locks`.
+    fn other_lead_decision(&mut self, who: Character, cur: &[Item], pos: Option<Vec3>) -> Option<OtherDecision> {
+        let has_lock = self.full_lock || self.slot_locks.iter().any(|&b| b);
         if self.auto_home_outside && !self.homes.is_empty() {
             if let Some(p) = pos {
                 let key = who.key();
                 let margin = self.home_exit_margin();
                 let inside = self.homes.iter().any(|h| h.contains(p));
                 let outside = self.homes.iter().all(|h| h.left_with_margin(p, margin));
+                let prev_home = self.other_in_home.get(&key).copied();
                 let now_home = if inside {
                     Some(true)
                 } else if outside {
                     Some(false)
                 } else {
-                    self.other_in_home.get(&key).copied()
+                    prev_home
                 };
+                let transitioned = now_home.is_some() && now_home != prev_home;
                 if let Some(h) = now_home {
                     self.other_in_home.insert(key.clone(), h);
                 }
-                match (self.home_switch_mode, now_home) {
+                return match (self.home_switch_mode, now_home) {
                     (HomeSwitchMode::Both, Some(home)) => {
                         let kind = if home { PresetKind::Home } else { PresetKind::Outside };
-                        let items = self.preset(who, kind);
-                        if !items.is_empty() {
-                            return Some((items, kind.name()));
+                        let preset = self.preset(who, kind);
+                        let chosen = if !preset.is_empty() {
+                            Some((preset, kind.name()))
+                        } else {
+                            self.lead_locks
+                                .get(&key)
+                                .filter(|i| !i.is_empty())
+                                .map(|i| (i.clone(), "locked outfit"))
+                        };
+                        match chosen {
+                            Some((items, reason)) if transitioned => Some(OtherDecision::ZoneTransition { items, reason }),
+                            Some((items, reason)) if has_lock => Some(OtherDecision::Enforce { items, reason }),
+                            _ => None,
                         }
                     }
                     (HomeSwitchMode::HomeOnly, Some(true)) => {
                         let items = self.preset(who, PresetKind::Home);
-                        if !items.is_empty() {
-                            if !self.home_only_sessions.contains_key(&key) {
-                                let pre = if !cur.is_empty() {
-                                    cur.to_vec()
-                                } else {
-                                    self.lead_locks.get(&key).cloned().unwrap_or_default()
-                                };
-                                self.home_only_sessions.insert(
-                                    key,
-                                    HomeOnlySession {
-                                        home_items: items.clone(),
-                                        pre_home_items: pre,
-                                    },
-                                );
-                            }
-                            return Some((items, PresetKind::Home.name()));
+                        if items.is_empty() {
+                            return None;
+                        }
+                        let entered = !self.home_only_sessions.contains_key(&key);
+                        if entered {
+                            let pre = if !cur.is_empty() {
+                                cur.to_vec()
+                            } else {
+                                self.lead_locks.get(&key).cloned().unwrap_or_default()
+                            };
+                            self.home_only_sessions.insert(
+                                key,
+                                HomeOnlySession {
+                                    home_items: items.clone(),
+                                    pre_home_items: pre,
+                                },
+                            );
+                        }
+                        if entered || transitioned {
+                            Some(OtherDecision::ZoneTransition {
+                                items,
+                                reason: PresetKind::Home.name(),
+                            })
+                        } else if has_lock {
+                            Some(OtherDecision::Enforce {
+                                items,
+                                reason: PresetKind::Home.name(),
+                            })
+                        } else {
+                            None
                         }
                     }
                     (HomeSwitchMode::HomeOnly, Some(false)) => {
                         if let Some(sess) = self.home_only_sessions.remove(&key) {
                             if !sess.pre_home_items.is_empty() {
-                                return Some((sess.pre_home_items, "previous outfit"));
+                                return Some(OtherDecision::ZoneTransition {
+                                    items: sess.pre_home_items,
+                                    reason: "previous outfit",
+                                });
                             }
                         }
+                        None
                     }
                     (HomeSwitchMode::OutsideOnly, Some(false)) => {
                         let items = self.preset(who, PresetKind::Outside);
-                        if !items.is_empty() {
-                            return Some((items, PresetKind::Outside.name()));
+                        if items.is_empty() {
+                            return None;
+                        }
+                        if transitioned {
+                            Some(OtherDecision::ZoneTransition {
+                                items,
+                                reason: PresetKind::Outside.name(),
+                            })
+                        } else if has_lock {
+                            Some(OtherDecision::Enforce {
+                                items,
+                                reason: PresetKind::Outside.name(),
+                            })
+                        } else {
+                            None
                         }
                     }
-                    (HomeSwitchMode::OutsideOnly, Some(true)) => {
-                        // OutsideOnly leaves clothes untouched inside Home.
-                        return None;
-                    }
-                    _ => {}
-                }
+                    (HomeSwitchMode::OutsideOnly, Some(true)) => None,
+                    (_, None) => None,
+                };
             }
         }
         self.lead_locks
             .get(&who.key())
             .filter(|i| !i.is_empty())
-            .map(|i| (i.clone(), "locked outfit"))
+            .map(|i| OtherDecision::Enforce {
+                items: i.clone(),
+                reason: "locked outfit",
+            })
+    }
+
+    /// What the other protagonist `who` should wear at `pos` (test helper wrapping
+    /// [`Self::other_lead_decision`]).
+    #[cfg(test)]
+    fn other_lead_outfit(&mut self, who: Character, cur: &[Item], pos: Option<Vec3>) -> Option<(Vec<Item>, &'static str)> {
+        match self.other_lead_decision(who, cur, pos)? {
+            OtherDecision::ZoneTransition { items, reason } | OtherDecision::Enforce { items, reason } => Some((items, reason)),
+        }
     }
 
     /// The outfit to put on the other protagonist who wears `cur` (sorted), under the same rules
-    /// as the player's lock (Clothing Only, slot locks, body hair and piercings kept); `None`
-    /// when nothing needs changing.
+    /// as the player's lock (Clothing Only, slot locks, body hair and piercings kept, and
+    /// player-synced quick-equip hats/glasses/masks preserved); `None` when nothing needs changing.
     fn other_lead_target(&self, model: Model, cur: &[Item], wanted: &[Item]) -> Option<Vec<Item>> {
         let slot_mode = !self.full_lock && self.slot_locks.iter().any(|&b| b);
         let base = if slot_mode {
@@ -2965,7 +3154,11 @@ impl LockState {
         };
         let memory = self.kept.memory_for(model);
         let mut target = keep_live_kinds(cur, &base, &self.kept_kinds, &memory);
+        if !slot_mode {
+            self.preserve_companion_quick_gear(cur, &mut target);
+        }
         target.sort_unstable_by_key(|i| (i.hash, i.variant));
+        target.dedup();
         (target != cur).then_some(target)
     }
 
@@ -3039,13 +3232,26 @@ impl LockState {
         if !self.other_lead {
             return None;
         }
-        let (wanted, reason) = self.other_lead_outfit(other_who, cur, pos)?;
-        self.refresh_piece_slots_for(&wanted);
-        if self.allow_special_events && self.is_special_event_outfit(cur) {
-            return None;
+        match self.other_lead_decision(other_who, cur, pos)? {
+            OtherDecision::ZoneTransition { items, reason } => {
+                self.refresh_piece_slots_for(&items);
+                if self.allow_special_events && self.is_special_event_outfit(cur) {
+                    return None;
+                }
+                let mut target = self.merge_workout_target(other_model, cur, &items);
+                target.sort_unstable_by_key(|i| (i.hash, i.variant));
+                target.dedup();
+                (target != cur).then_some((target, reason, true))
+            }
+            OtherDecision::Enforce { items, reason } => {
+                self.refresh_piece_slots_for(&items);
+                if self.allow_special_events && self.is_special_event_outfit(cur) {
+                    return None;
+                }
+                let target = self.other_lead_target(other_model, cur, &items)?;
+                Some((target, reason, false))
+            }
         }
-        let target = self.other_lead_target(other_model, cur, &wanted)?;
-        Some((target, reason, false))
     }
 }
 
@@ -6086,5 +6292,214 @@ mod tests {
         );
         assert!(!st.has_workout_session(Character::Jason));
         assert!(!st.has_workout_session(Character::Lucia));
+    }
+
+    #[test]
+    fn other_protagonist_autoswitch_does_not_strip_hat_glasses_or_mask_without_lock() {
+        let mut core = Core::default();
+        let hat = item(0x1001, 0);
+        let glasses = item(0x6001, 0);
+        let mask = item(0x6002, 0);
+        let shirt_home = item(0x2001, 0);
+        let shirt_out = item(0x2002, 0);
+        let shirt_stale = item(0x2003, 0);
+        let pants = item(0x3001, 0);
+        let shoes = item(0x5001, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (hat.hash, 0x9925_C067),     // hats
+            (glasses.hash, 0xD49A_5421), // shades
+            (mask.hash, 0x7505_EF42),    // masks
+            (shirt_home.hash, 0xB717_4333),
+            (shirt_out.hash, 0xB82D_0DBA),
+            (shirt_stale.hash, 0x3F50_F104),
+            (pants.hash, 0x1D4C_528A),
+            (shoes.hash, 0xD7C6_BADD),
+        ]);
+        let mut st = LockState::new(Rc::new(RefCell::new(core)));
+        st.other_lead = true;
+        st.auto_home_outside = true;
+        st.full_lock = false;
+        st.slot_locks = [false; 7];
+        st.homes = vec![Home::new(Vec3::new(0.0, 0.0, 0.0))];
+
+        let mut lucia_home = vec![shirt_home, pants, shoes];
+        lucia_home.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut lucia_out = vec![shirt_out, pants, shoes];
+        lucia_out.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut lucia_stale_lock = vec![shirt_stale, pants, shoes];
+        lucia_stale_lock.sort_unstable_by_key(|i| (i.hash, i.variant));
+        st.set_preset(Character::Lucia, PresetKind::Home, lucia_home.clone());
+        st.set_preset(Character::Lucia, PresetKind::Outside, lucia_out.clone());
+        // Even with a stale `lead_locks` entry from earlier preset equips:
+        st.lead_locks.insert(Character::Lucia.key(), lucia_stale_lock);
+
+        let inside = Vec3::new(2.0, 0.0, 0.0);
+        let outside = Vec3::new(100.0, 0.0, 0.0);
+
+        // 1. Both mode: Lucia enters Outside -> switches ONCE (intentional transition).
+        assert_eq!(
+            st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &lucia_home, None, Some(outside), false),
+            Some((lucia_out.clone(), "Outside", true))
+        );
+        // Now the player equips a hat, glasses, and mask, and GTA VI mirrors them onto Lucia.
+        // Without Full Lock or Slot Locks, steady-state ticks MUST NOT strip them!
+        for gear in [hat, glasses, mask] {
+            let mut cur_with_gear = lucia_out.clone();
+            cur_with_gear.push(gear);
+            cur_with_gear.sort_unstable_by_key(|i| (i.hash, i.variant));
+            assert_eq!(
+                st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &cur_with_gear, None, Some(outside), false),
+                None,
+                "companion auto-switch without lock must not strip mirrored gear {gear:?}"
+            );
+        }
+
+        // 2. HomeOnly mode: Lucia enters Home -> switches to Home ONCE, leaves -> restores previous ONCE,
+        //    and subsequent ticks outside Home never strip hat/glasses/mask or fall through to stale lead_locks!
+        st.home_switch_mode = HomeSwitchMode::HomeOnly;
+        st.other_in_home.clear();
+        let mut lucia_native = vec![shirt_out, pants, shoes, glasses];
+        lucia_native.sort_unstable_by_key(|i| (i.hash, i.variant));
+        assert_eq!(
+            st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &lucia_native, None, Some(inside), false),
+            Some((lucia_home.clone(), "Home", true))
+        );
+        // Inside Home without lock: equipping a hat stays on.
+        let mut home_with_hat = lucia_home.clone();
+        home_with_hat.push(hat);
+        home_with_hat.sort_unstable_by_key(|i| (i.hash, i.variant));
+        assert_eq!(
+            st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &home_with_hat, None, Some(inside), false),
+            None
+        );
+        // Leaving Home restores pre-home outfit ONCE.
+        assert_eq!(
+            st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &lucia_home, None, Some(outside), false),
+            Some((lucia_native.clone(), "previous outfit", true))
+        );
+        // Next tick outside Home with a mask equipped: stays untouched (never clobbered by stale lead_locks!).
+        let mut native_with_mask = lucia_native.clone();
+        native_with_mask.push(mask);
+        native_with_mask.sort_unstable_by_key(|i| (i.hash, i.variant));
+        assert_eq!(
+            st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &native_with_mask, None, Some(outside), false),
+            None
+        );
+    }
+
+    #[test]
+    fn other_protagonist_preserves_synced_quick_equip_hat_glasses_mask_under_lock() {
+        let mut core = Core::default();
+        let jason_cap = item(0x1001, 0);
+        let lucia_hat = item(0x1003, 0);
+        let helmet = item(0x1002, 0);
+        let jason_shades = item(0x6001, 0);
+        let lucia_shades = item(0x6011, 0);
+        let jason_mask = item(0x6002, 0);
+        let lucia_mask = item(0x6012, 0);
+        let shirt_a = item(0x2001, 0);
+        let shirt_b = item(0x2002, 0);
+        let pants = item(0x3001, 0);
+        let shoes = item(0x5001, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (jason_cap.hash, 0x9925_C067),    // hats
+            (lucia_hat.hash, 0x9925_C067),    // hats
+            (helmet.hash, 0x119F_1244),       // helmets (NOT quick-gear)
+            (jason_shades.hash, 0xD49A_5421), // shades
+            (lucia_shades.hash, 0xD49A_5421), // shades
+            (jason_mask.hash, 0x7505_EF42),   // masks
+            (lucia_mask.hash, 0x7505_EF42),   // masks
+            (shirt_a.hash, 0xB717_4333),
+            (shirt_b.hash, 0xB82D_0DBA),
+            (pants.hash, 0x1D4C_528A),
+            (shoes.hash, 0xD7C6_BADD),
+        ]);
+        let mut st = LockState::new(Rc::new(RefCell::new(core)));
+        st.other_lead = true;
+        st.full_lock = true;
+        st.auto_home_outside = false;
+
+        let mut jason_base = vec![shirt_a, pants, shoes];
+        jason_base.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut lucia_locked = vec![shirt_a, pants, shoes];
+        lucia_locked.sort_unstable_by_key(|i| (i.hash, i.variant));
+        st.refresh_piece_slots_for(&[
+            jason_cap,
+            lucia_hat,
+            helmet,
+            jason_shades,
+            lucia_shades,
+            jason_mask,
+            lucia_mask,
+            shirt_a,
+            shirt_b,
+            pants,
+            shoes,
+        ]);
+        st.lead_locks.insert(Character::Lucia.key(), lucia_locked.clone());
+
+        // Baseline observation on Jason (no hat/glasses/mask equipped yet).
+        st.observe_player_quick_gear(LEAD_MAN, &jason_base);
+        assert_eq!(st.player_equipped_quick_gear, 0);
+
+        // If a random hat or motorcycle helmet appears on Lucia when Jason did NOT equip one,
+        // Full Lock still removes it!
+        let mut lucia_random_hat = lucia_locked.clone();
+        lucia_random_hat.push(lucia_hat);
+        lucia_random_hat.sort_unstable_by_key(|i| (i.hash, i.variant));
+        assert_eq!(
+            st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &lucia_random_hat, None, None, false),
+            Some((lucia_locked.clone(), "locked outfit", false))
+        );
+
+        // Jason equips a hat, shades, and mask from the wheel -> GTA VI mirrors them onto Lucia.
+        for (p_gear, c_gear) in [
+            (jason_cap, lucia_hat),
+            (jason_shades, lucia_shades),
+            (jason_mask, lucia_mask),
+        ] {
+            let mut jason_with = jason_base.clone();
+            jason_with.push(p_gear);
+            jason_with.sort_unstable_by_key(|i| (i.hash, i.variant));
+            st.observe_player_quick_gear(LEAD_MAN, &jason_with);
+
+            let mut lucia_with = lucia_locked.clone();
+            lucia_with.push(c_gear);
+            lucia_with.sort_unstable_by_key(|i| (i.hash, i.variant));
+            assert_eq!(
+                st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &lucia_with, None, None, false),
+                None,
+                "companion locked outfit must keep synced quick-equip gear {c_gear:?} while main player wears {p_gear:?}"
+            );
+
+            // Even if Lucia's shirt simultaneously drifts, restoring her shirt preserves her synced gear!
+            let mut lucia_drifted = vec![shirt_b, pants, shoes, c_gear];
+            lucia_drifted.sort_unstable_by_key(|i| (i.hash, i.variant));
+            assert_eq!(
+                st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &lucia_drifted, None, None, false),
+                Some((lucia_with.clone(), "locked outfit", false))
+            );
+
+            // Forced motorcycle helmet on Lucia is STILL removed even while Jason wears a hat!
+            let mut lucia_helmet = lucia_locked.clone();
+            lucia_helmet.push(helmet);
+            lucia_helmet.sort_unstable_by_key(|i| (i.hash, i.variant));
+            assert_eq!(
+                st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &lucia_helmet, None, None, false),
+                Some((lucia_locked.clone(), "locked outfit", false))
+            );
+
+            // Jason takes off the gear -> flag clears; if Lucia still wore it, lock cleans up.
+            st.observe_player_quick_gear(LEAD_MAN, &jason_base);
+            assert_eq!(st.player_equipped_quick_gear, 0);
+        }
+
+        // Rebase during post-apply cooldown (e.g. Outfit Lock itself equipping a preset with a cap)
+        // must NOT falsely flag quick-equip gear as manually equipped.
+        let mut jason_preset_with_cap = jason_base.clone();
+        jason_preset_with_cap.push(jason_cap);
+        jason_preset_with_cap.sort_unstable_by_key(|i| (i.hash, i.variant));
+        st.rebase_player_quick_gear(LEAD_MAN, &jason_preset_with_cap);
+        assert_eq!(st.player_equipped_quick_gear, 0);
     }
 }
