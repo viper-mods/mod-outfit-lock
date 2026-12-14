@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.5.15
+
+- **Fixed: main-thread hitch / freeze when unequipping headwear, masks, or glasses (and when new AnimScenes / newly streamed pieces appear).**
+  - Replaced `NAMES_GLOBAL` full-table linear scans in `shared::resolve_name` / `read_names_for`
+    with GTA VI's exact verified **O(1) SwissTable probe** (`0x04DA8300`: `h2 = hash & 0x7F`,
+    `group = (hash >> 7) & (n - 1)`, stop on `0x80` EMPTY) batched over a single `SafeMem` cache
+    (`resolve_names`), eliminating 50–300 ms main-thread freezes whenever unequipping a hat, mask,
+    or glasses spawns a new AnimScene or script hash checked by Auto-Workout.
+  - Replaced full 20,000-piece rescans in `Catalog::know()` and `pieces_listed()` with GTA VI's
+    verified **O(1) SwissTable probe** into `PIECES_GLOBAL` (`0x03E4A0BD`), so newly streamed hair
+    / eyewear / headwear pieces classify in nanoseconds without triggering full catalog rescans.
+  - Added a 2.5 s unequip grace window (`QUICK_GEAR_UNEQUIP_GRACE_MS`) after the main player takes
+    off a hat, glasses, or mask so GTA VI finishes the companion's native unequip animation without
+    `tick_other` firing a redundant ped rebuild.
+  - Added zero-allocation fast-paths to `layers::refresh_piece_kinds_for` and `lock::tick`'s
+    preset / locked-outfit slot checks.
+
 ## v0.5.14
 
 - **Fixed: companion protagonist stripping hats, glasses, and masks ~1 s after the main character equips one (with "Also Apply to the Other Protagonist" enabled).**

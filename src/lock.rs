@@ -147,7 +147,11 @@ const OTHER_WORKOUT_EXIT_TICKS: u8 = 2;
 const WORKOUT_SWAP_GRACE_TICKS: u8 = 6;
 /// Walking this far from where a `GameGymSwap` started exits the workout session (with hysteresis).
 const WORKOUT_SWAP_WALK_DIST: f32 = 8.0;
-const MAX_WORKOUT_NAME_CACHE: usize = 2048;
+const MAX_WORKOUT_NAME_CACHE: usize = 8192;
+/// Grace window (ms) after the main player unequips a hat / glasses / mask so GTA VI finishes
+/// the companion protagonist's native unequip animation without `tick_other` triggering a
+/// redundant `Outfit::apply` ped rebuild.
+const QUICK_GEAR_UNEQUIP_GRACE_MS: u64 = 2_500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HomeSwitchMode {
@@ -1132,6 +1136,10 @@ pub struct LockState {
     player_last_quick_gear: BTreeMap<u8, Vec<Item>>,
     /// Bitmask of `QuickGearGroup`s the active player equipped during gameplay and is still wearing.
     player_equipped_quick_gear: u8,
+    /// Per-group (`Hat`, `Glasses`, `Mask`) grace deadlines (ms) after the main player unequips a
+    /// quick-gear item so the companion can finish their native unequip animation without a
+    /// redundant ped rebuild.
+    player_quick_gear_grace_until: [u64; 3],
     sports_synced: usize,
     /// How many catalog entries the maps above were built from.
     classified: usize,
@@ -1318,6 +1326,7 @@ impl LockState {
             player_quick_gear_model: None,
             player_last_quick_gear: BTreeMap::new(),
             player_equipped_quick_gear: 0,
+            player_quick_gear_grace_until: [0; 3],
             sports_synced: 0,
             classified: 0,
             last_observed_items: BTreeMap::new(),
@@ -2191,23 +2200,41 @@ impl LockState {
         }
     }
 
-    /// Checks whether a script or AnimScene name hash is a verified or dynamically resolved GTA VI
-    /// workout/gym activity (caching unseen hashes after a single `NAMES_GLOBAL` lookup).
-    fn is_workout_hash(&mut self, hash: u32) -> bool {
-        if hash == 0 {
+    /// Checks whether any hash in `hashes` is a verified or dynamically resolved GTA VI
+    /// workout/gym activity, resolving unseen hashes in a single O(k) batch against `NAMES_GLOBAL`
+    /// (O(1) SwissTable probes + shared `SafeMem`, zero full-table scans!).
+    fn any_workout_hash(&mut self, hashes: impl IntoIterator<Item = u32>) -> bool {
+        let mut unseen: Vec<u32> = Vec::new();
+        for hash in hashes {
+            if hash == 0 {
+                continue;
+            }
+            if is_known_workout_hash(hash) {
+                return true;
+            }
+            if let Some(&cached) = self.workout_name_cache.get(&hash) {
+                if cached {
+                    return true;
+                }
+                continue;
+            }
+            unseen.push(hash);
+        }
+        if unseen.is_empty() {
             return false;
         }
-        if is_known_workout_hash(hash) {
-            return true;
+        let resolved = shared::resolve_names(&unseen);
+        let mut hit = false;
+        for hash in unseen {
+            let matched = resolved.get(&hash).is_some_and(|n| is_workout_activity_name(n));
+            if self.workout_name_cache.len() < MAX_WORKOUT_NAME_CACHE {
+                self.workout_name_cache.insert(hash, matched);
+            }
+            if matched {
+                hit = true;
+            }
         }
-        if let Some(&cached) = self.workout_name_cache.get(&hash) {
-            return cached;
-        }
-        let matched = shared::resolve_name(hash).is_some_and(|n| is_workout_activity_name(&n));
-        if self.workout_name_cache.len() < MAX_WORKOUT_NAME_CACHE {
-            self.workout_name_cache.insert(hash, matched);
-        }
-        matched
+        hit
     }
 
     /// Whether `interior_hash` or `pos` lies inside a detected public gym or player-marked gym spot
@@ -2602,23 +2629,13 @@ fn collect_workout_signals(g: &Game<'_>, state: &Rc<RefCell<LockState>>, who: Ch
     if !activity {
         let scripts = g.scripts();
         let mut st = state.borrow_mut();
-        for s in scripts {
-            if st.is_workout_hash(s.name_hash()) {
-                activity = true;
-                break;
-            }
-        }
+        activity = st.any_workout_hash(scripts.into_iter().map(|s| s.name_hash()));
     }
     if !activity {
         let scenes = shared::active_anim_scene_hashes();
         if !scenes.is_empty() {
             let mut st = state.borrow_mut();
-            for h in scenes {
-                if st.is_workout_hash(h) {
-                    activity = true;
-                    break;
-                }
-            }
+            activity = st.any_workout_hash(scenes);
         }
     }
 
@@ -2704,6 +2721,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
     // doesn't strip the companion's GTA VI-mirrored hat/glasses/mask 1 second later.
     {
         let mut st = state.borrow_mut();
+        let now_ms = st.core.borrow().now;
         st.refresh_piece_slots_for(cur_items);
         let LockState { kept, kept_kinds, .. } = &mut *st;
         kept.observe(model, cur_items, kept_kinds);
@@ -2712,7 +2730,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
             st.cooldown -= 1;
             return false;
         }
-        st.observe_player_quick_gear(model, cur_items);
+        st.observe_player_quick_gear(model, cur_items, now_ms);
     }
     let Some(who) = sync_character(g, state, Some((model, cur_items))) else {
         return false;
@@ -2723,11 +2741,8 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
     // saved) and restore their Home / Outside / Locked / previous outfit when done.
     let should_eval_workout = {
         let mut st = state.borrow_mut();
-        let preset = st.preset(who, PresetKind::Workout);
-        if !preset.is_empty() {
-            st.refresh_piece_slots_for(&preset);
-        }
-        (st.auto_workout && !preset.is_empty()) || st.has_workout_session(who)
+        let has_preset = st.refresh_preset_slots_for(who, PresetKind::Workout);
+        (st.auto_workout && has_preset) || st.has_workout_session(who)
     };
     if should_eval_workout {
         let signals = collect_workout_signals(g, state, who, me);
@@ -2788,12 +2803,8 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         if let Ok(pos) = me.position() {
             let (action, summary) = {
                 let mut st = state.borrow_mut();
-                for kind in [PresetKind::Home, PresetKind::Outside] {
-                    let p = st.preset(who, kind);
-                    if !p.is_empty() {
-                        st.refresh_piece_slots_for(&p);
-                    }
-                }
+                st.refresh_preset_slots_for(who, PresetKind::Home);
+                st.refresh_preset_slots_for(who, PresetKind::Outside);
                 let act = st.evaluate_home_switch(who, model, cur_items, pos);
                 let sum = if !matches!(act, HomeSwitchAction::None) {
                     st.homes_summary(pos)
@@ -2857,12 +2868,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
 
     {
         let mut st = state.borrow_mut();
-        let locked = st
-            .home_only_sessions
-            .get(&who.key())
-            .map(|s| s.home_items.clone())
-            .unwrap_or_else(|| st.locked_items.clone());
-        st.refresh_piece_slots_for(&locked);
+        st.refresh_active_locked_slots(who);
     }
 
     // Pause auto-restore during shower/towel/swimsuit/scuba events when enabled.
@@ -2933,6 +2939,56 @@ enum OtherDecision {
 }
 
 impl LockState {
+    /// Zero-allocation helper that returns whether `who` has a non-empty `kind` preset and only
+    /// clones/refreshes slot maps if any piece is still unclassified or the catalog grew.
+    fn refresh_preset_slots_for(&mut self, who: Character, kind: PresetKind) -> bool {
+        let key = who.key();
+        let slice: &[Item] = self
+            .presets
+            .get(&key)
+            .map(|set| set[kind as usize].as_slice())
+            .unwrap_or(&[]);
+        if slice.is_empty() {
+            return false;
+        }
+        let all_known = slice
+            .iter()
+            .all(|i| self.piece_slots.contains_key(&i.hash) || self.known_non_clothing.contains(&i.hash));
+        let catalog_unchanged = {
+            let c = self.core.borrow();
+            c.catalog.len() == self.classified && c.catalog.sports_len() == self.sports_synced
+        };
+        if !all_known || !catalog_unchanged {
+            let owned = slice.to_vec();
+            self.refresh_piece_slots_for(&owned);
+        }
+        true
+    }
+
+    /// Zero-allocation helper to refresh slot classification for `who`'s active locked items.
+    fn refresh_active_locked_slots(&mut self, who: Character) {
+        let key = who.key();
+        let slice: &[Item] = self
+            .home_only_sessions
+            .get(&key)
+            .map(|s| s.home_items.as_slice())
+            .unwrap_or(self.locked_items.as_slice());
+        if slice.is_empty() {
+            return;
+        }
+        let all_known = slice
+            .iter()
+            .all(|i| self.piece_slots.contains_key(&i.hash) || self.known_non_clothing.contains(&i.hash));
+        let catalog_unchanged = {
+            let c = self.core.borrow();
+            c.catalog.len() == self.classified && c.catalog.sports_len() == self.sports_synced
+        };
+        if !all_known || !catalog_unchanged {
+            let owned = slice.to_vec();
+            self.refresh_piece_slots_for(&owned);
+        }
+    }
+
     fn group_quick_gear(&self, items: &[Item]) -> BTreeMap<u8, Vec<Item>> {
         let mut by_group: BTreeMap<u8, Vec<Item>> = BTreeMap::new();
         for &item in items {
@@ -2956,6 +3012,7 @@ impl LockState {
         if self.player_quick_gear_model != Some(model) {
             self.player_quick_gear_model = Some(model);
             self.player_equipped_quick_gear = 0;
+            self.player_quick_gear_grace_until = [0; 3];
         } else {
             self.player_equipped_quick_gear &= live_mask;
         }
@@ -2963,16 +3020,31 @@ impl LockState {
     }
 
     /// Records which quick-equip gear groups (hat / glasses / mask) the active protagonist has
-    /// equipped during gameplay and is still wearing.
-    fn observe_player_quick_gear(&mut self, model: Model, cur_items: &[Item]) {
+    /// equipped during gameplay and is still wearing (plus a short `QUICK_GEAR_UNEQUIP_GRACE_MS`
+    /// grace window on unequip so GTA VI finishes the companion's unequip animation without
+    /// `tick_other` triggering a redundant ped rebuild).
+    fn observe_player_quick_gear(&mut self, model: Model, cur_items: &[Item], now_ms: u64) {
         let live = self.group_quick_gear(cur_items);
         if self.player_quick_gear_model != Some(model) {
             self.player_quick_gear_model = Some(model);
             self.player_last_quick_gear = live;
             self.player_equipped_quick_gear = 0;
+            self.player_quick_gear_grace_until = [0; 3];
             return;
         }
         let live_mask: u8 = live.keys().copied().fold(0u8, |acc, bit| acc | bit);
+        let removed_mask = self.player_equipped_quick_gear & !live_mask;
+        for (idx, group) in [QuickGearGroup::Hat, QuickGearGroup::Glasses, QuickGearGroup::Mask]
+            .into_iter()
+            .enumerate()
+        {
+            let bit = group as u8;
+            if (removed_mask & bit) != 0 {
+                self.player_quick_gear_grace_until[idx] = now_ms.saturating_add(QUICK_GEAR_UNEQUIP_GRACE_MS);
+            } else if (live_mask & bit) != 0 {
+                self.player_quick_gear_grace_until[idx] = 0;
+            }
+        }
         self.player_equipped_quick_gear &= live_mask;
         for (&bit, live_items) in &live {
             if self.player_last_quick_gear.get(&bit) != Some(live_items) {
@@ -2982,11 +3054,26 @@ impl LockState {
         self.player_last_quick_gear = live;
     }
 
+    fn active_player_quick_gear_mask(&self) -> u8 {
+        let now_ms = self.core.borrow().now;
+        let mut mask = self.player_equipped_quick_gear;
+        for (idx, group) in [QuickGearGroup::Hat, QuickGearGroup::Glasses, QuickGearGroup::Mask]
+            .into_iter()
+            .enumerate()
+        {
+            let until = self.player_quick_gear_grace_until[idx];
+            if until != 0 && now_ms < until {
+                mask |= group as u8;
+            }
+        }
+        mask
+    }
+
     /// Keeps any quick-equip hat / glasses / mask currently worn by the companion protagonist when
-    /// the active player equipped that same gear group (GTA VI's duo AI mirrors hats/glasses/masks
-    /// onto the companion; without this, `tick_other` strips them ~1 s later).
+    /// the active player equipped that same gear group (or just unequipped it within the grace
+    /// window so GTA VI finishes the companion's native unequip animation cleanly).
     fn preserve_companion_quick_gear(&self, cur: &[Item], target: &mut Vec<Item>) {
-        let active_mask = self.player_equipped_quick_gear;
+        let active_mask = self.active_player_quick_gear_mask();
         if active_mask == 0 || self.quick_gear_pieces.is_empty() {
             return;
         }
@@ -6439,7 +6526,8 @@ mod tests {
         st.lead_locks.insert(Character::Lucia.key(), lucia_locked.clone());
 
         // Baseline observation on Jason (no hat/glasses/mask equipped yet).
-        st.observe_player_quick_gear(LEAD_MAN, &jason_base);
+        st.core.borrow_mut().now = 1_000;
+        st.observe_player_quick_gear(LEAD_MAN, &jason_base, 1_000);
         assert_eq!(st.player_equipped_quick_gear, 0);
 
         // If a random hat or motorcycle helmet appears on Lucia when Jason did NOT equip one,
@@ -6453,15 +6541,18 @@ mod tests {
         );
 
         // Jason equips a hat, shades, and mask from the wheel -> GTA VI mirrors them onto Lucia.
+        let mut now_ms = 2_000u64;
         for (p_gear, c_gear) in [
             (jason_cap, lucia_hat),
             (jason_shades, lucia_shades),
             (jason_mask, lucia_mask),
         ] {
+            now_ms += 10_000;
+            st.core.borrow_mut().now = now_ms;
             let mut jason_with = jason_base.clone();
             jason_with.push(p_gear);
             jason_with.sort_unstable_by_key(|i| (i.hash, i.variant));
-            st.observe_player_quick_gear(LEAD_MAN, &jason_with);
+            st.observe_player_quick_gear(LEAD_MAN, &jason_with, now_ms);
 
             let mut lucia_with = lucia_locked.clone();
             lucia_with.push(c_gear);
@@ -6489,9 +6580,25 @@ mod tests {
                 Some((lucia_locked.clone(), "locked outfit", false))
             );
 
-            // Jason takes off the gear -> flag clears; if Lucia still wore it, lock cleans up.
-            st.observe_player_quick_gear(LEAD_MAN, &jason_base);
+            // Jason takes off the gear -> within QUICK_GEAR_UNEQUIP_GRACE_MS, companion stays
+            // undisturbed while GTA VI finishes her native unequip animation (zero redundant rebuild!).
+            now_ms += 1_000;
+            st.core.borrow_mut().now = now_ms;
+            st.observe_player_quick_gear(LEAD_MAN, &jason_base, now_ms);
             assert_eq!(st.player_equipped_quick_gear, 0);
+            st.core.borrow_mut().now = now_ms + 1_000;
+            assert_eq!(
+                st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &lucia_with, None, None, false),
+                None,
+                "unequip grace window prevents redundant companion ped rebuild mid-animation"
+            );
+
+            // Once the grace window expires, if stray gear somehow remained on Lucia, Full Lock cleans it up.
+            st.core.borrow_mut().now = now_ms + QUICK_GEAR_UNEQUIP_GRACE_MS;
+            assert_eq!(
+                st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &lucia_with, None, None, false),
+                Some((lucia_locked.clone(), "locked outfit", false))
+            );
         }
 
         // Rebase during post-apply cooldown (e.g. Outfit Lock itself equipping a preset with a cap)

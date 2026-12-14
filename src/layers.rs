@@ -604,10 +604,22 @@ impl LayerState {
     }
 
     /// Classifies `items` through the shared catalog and brings the layer map up to date.
+    /// Zero-allocation fast-path when every item is already known and the catalog hasn't grown.
     fn refresh_piece_kinds_for(&mut self, items: &[Item]) {
+        let all_known = items
+            .iter()
+            .all(|i| self.piece_kinds.contains_key(&i.hash) || self.known_non_clothing.contains(&i.hash));
+        {
+            let c = self.core.borrow();
+            if all_known && c.catalog.len() == self.classified {
+                return;
+            }
+        }
         let core = Rc::clone(&self.core);
         let mut c = core.borrow_mut();
-        c.know_items(items);
+        if !all_known {
+            c.know_items(items);
+        }
         if c.catalog.len() == self.classified {
             return;
         }

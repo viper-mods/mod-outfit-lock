@@ -17,6 +17,7 @@ use viper_rt::command::{self as raw, Args};
 use viper_rt::engine::{self, rd};
 use viper_rt::layout::game as cmd;
 use viper_rt::link::game_addr;
+#[cfg(not(test))]
 use viper_rt::sys;
 
 /// How long to wait for NPC clothing sets before dressing the player anyway.
@@ -171,31 +172,39 @@ impl SafeMem {
     }
 
     fn ok(&mut self, at: usize, len: usize) -> bool {
-        if !(0x1_0000..0x7FFF_FFFE_0000).contains(&at) {
+        #[cfg(test)]
+        {
+            let _ = (at, len);
             return false;
         }
-        let Some(end) = at.checked_add(len) else {
-            return false;
-        };
-        let mut p = at;
-        while p < end {
-            let hi = match self.find_region(p) {
-                Some((_, hi)) => hi,
-                None => match sys::query(p) {
-                    Some(r) if r.readable() => {
-                        let hi = r.base.saturating_add(r.size);
-                        self.remember_region(r.base, hi);
-                        hi
-                    }
-                    _ => return false,
-                },
-            };
-            if hi <= p {
+        #[cfg(not(test))]
+        {
+            if !(0x1_0000..0x7FFF_FFFE_0000).contains(&at) {
                 return false;
             }
-            p = hi;
+            let Some(end) = at.checked_add(len) else {
+                return false;
+            };
+            let mut p = at;
+            while p < end {
+                let hi = match self.find_region(p) {
+                    Some((_, hi)) => hi,
+                    None => match sys::query(p) {
+                        Some(r) if r.readable() => {
+                            let hi = r.base.saturating_add(r.size);
+                            self.remember_region(r.base, hi);
+                            hi
+                        }
+                        _ => return false,
+                    },
+                };
+                if hi <= p {
+                    return false;
+                }
+                p = hi;
+            }
+            true
         }
-        true
     }
 
     pub fn get<T: Copy>(&mut self, at: usize) -> Option<T> {
@@ -252,27 +261,130 @@ const KINDS_SITE_LIST_BYTES: [u8; 7] = [0x4c, 0x8b, 0x05, 0x84, 0x07, 0x98, 0x09
 const KIND_SIZE: usize = 40;
 const KIND_KEPT: usize = 0x20;
 
+/// Parsed header of GTA VI's `PIECES_GLOBAL` SwissTable (`0x0AB5_66C0`, verified at `0x03E4A0BD`).
+#[derive(Clone, Copy)]
+struct PiecesTableHeader {
+    records: usize,
+    n: usize,
+    groups: usize,
+}
+
+fn read_pieces_header(m: &mut SafeMem) -> Option<PiecesTableHeader> {
+    #[cfg(test)]
+    {
+        let _ = m;
+        return None;
+    }
+    #[cfg(not(test))]
+    {
+        let site = m.get::<[u8; 7]>(game_addr(PIECES_SITE))?;
+        if site != PIECES_SITE_BYTES {
+            return None;
+        }
+        let t = m.get::<usize>(game_addr(PIECES_GLOBAL))?;
+        if m.get::<u8>(t + 0x28) != Some(1) {
+            return None;
+        }
+        let records = m.get::<usize>(t + 0x10)?;
+        let raw_n = m.get::<u32>(t + 0x18)?;
+        let groups = m.get::<usize>(t + 0x20)?;
+        let n = (raw_n & 0x0FFF_FFFF) as usize;
+        if !n.is_power_of_two() || n > 0x1_0000 || records == 0 || groups == 0 {
+            return None;
+        }
+        Some(PiecesTableHeader { records, n, groups })
+    }
+}
+
+/// O(1) SwissTable probe into `PIECES_GLOBAL` matching GTA VI's exact lookup at `0x03E4A0BD`:
+/// `h2 = hash & 0x7F`, `group = (hash >> 7) & (n - 1)`, `0xD0` group stride, stop on `0x80` EMPTY.
+fn probe_piece_record(m: &mut SafeMem, hdr: PiecesTableHeader, hash: u32) -> Option<usize> {
+    let mask = hdr.n - 1;
+    let h2 = (hash & 0x7F) as u8;
+    let mut g = ((hash >> 7) as usize) & mask;
+    for _ in 0..hdr.n.min(64) {
+        let base = hdr.groups + g * 0xD0;
+        let ctrl = m.get::<[u8; 16]>(base)?;
+        for (i, &c) in ctrl.iter().enumerate() {
+            if c != h2 {
+                continue;
+            }
+            let Some([slot_hash, index]) = m.get::<[u32; 2]>(base + 0x10 + 12 * i) else {
+                continue;
+            };
+            if slot_hash != hash {
+                continue;
+            }
+            let rec = hdr.records + index as usize * PIECE_SIZE;
+            if (index as usize) < hdr.n * 16 && m.get::<u32>(rec) == Some(hash) {
+                return Some(rec);
+            }
+        }
+        if ctrl.contains(&0x80) {
+            return None;
+        }
+        g = (g + 1) & mask;
+    }
+    None
+}
+
+/// Resolves a piece's kind directly via O(1) parent probes (no full-table scan).
+fn resolve_kind_direct(m: &mut SafeMem, hdr: PiecesTableHeader, rec: usize) -> u32 {
+    let mut at = Some(rec);
+    for _ in 0..8 {
+        let Some(r) = at else { break };
+        if let Some(k) = m.get::<u32>(r + PIECE_KIND) {
+            if k != 0 {
+                return k;
+            }
+        }
+        at = m
+            .get::<u32>(r + PIECE_PARENT)
+            .filter(|h| *h != 0)
+            .and_then(|h| probe_piece_record(m, hdr, h));
+    }
+    0
+}
+
+/// Checks whether a piece (or ancestor) carries GTA VI's sports/track property via O(1) probes.
+fn resolve_is_sports_direct(m: &mut SafeMem, hdr: PiecesTableHeader, rec: usize) -> bool {
+    let mut at = Some(rec);
+    for _ in 0..8 {
+        let Some(r) = at else { break };
+        let props = m.get::<usize>(r + PROPS_OFF).unwrap_or(0);
+        let np = m.get::<u16>(r + PROP_COUNT_OFF).unwrap_or(0) as usize;
+        if np <= 64 && props != 0 {
+            for i in 0..np {
+                let q = props + i * 24;
+                if m.get::<u32>(q) == Some(PROP_TAG_KEY) {
+                    let cnt = (m.get::<u32>(q + 12).unwrap_or(0) as usize).min(32);
+                    let vals = m.get::<usize>(q + 16).unwrap_or(0);
+                    if vals != 0 {
+                        for j in 0..cnt {
+                            if let Some(v) = m.get::<u32>(vals + 4 * j) {
+                                if matches!(v, PROP_TAG_SPORTS_A | PROP_TAG_SPORTS_B | PROP_TAG_TRACK) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        at = m
+            .get::<u32>(r + PIECE_PARENT)
+            .filter(|h| *h != 0)
+            .and_then(|h| probe_piece_record(m, hdr, h));
+    }
+    false
+}
+
 /// Every piece of the live catalog: hash -> record address.
 fn read_pieces_table(m: &mut SafeMem) -> Option<BTreeMap<u32, usize>> {
-    let site = m.get::<[u8; 7]>(game_addr(PIECES_SITE))?;
-    if site != PIECES_SITE_BYTES {
-        return None;
-    }
-    let t = m.get::<usize>(game_addr(PIECES_GLOBAL))?;
-    if m.get::<u8>(t + 0x28) != Some(1) {
-        return None;
-    }
-    let records = m.get::<usize>(t + 0x10)?;
-    let raw_n = m.get::<u32>(t + 0x18)?;
-    let groups = m.get::<usize>(t + 0x20)?;
-    let n = (raw_n & 0x0FFF_FFFF) as usize;
-    if !n.is_power_of_two() || n > 0x1_0000 {
-        return None;
-    }
-
+    let hdr = read_pieces_header(m)?;
     let mut recs: BTreeMap<u32, usize> = BTreeMap::new();
-    for g in 0..n {
-        let base = groups + g * 0xD0;
+    for g in 0..hdr.n {
+        let base = hdr.groups + g * 0xD0;
         let Some(ctrl) = m.get::<[u8; 16]>(base) else { break };
         for (i, c) in ctrl.iter().enumerate() {
             if *c >= 0x80 {
@@ -281,8 +393,8 @@ fn read_pieces_table(m: &mut SafeMem) -> Option<BTreeMap<u32, usize>> {
             let Some([hash, index]) = m.get::<[u32; 2]>(base + 0x10 + 12 * i) else {
                 continue;
             };
-            let rec = records + index as usize * PIECE_SIZE;
-            if (index as usize) < n * 16 && m.get::<u32>(rec) == Some(hash) {
+            let rec = hdr.records + index as usize * PIECE_SIZE;
+            if (index as usize) < hdr.n * 16 && m.get::<u32>(rec) == Some(hash) {
                 recs.insert(hash, rec);
             }
         }
@@ -398,46 +510,132 @@ fn name_hash(s: &str) -> u32 {
     (h ^ (h >> 11)).wrapping_mul(0x8001)
 }
 
+/// Parsed header of GTA VI's `NAMES_GLOBAL` SwissTable (`0x099F_ED10`, verified at `0x04DA8300`).
+#[derive(Clone, Copy)]
+struct NamesTableHeader {
+    n: usize,
+    groups: usize,
+}
+
+fn read_names_header(m: &mut SafeMem) -> Option<NamesTableHeader> {
+    #[cfg(test)]
+    {
+        let _ = m;
+        return None;
+    }
+    #[cfg(not(test))]
+    {
+        let dict = m.get::<usize>(game_addr(NAMES_GLOBAL))?;
+        let n = (m.get::<u32>(dict + 0x10)? & 0x0FFF_FFFF) as usize;
+        let groups = m.get::<usize>(dict + 0x18)?;
+        if !n.is_power_of_two() || n > 0x10_0000 || groups == 0 {
+            return None;
+        }
+        Some(NamesTableHeader { n, groups })
+    }
+}
+
+/// Pure O(1) SwissTable probe over `NAMES_GLOBAL` matching GTA VI's exact lookup at `0x04DA8300`:
+/// `h2 = hash & 0x7F`, `group = (hash >> 7) & (n - 1)`, `0x110` group stride, stop on `0x80` EMPTY.
+fn probe_name_with_reader<C>(
+    ctx: &mut C,
+    n: usize,
+    hash: u32,
+    mut read_ctrl: impl FnMut(&mut C, usize) -> Option<[u8; 16]>,
+    mut read_slot: impl FnMut(&mut C, usize, usize) -> Option<(u32, usize)>,
+    mut read_text: impl FnMut(&mut C, usize) -> Option<String>,
+) -> Option<String> {
+    if !n.is_power_of_two() {
+        return None;
+    }
+    let mask = n - 1;
+    let h2 = (hash & 0x7F) as u8;
+    let mut g = ((hash >> 7) as usize) & mask;
+    for _ in 0..n.min(64) {
+        let ctrl = read_ctrl(ctx, g)?;
+        for (i, &c) in ctrl.iter().enumerate() {
+            if c != h2 {
+                continue;
+            }
+            let Some((slot_hash, ptr)) = read_slot(ctx, g, i) else {
+                continue;
+            };
+            if slot_hash != hash || ptr == 0 {
+                continue;
+            }
+            if let Some(s) = read_text(ctx, ptr).filter(|s| name_hash(s) == hash) {
+                return Some(s);
+            }
+        }
+        if ctrl.contains(&0x80) {
+            return None;
+        }
+        g = (g + 1) & mask;
+    }
+    None
+}
+
+fn probe_name(m: &mut SafeMem, hdr: NamesTableHeader, hash: u32) -> Option<String> {
+    let groups = hdr.groups;
+    probe_name_with_reader(
+        m,
+        hdr.n,
+        hash,
+        |m, g| m.get::<[u8; 16]>(groups + g * 0x110),
+        |m, g, i| {
+            let slot = groups + g * 0x110 + 0x10 + 16 * i;
+            let h = m.get::<u32>(slot)?;
+            let p = m.get::<usize>(slot + 8)?;
+            Some((h, p))
+        },
+        |m, p| m.text(p),
+    )
+}
+
 fn read_names_for(m: &mut SafeMem, wanted_hashes: &BTreeSet<u32>) -> BTreeMap<u32, String> {
     let mut out = BTreeMap::new();
     if wanted_hashes.is_empty() {
         return out;
     }
-    let Some(dict) = m.get::<usize>(game_addr(NAMES_GLOBAL)) else {
+    let Some(hdr) = read_names_header(m) else {
         return out;
     };
-    let n = (m.get::<u32>(dict + 0x10).unwrap_or(0) & 0x0FFF_FFFF) as usize;
-    let groups = m.get::<usize>(dict + 0x18).unwrap_or(0);
-    if !n.is_power_of_two() || n > 0x10_0000 || groups == 0 {
-        return out;
-    }
-    for g in 0..n {
-        let base = groups + g * 0x110;
-        let Some(ctrl) = m.get::<[u8; 16]>(base) else { break };
-        for (i, c) in ctrl.iter().enumerate() {
-            if *c >= 0x80 {
-                continue;
-            }
-            let slot = base + 0x10 + 16 * i;
-            let Some(hash) = m.get::<u32>(slot) else { continue };
-            if !wanted_hashes.contains(&hash) || out.contains_key(&hash) {
-                continue;
-            }
-            let Some(p) = m.get::<usize>(slot + 8) else { continue };
-            if let Some(s) = m.text(p).filter(|s| name_hash(s) == hash) {
-                out.insert(hash, s);
-            }
+    for &hash in wanted_hashes {
+        if let Some(s) = probe_name(m, hdr, hash) {
+            out.insert(hash, s);
         }
     }
     out
 }
 
-/// Resolves a single hash in GTA VI's global name dictionary (`NAMES_GLOBAL`), if present.
+/// Resolves a batch of hashes in GTA VI's global name dictionary (`NAMES_GLOBAL`) in O(k) time
+/// using a single `SafeMem` region cache and O(1) SwissTable probes (zero full-table scans).
+pub fn resolve_names(hashes: &[u32]) -> BTreeMap<u32, String> {
+    let mut out = BTreeMap::new();
+    if hashes.is_empty() {
+        return out;
+    }
+    let mut m = SafeMem::default();
+    let Some(hdr) = read_names_header(&mut m) else {
+        return out;
+    };
+    for &hash in hashes {
+        if hash == 0 || out.contains_key(&hash) {
+            continue;
+        }
+        if let Some(s) = probe_name(&mut m, hdr, hash) {
+            out.insert(hash, s);
+        }
+    }
+    out
+}
+
+/// Resolves a single hash in GTA VI's global name dictionary (`NAMES_GLOBAL`), if present, in O(1).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_name(hash: u32) -> Option<String> {
     let mut m = SafeMem::default();
-    let mut wanted = BTreeSet::new();
-    wanted.insert(hash);
-    read_names_for(&mut m, &wanted).remove(&hash)
+    let hdr = read_names_header(&mut m)?;
+    probe_name(&mut m, hdr, hash)
 }
 
 /// Name hashes of currently active (starting or playing, states 6..=9) animated scenes.
@@ -726,7 +924,8 @@ impl Catalog {
         }
     }
 
-    /// Makes sure every hash is classified: from the scan, else the NPC index, else a new scan.
+    /// Makes sure every hash is classified: from the initial scan, else the NPC index, else an
+    /// O(1) SwissTable probe into `PIECES_GLOBAL` (no full 20k-piece rescan on single new hashes!).
     pub fn know(&mut self, hashes: impl IntoIterator<Item = u32>, now: u64) {
         self.ensure(now);
         let mut missing: Vec<u32> = Vec::new();
@@ -741,8 +940,24 @@ impl Catalog {
                 None => missing.push(h),
             }
         }
-        if !missing.is_empty() && now.saturating_sub(self.last_scan_ms) >= RESCAN_MIN_MS {
-            if self.rescan(now) {
+        if !missing.is_empty() {
+            let mut m = SafeMem::default();
+            if let Some(hdr) = read_pieces_header(&mut m) {
+                for h in missing {
+                    if self.kinds.contains_key(&h) {
+                        continue;
+                    }
+                    if let Some(rec) = probe_piece_record(&mut m, hdr, h) {
+                        self.kinds.insert(h, resolve_kind_direct(&mut m, hdr, rec));
+                        if resolve_is_sports_direct(&mut m, hdr, rec) {
+                            self.sports_pieces.insert(h);
+                        }
+                        self.misses.remove(&h);
+                    } else if self.misses.len() < MAX_CATALOG_MISSES {
+                        self.misses.insert(h);
+                    }
+                }
+            } else if now.saturating_sub(self.last_scan_ms) >= RESCAN_MIN_MS && self.rescan(now) {
                 for h in missing {
                     if !self.kinds.contains_key(&h) && self.misses.len() < MAX_CATALOG_MISSES {
                         self.misses.insert(h);
@@ -876,7 +1091,10 @@ fn pieces_listed(hashes: &[u32]) -> bool {
         return true;
     }
     let mut m = SafeMem::default();
-    read_pieces_table(&mut m).is_some_and(|t| hashes.iter().all(|h| t.contains_key(h)))
+    let Some(hdr) = read_pieces_header(&mut m) else {
+        return false;
+    };
+    hashes.iter().all(|&h| probe_piece_record(&mut m, hdr, h).is_some())
 }
 
 // --- Story/mission-gated style unlock (same verified sites as the Appearance Menu's `fast.rs`) ----
@@ -1312,5 +1530,58 @@ mod tests {
         assert_eq!(m.find_region(0x3000_0300), Some((0x3000_0000, 0x3001_0000)));
         assert_eq!(m.find_region(0x4000_0400), Some((0x4000_0000, 0x4001_0000)));
         assert_eq!(m.find_region(0x5000_0000), None);
+    }
+
+    #[test]
+    fn swisstable_name_probe_handles_direct_hit_tombstone_overflow_and_empty_stop() {
+        // 4 groups (mask = 3). Insert "GymBenchPress" into its overflow group after a full
+        // tombstoned home group (0xFE), and verify an absent hash stops on 0x80 (EMPTY).
+        let name = "GymBenchPress";
+        let h = name_hash(name);
+        let h2 = (h & 0x7F) as u8;
+        let home_g = ((h >> 7) as usize) & 3;
+        let next_g = (home_g + 1) & 3;
+
+        let mut ctrls = [[0x80u8; 16]; 4];
+        let mut slots = [[(0u32, 0usize); 16]; 4];
+        // Home group is full of tombstones (0xFE) + one colliding h2 with wrong hash -> must probe next_g.
+        ctrls[home_g] = [0xFE; 16];
+        ctrls[home_g][3] = h2;
+        slots[home_g][3] = (h ^ 0x100, 1);
+        // Overflow group holds the real entry at slot 7, plus 0x80 EMPTY elsewhere.
+        ctrls[next_g][7] = h2;
+        slots[next_g][7] = (h, 42);
+
+        let mut probes = 0usize;
+        let found = probe_name_with_reader(
+            &mut probes,
+            4,
+            h,
+            |probes, g| {
+                *probes += 1;
+                Some(ctrls[g])
+            },
+            |_, g, i| Some(slots[g][i]),
+            |_, p| (p == 42).then(|| String::from(name)),
+        );
+        assert_eq!(found.as_deref(), Some(name));
+        assert_eq!(probes, 2, "must probe home group + overflow group only, never full table");
+
+        // Absent hash landing in an empty group stops after 1 probe!
+        let missing_h = ((next_g as u32) << 7) | 0x15;
+        let mut miss_probes = 0usize;
+        let miss = probe_name_with_reader(
+            &mut miss_probes,
+            4,
+            missing_h,
+            |miss_probes, g| {
+                *miss_probes += 1;
+                Some(ctrls[g])
+            },
+            |_, g, i| Some(slots[g][i]),
+            |_, _| None,
+        );
+        assert_eq!(miss, None);
+        assert_eq!(miss_probes, 1, "must stop immediately on 0x80 EMPTY byte");
     }
 }
