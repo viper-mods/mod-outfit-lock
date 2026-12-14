@@ -623,8 +623,10 @@ impl LayerState {
         if c.catalog.len() == self.classified {
             return;
         }
+        let fresh: Vec<(u32, u32)> = c.catalog.entries_since(self.classified).to_vec();
         self.classified = c.catalog.len();
-        for (hash, kind) in c.catalog.entries() {
+        drop(c);
+        for (hash, kind) in fresh {
             if self.piece_kinds.contains_key(&hash) || self.known_non_clothing.contains(&hash) {
                 continue;
             }

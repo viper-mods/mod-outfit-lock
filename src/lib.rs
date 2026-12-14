@@ -177,7 +177,11 @@ impl App {
             (st.watching(), st.allows_cutscenes())
         };
         let layers_on = self.layers.borrow().watching();
-        let cutscene = (lock_on || layers_on) && g.cutscene_active();
+        let (cutscene, active_scenes) = if lock_on || layers_on {
+            shared::poll_cutscene_and_scenes()
+        } else {
+            (false, Vec::new())
+        };
         let lock_runs = lock_on && !(lock_allows_cutscenes && cutscene);
         let layers_runs = layers_on && !cutscene;
         if !lock_runs && !layers_runs {
@@ -195,7 +199,10 @@ impl App {
             return;
         }
         items.sort_unstable_by_key(|i| (i.hash, i.variant));
-        let dressing = lock_runs && lock::tick(g, self, &me, model, &items);
+        // Pre-mark already-worn items as allowed so future restores/swaps never contend on
+        // `OUTFIT_LOCK` for pieces the game already permitted on the player.
+        self.core.borrow_mut().mark_worn_allowed(&items);
+        let dressing = lock_runs && lock::tick(g, self, &me, model, &items, &active_scenes);
         if !dressing && layers_runs && !self.core.borrow().applying() {
             layers::tick(g, self, model, &items);
         }

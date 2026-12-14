@@ -24,8 +24,6 @@ use viper_rt::sys;
 const SET_LOAD_MS: u64 = 12_000;
 /// How long an applied outfit handle is kept while the game finishes dressing the ped.
 const FREE_MS: u64 = 2_000;
-/// The live catalog is read again for newly seen unknown pieces at most this often.
-const RESCAN_MIN_MS: u64 = 10_000;
 const MAX_CATALOG_MISSES: usize = 4096;
 const MAX_ALLOWED_CACHE: usize = 4096;
 
@@ -420,40 +418,6 @@ fn resolve_kind(m: &mut SafeMem, recs: &BTreeMap<u32, usize>, rec: usize) -> u32
     0
 }
 
-/// Whether the piece (or an ancestor) carries GTA VI's verified sports / track garment property
-/// (`0xA947_3AB4` = `0x3513_91B1` / `0x18C3_233D` / `0x3435_5B73`).
-fn resolve_is_sports(m: &mut SafeMem, recs: &BTreeMap<u32, usize>, rec: usize) -> bool {
-    let mut at = Some(rec);
-    for _ in 0..8 {
-        let Some(r) = at else { break };
-        let props = m.get::<usize>(r + PROPS_OFF).unwrap_or(0);
-        let np = m.get::<u16>(r + PROP_COUNT_OFF).unwrap_or(0) as usize;
-        if np <= 64 && props != 0 {
-            for i in 0..np {
-                let q = props + i * 24;
-                if m.get::<u32>(q) == Some(PROP_TAG_KEY) {
-                    let cnt = (m.get::<u32>(q + 12).unwrap_or(0) as usize).min(32);
-                    let vals = m.get::<usize>(q + 16).unwrap_or(0);
-                    if vals != 0 {
-                        for j in 0..cnt {
-                            if let Some(v) = m.get::<u32>(vals + 4 * j) {
-                                if matches!(v, PROP_TAG_SPORTS_A | PROP_TAG_SPORTS_B | PROP_TAG_TRACK) {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        at = m
-            .get::<u32>(r + PIECE_PARENT)
-            .filter(|h| *h != 0)
-            .and_then(|h| recs.get(&h).copied());
-    }
-    false
-}
-
 fn resolve_default_variant(m: &mut SafeMem, recs: &BTreeMap<u32, usize>, rec: usize) -> Option<u32> {
     let mut all: Vec<u32> = Vec::new();
     let mut default = None;
@@ -638,15 +602,22 @@ pub fn resolve_name(hash: u32) -> Option<String> {
     probe_name(&mut m, hdr, hash)
 }
 
-/// Name hashes of currently active (starting or playing, states 6..=9) animated scenes.
-pub fn active_anim_scene_hashes() -> Vec<u32> {
+/// Name hashes of currently active (starting or playing, states 6..=9) animated scenes, along
+/// with whether any cutscene camera or cutscene scene is currently active. Reads `anim_scenes()`
+/// at most once per tick so `watch_tick` and `collect_workout_signals` never double-lock the
+/// anim-scene pool.
+pub fn poll_cutscene_and_scenes() -> (bool, Vec<u32>) {
+    let cam = engine::cutscene_camera_active();
+    let scenes = engine::anim_scenes();
+    let cutscene = cam || scenes.iter().any(engine::is_cutscene);
     let lo = cmd::anim_scene::STATE_STARTING;
     let hi = cmd::anim_scene::STATE_PLAYING + 1;
-    engine::anim_scenes()
+    let active_hashes = scenes
         .into_iter()
         .filter(|s| (lo..=hi).contains(&s.state) && s.name_hash != 0)
         .map(|s| s.name_hash)
-        .collect()
+        .collect();
+    (cutscene, active_hashes)
 }
 
 /// Location and 64-bit name hash of a live interior handle (`GET_INTERIOR_LOCATION_AND_NAME`).
@@ -861,26 +832,42 @@ impl NpcCache {
     }
 }
 
-/// The piece kinds Outfit Tools knows: one scan of the live catalog, the NPC index for NPC-only
-/// pieces, and a new scan (at most every [`RESCAN_MIN_MS`]) when an unknown piece turns up.
+/// The piece kinds Outfit Tools knows: resolved on demand in O(1) via direct SwissTable probes
+/// into `PIECES_GLOBAL` (never stalling the main thread with a 20k-piece eager table scan!), with
+/// lazy `NPC_CACHE` fallback strictly for unloaded NPC-only pieces. Append-only delta cursors
+/// (`added_order`, `sports_order`) let `lock` and `layers` classify new pieces in O(1).
 #[derive(Default)]
 pub struct Catalog {
     /// Piece hash -> kind hash (0: the piece has no kind).
     kinds: BTreeMap<u32, u32>,
+    /// Append-only insertion log of `(hash, kind)` for O(1) incremental sync by consumers.
+    added_order: Vec<(u32, u32)>,
     /// Piece hashes tagged as sports / track wear in the live wardrobe catalog.
     sports_pieces: BTreeSet<u32>,
-    /// Piece hashes already absent after a completed live catalog rescan (prevents repeating
-    /// full 15k-entry rescans on permanently unindexed/custom hashes).
+    /// Append-only insertion log of sports piece hashes for O(1) incremental sync.
+    sports_order: Vec<u32>,
+    /// Piece hashes absent from both `PIECES_GLOBAL` and `NPC_CACHE` (prevents repeated probes on
+    /// permanently unindexed/custom hashes).
     misses: BTreeSet<u32>,
-    /// The first scan ran.
-    scanned: bool,
-    last_scan_ms: u64,
     npc: Option<NpcCache>,
     /// The KINDS table's body/skin flags (`None` until read; `Some(None)`: unreadable).
     kind_flags: Option<Option<BTreeMap<u32, bool>>>,
 }
 
 impl Catalog {
+    fn insert_kind(&mut self, hash: u32, kind: u32) {
+        if self.kinds.insert(hash, kind).is_none() {
+            self.added_order.push((hash, kind));
+        }
+        self.misses.remove(&hash);
+    }
+
+    fn insert_sports(&mut self, hash: u32) {
+        if self.sports_pieces.insert(hash) {
+            self.sports_order.push(hash);
+        }
+    }
+
     pub fn npc(&mut self) -> &NpcCache {
         self.npc.get_or_insert_with(|| {
             let cache = NpcCache::parse(viper_npc_index::NPC_CACHE).unwrap_or_default();
@@ -893,75 +880,48 @@ impl Catalog {
         })
     }
 
-    /// Reads the live catalog; adds the pieces not known yet. Returns whether it was readable.
-    pub fn rescan(&mut self, now: u64) -> bool {
-        self.scanned = true;
-        self.last_scan_ms = now;
-        let mut m = SafeMem::default();
-        let Some(recs) = read_pieces_table(&mut m) else {
-            return false;
-        };
-        for (&hash, &rec) in &recs {
-            if !self.kinds.contains_key(&hash) {
-                self.kinds.insert(hash, resolve_kind(&mut m, &recs, rec));
-                if resolve_is_sports(&mut m, &recs, rec) {
-                    self.sports_pieces.insert(hash);
-                }
-                self.misses.remove(&hash);
-            }
-        }
-        true
-    }
-
-    fn ensure(&mut self, now: u64) {
-        if !self.scanned {
-            self.rescan(now);
-            viper::log!(
-                "outfit-tools: indexed {} wardrobe pieces ({} sports)",
-                self.kinds.len(),
-                self.sports_pieces.len()
-            );
-        }
-    }
-
-    /// Makes sure every hash is classified: from the initial scan, else the NPC index, else an
-    /// O(1) SwissTable probe into `PIECES_GLOBAL` (no full 20k-piece rescan on single new hashes!).
-    pub fn know(&mut self, hashes: impl IntoIterator<Item = u32>, now: u64) {
-        self.ensure(now);
-        let mut missing: Vec<u32> = Vec::new();
+    /// Makes sure every hash is classified via O(1) SwissTable probe into `PIECES_GLOBAL` FIRST
+    /// (capturing both kind and sports tags without ever parsing the 916 KB `NPC_CACHE` for
+    /// live wardrobe pieces!), falling back to `NPC_CACHE` strictly for unloaded NPC-only pieces.
+    pub fn know(&mut self, hashes: impl IntoIterator<Item = u32>, _now: u64) {
+        let mut unseen: Vec<u32> = Vec::new();
         for h in hashes {
-            if self.kinds.contains_key(&h) || self.misses.contains(&h) {
+            if self.kinds.contains_key(&h) || self.misses.contains(&h) || unseen.contains(&h) {
                 continue;
             }
-            match self.npc().find(h) {
-                Some(p) => {
-                    self.kinds.insert(h, p.kind);
-                }
-                None => missing.push(h),
-            }
+            unseen.push(h);
         }
-        if !missing.is_empty() {
-            let mut m = SafeMem::default();
-            if let Some(hdr) = read_pieces_header(&mut m) {
-                for h in missing {
-                    if self.kinds.contains_key(&h) {
-                        continue;
+        if unseen.is_empty() {
+            return;
+        }
+        let mut not_in_live: Vec<u32> = Vec::new();
+        let mut m = SafeMem::default();
+        let live_hdr = read_pieces_header(&mut m);
+        if let Some(hdr) = live_hdr {
+            for h in unseen {
+                if let Some(rec) = probe_piece_record(&mut m, hdr, h) {
+                    let kind = resolve_kind_direct(&mut m, hdr, rec);
+                    self.insert_kind(h, kind);
+                    if resolve_is_sports_direct(&mut m, hdr, rec) {
+                        self.insert_sports(h);
                     }
-                    if let Some(rec) = probe_piece_record(&mut m, hdr, h) {
-                        self.kinds.insert(h, resolve_kind_direct(&mut m, hdr, rec));
-                        if resolve_is_sports_direct(&mut m, hdr, rec) {
-                            self.sports_pieces.insert(h);
-                        }
-                        self.misses.remove(&h);
-                    } else if self.misses.len() < MAX_CATALOG_MISSES {
-                        self.misses.insert(h);
-                    }
+                } else {
+                    not_in_live.push(h);
                 }
-            } else if now.saturating_sub(self.last_scan_ms) >= RESCAN_MIN_MS && self.rescan(now) {
-                for h in missing {
-                    if !self.kinds.contains_key(&h) && self.misses.len() < MAX_CATALOG_MISSES {
-                        self.misses.insert(h);
-                    }
+            }
+        } else {
+            not_in_live = unseen;
+        }
+        if !not_in_live.is_empty() {
+            let found: Vec<(u32, Option<u32>)> = {
+                let npc = self.npc();
+                not_in_live.into_iter().map(|h| (h, npc.find(h).map(|p| p.kind))).collect()
+            };
+            for (h, kind) in found {
+                if let Some(k) = kind {
+                    self.insert_kind(h, k);
+                } else if live_hdr.is_some() && self.misses.len() < MAX_CATALOG_MISSES {
+                    self.misses.insert(h);
                 }
             }
         }
@@ -978,27 +938,22 @@ impl Catalog {
 
     /// How many pieces are classified.
     pub fn len(&self) -> usize {
-        self.kinds.len()
+        self.added_order.len()
     }
 
-    /// Every classified piece and its kind.
-    pub fn entries(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.kinds.iter().map(|(&h, &k)| (h, k))
+    /// Newly classified `(hash, kind)` pairs since cursor `since` (strictly O(delta)).
+    pub fn entries_since(&self, since: usize) -> &[(u32, u32)] {
+        self.added_order.get(since..).unwrap_or(&[])
     }
 
-    /// Whether `hash` carries GTA VI's sports / track garment property.
-    pub fn is_sports(&self, hash: u32) -> bool {
-        self.sports_pieces.contains(&hash)
-    }
-
-    /// Every classified sports / track piece hash.
-    pub fn sports_entries(&self) -> impl Iterator<Item = u32> + '_ {
-        self.sports_pieces.iter().copied()
+    /// Newly classified sports / track piece hashes since cursor `since` (strictly O(delta)).
+    pub fn sports_since(&self, since: usize) -> &[u32] {
+        self.sports_order.get(since..).unwrap_or(&[])
     }
 
     /// Number of classified sports / track piece hashes.
     pub fn sports_len(&self) -> usize {
-        self.sports_pieces.len()
+        self.sports_order.len()
     }
 
     /// Whether the game marks `kind` as body/skin (never clothing); `None` if unknown.
@@ -1017,13 +972,17 @@ impl Catalog {
 
     #[cfg(test)]
     pub fn with_kinds_and_sports(kinds: &[(u32, u32)], sports: &[u32]) -> Self {
-        Self {
-            kinds: kinds.iter().copied().collect(),
-            sports_pieces: sports.iter().copied().collect(),
-            scanned: true,
+        let mut c = Self {
             npc: Some(NpcCache::default()),
             ..Self::default()
+        };
+        for &(h, k) in kinds {
+            c.insert_kind(h, k);
         }
+        for &h in sports {
+            c.insert_sports(h);
+        }
+        c
     }
 }
 
@@ -1056,13 +1015,10 @@ fn sets_supported() -> bool {
     [SET_LIST_OF, SET_KEY_OF, SET_REQUEST].iter().all(|(rva, want)| code_is(*rva, want))
 }
 
-fn sets_start(s: NpcSource) -> Option<u16> {
-    if !sets_supported() {
-        return None;
-    }
+fn sets_start_unchecked(s: NpcSource) -> Option<u16> {
     let id = engine::lookup_model(s.model.hash())?.id;
     let mut key = SetKey::default();
-    // SAFETY: first bytes verified; fills 12-byte key in stack buffer.
+    // SAFETY: first bytes verified via `Core::is_sets_supported`; fills 12-byte key in stack buffer.
     let key_fn: extern "C" fn(*mut SetKey, u32, u32) -> usize = unsafe { core::mem::transmute(game_addr(SET_KEY_OF.0)) };
     key_fn(&mut key, id, s.set);
     if key.0[0] == 0 {
@@ -1137,12 +1093,22 @@ fn allow_supported() -> bool {
         .all(|(rva, want)| code_is(*rva, want))
 }
 
-fn allow_item(i: Item) {
-    // SAFETY: first bytes of all five functions were verified; runs in VIper hook under OUTFIT_LOCK.
+fn allow_items_batched(items: &[Item]) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    // SAFETY: first bytes of all five functions were verified once via `Core::allow_supported`.
+    // Check `has_style` lock-free first, then acquire `OUTFIT_LOCK` AT MOST ONCE for the whole
+    // batch so we never contend with GTA VI's clothing worker thread 40+ times in a loop.
     unsafe {
         let has_style: extern "C" fn(u32, u32, u32) -> bool = core::mem::transmute(game_addr(HAS_STYLE.0));
-        if !has_style(0, i.hash, i.variant) {
-            return;
+        let styled: Vec<Item> = items
+            .iter()
+            .copied()
+            .filter(|i| has_style(0, i.hash, i.variant))
+            .collect();
+        if styled.is_empty() {
+            return 0;
         }
         let needs: extern "C" fn(u32, u32, u32) -> usize = core::mem::transmute(game_addr(NEEDS.0));
         let allow: extern "C" fn(u64) = core::mem::transmute(game_addr(ALLOW.0));
@@ -1150,16 +1116,19 @@ fn allow_item(i: Item) {
         let leave: extern "C" fn(usize) = core::mem::transmute(game_addr(LEAVE.0));
         let lock = game_addr(cmd::OUTFIT_LOCK);
         enter(lock);
-        let tag = needs(i.hash, i.variant, 0);
-        let id = if tag == 0 {
-            0
-        } else {
-            (tag as *const u8).add(NEEDED_ID).cast::<u64>().read_unaligned()
-        };
-        if id != 0 {
-            allow(id);
+        for i in &styled {
+            let tag = needs(i.hash, i.variant, 0);
+            let id = if tag == 0 {
+                0
+            } else {
+                (tag as *const u8).add(NEEDED_ID).cast::<u64>().read_unaligned()
+            };
+            if id != 0 {
+                allow(id);
+            }
         }
         leave(lock);
+        styled.len()
     }
 }
 
@@ -1171,16 +1140,14 @@ fn outfit_request_id(o: Outfit) -> [u64; 2] {
     [r.0[0], r.0[1] & 0xFFFF_FFFF]
 }
 
-fn outfit_is_loaded(o: Outfit) -> bool {
-    let id = outfit_request_id(o);
+fn outfit_request_is_loaded(id: [u64; 2]) -> bool {
     let mut a = Args::new();
     a.u64(id[0]).u64(id[1]);
     // SAFETY: (12-byte request id in two slots) -> bool.
     unsafe { raw::call(&cmd::OUTFIT_REQUEST_IS_LOADED, &a, 1) }.bool()
 }
 
-fn apply_outfit_request(o: Outfit, ped: ScriptHandle) -> bool {
-    let id = outfit_request_id(o);
+fn apply_outfit_request_id(id: [u64; 2], ped: ScriptHandle) -> bool {
     let mut a = Args::new();
     a.handle(ped).u64(id[0]).u64(id[1]).bool(false);
     // SAFETY: (Handle ped, 12-byte request id in two slots, bool) -> bool.
@@ -1212,14 +1179,25 @@ pub struct Core {
     apply_gen: u64,
     /// The last apply that finished (any part); lets a watcher take the result as its new baseline.
     pub done_gen: u64,
-    /// `(hash, variant)` pairs already passed through `allow_item` this session so repeated
-    /// Home/Outside/Workout swaps skip redundant `OUTFIT_LOCK` acquisitions.
+    /// `(hash, variant)` pairs already passed through `allow_item` (or already observed live on a
+    /// ped) this session so repeated swaps skip redundant `OUTFIT_LOCK` acquisitions.
     allowed_items: BTreeSet<(u32, u32)>,
+    /// Cached byte-signature checks for `allow_supported()` and `sets_supported()` (checked once).
+    allow_ok: Option<bool>,
+    sets_ok: Option<bool>,
 }
 
 impl Core {
     pub fn applying(&self) -> bool {
         self.applying
+    }
+
+    fn is_allow_supported(&mut self) -> bool {
+        *self.allow_ok.get_or_insert_with(allow_supported)
+    }
+
+    fn is_sets_supported(&mut self) -> bool {
+        *self.sets_ok.get_or_insert_with(sets_supported)
     }
 
     /// Returns `true` the first time `(item.hash, item.variant)` is seen this session.
@@ -1232,6 +1210,14 @@ impl Core {
             self.allowed_items.insert(key);
         }
         true
+    }
+
+    /// Marks items already worn live on a ped as allowed (they are already permitted by the game,
+    /// so subsequent restores/swaps never contend on `OUTFIT_LOCK` for them).
+    pub fn mark_worn_allowed(&mut self, items: &[Item]) {
+        for &item in items {
+            let _ = self.mark_allowed(item);
+        }
     }
 
     /// Makes sure `items` are classified (see [`Catalog::know`]).
@@ -1247,31 +1233,48 @@ impl Core {
         }
     }
 
-    /// Requests the NPC sets `items` need; returns the requests still loading and the NPC pieces.
+    /// Requests the NPC sets `items` need; skips any item already present in `PIECES_GLOBAL` so
+    /// protagonist/wardrobe clothing NEVER triggers a 916 KB `NPC_CACHE` parse or spurious
+    /// `SET_REQUEST` disk streaming stalls.
     fn hold_sets_for(&mut self, items: &[Item]) -> (Vec<u16>, Vec<u32>) {
+        let mut m = SafeMem::default();
+        let missing_hashes: Vec<u32> = if let Some(hdr) = read_pieces_header(&mut m) {
+            items
+                .iter()
+                .map(|i| i.hash)
+                .filter(|&h| probe_piece_record(&mut m, hdr, h).is_none())
+                .collect()
+        } else {
+            items.iter().map(|i| i.hash).collect()
+        };
+        if missing_hashes.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
         let mut sources: BTreeMap<usize, NpcSource> = BTreeMap::new();
         let mut npc_hashes = Vec::new();
         let cache = self.catalog.npc();
-        for item in items {
-            if let Some((idx, src)) = cache.source_of(item.hash) {
+        for hash in missing_hashes {
+            if let Some((idx, src)) = cache.source_of(hash) {
                 sources.insert(idx, src);
-                npc_hashes.push(item.hash);
+                npc_hashes.push(hash);
             }
         }
         let mut wait = Vec::new();
-        for (idx, src) in sources {
-            let word = match self.held_sets.entry(idx) {
-                alloc::collections::btree_map::Entry::Occupied(e) => *e.get(),
-                alloc::collections::btree_map::Entry::Vacant(e) => match sets_start(src) {
-                    Some(word) => *e.insert(word),
-                    None => {
-                        viper::log!("outfit-tools: failed to request NPC set {idx} ({:08X})", src.set);
-                        continue;
-                    }
-                },
-            };
-            if !sets_ready(word) {
-                wait.push(word);
+        if !sources.is_empty() && self.is_sets_supported() {
+            for (idx, src) in sources {
+                let word = match self.held_sets.entry(idx) {
+                    alloc::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                    alloc::collections::btree_map::Entry::Vacant(e) => match sets_start_unchecked(src) {
+                        Some(word) => *e.insert(word),
+                        None => {
+                            viper::log!("outfit-tools: failed to request NPC set {idx} ({:08X})", src.set);
+                            continue;
+                        }
+                    },
+                };
+                if !sets_ready(word) {
+                    wait.push(word);
+                }
             }
         }
         npc_hashes.sort_unstable();
@@ -1279,8 +1282,11 @@ impl Core {
         (wait, npc_hashes)
     }
 
-    /// Releases the NPC sets no kept outfit needs.
+    /// Releases the NPC sets no kept outfit needs. Zero-cost when no NPC sets are held.
     pub fn release_unused_sets(&mut self) {
+        if self.held_sets.is_empty() {
+            return;
+        }
         let mut keep: BTreeSet<usize> = BTreeSet::new();
         let cache = self.catalog.npc();
         for items in self.keep.values() {
@@ -1383,12 +1389,12 @@ fn stream(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, ped: Option<ScriptHa
             return Err(e);
         }
     };
-    if allow_supported() {
+    {
         let mut c = core.borrow_mut();
-        for &item in &items {
-            if c.mark_allowed(item) {
-                allow_item(item);
-            }
+        if c.is_allow_supported() {
+            let unseen: Vec<Item> = items.iter().copied().filter(|&item| c.mark_allowed(item)).collect();
+            drop(c);
+            let _ = allow_items_batched(&unseen);
         }
     }
     let outfit = match Outfit::new(g) {
@@ -1413,11 +1419,14 @@ fn stream(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, ped: Option<ScriptHa
         finish(g, core, gen, done, Err(err));
         return Err(err);
     }
+    // Cache the 12-byte streaming request ID once so polling `OUTFIT_REQUEST_IS_LOADED` each frame
+    // never re-acquires `OUTFIT_LOCK` via `OUTFIT_REQUEST_ID`.
+    let req_id = outfit_request_id(outfit);
 
     let core_done = Rc::clone(core);
     g.when(
         APPLY_TIMEOUT_MS,
-        move |_| outfit_is_loaded(outfit),
+        move |_| outfit_request_is_loaded(req_id),
         move |g, loaded| {
             if core_done.borrow().apply_gen != gen {
                 outfit.release(g);
@@ -1428,7 +1437,7 @@ fn stream(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, ped: Option<ScriptHa
                 finish(g, &core_done, gen, done, Err(Error::Refused("the outfit didn't stream in in time")));
                 return Ok(());
             }
-            let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request(outfit, ped_handle);
+            let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request_id(req_id, ped_handle);
             // Keep the outfit handle alive briefly while the game finishes dressing the ped.
             let core_free = Rc::clone(&core_done);
             g.after(FREE_MS, move |g| {
@@ -1491,7 +1500,6 @@ mod tests {
         // (Catalog::npc() would log, which needs the game; give it the index directly.)
         let npc = NpcCache::parse(viper_npc_index::NPC_CACHE);
         let mut c = Catalog {
-            scanned: true,
             npc,
             ..Catalog::default()
         };
@@ -1499,6 +1507,8 @@ mod tests {
         assert_eq!(c.kind(piece.hash), None);
         c.know([piece.hash], 0);
         assert_eq!(c.kind(piece.hash), Some(piece.kind));
+        assert_eq!(c.entries_since(0), &[(piece.hash, piece.kind)]);
+        assert!(c.entries_since(1).is_empty());
     }
 
     #[test]
@@ -1516,6 +1526,42 @@ mod tests {
         assert!(!core.mark_allowed(shirt), "subsequent threshold swap skips redundant allow_item");
         assert!(core.mark_allowed(shirt_alt), "different variant still gets allowed once");
         assert!(!core.mark_allowed(shirt_alt));
+
+        // Pre-marking live worn items prevents redundant OUTFIT_LOCK work on first apply.
+        let pants = Item {
+            hash: 0x3001,
+            variant: 7,
+        };
+        core.mark_worn_allowed(&[pants]);
+        assert!(!core.mark_allowed(pants), "live worn item is already allowed");
+    }
+
+    #[test]
+    fn catalog_delta_cursors_and_release_unused_sets_empty_fastpath() {
+        let mut core = Core::default();
+        // Empty held_sets must NOT parse the 916 KB NPC_CACHE on release_unused_sets().
+        assert!(core.catalog.npc.is_none());
+        core.release_unused_sets();
+        assert!(
+            core.catalog.npc.is_none(),
+            "release_unused_sets must be a zero-cost no-op when held_sets is empty"
+        );
+
+        // Append-only delta cursors return strictly newly added items in O(delta).
+        let mut cat = Catalog::with_kinds_and_sports(&[(0x1001, 0x1D4C_528A)], &[0x1001]);
+        assert_eq!(cat.len(), 1);
+        assert_eq!(cat.entries_since(0), &[(0x1001, 0x1D4C_528A)]);
+        assert_eq!(cat.sports_since(0), &[0x1001]);
+        assert!(cat.entries_since(1).is_empty());
+        assert!(cat.sports_since(1).is_empty());
+
+        cat.insert_kind(0x2002, 0xB717_4333);
+        cat.insert_kind(0x1001, 0x1D4C_528A); // duplicate must not append again
+        cat.insert_sports(0x2002);
+        cat.insert_sports(0x1001); // duplicate must not append again
+        assert_eq!(cat.len(), 2);
+        assert_eq!(cat.entries_since(1), &[(0x2002, 0xB717_4333)]);
+        assert_eq!(cat.sports_since(1), &[0x2002]);
     }
 
     #[test]

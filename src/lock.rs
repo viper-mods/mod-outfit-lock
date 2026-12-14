@@ -136,9 +136,9 @@ const DEFAULT_GYM_RADIUS: f32 = 25.0;
 const GYM_EXIT_MARGIN: f32 = 6.0;
 const MAX_GYMS: usize = 10;
 const GYM_STAFF_SCAN_MS: u64 = 4_000;
-/// Delay before flushing automatic threshold lock updates to `store.txt` (keeps swap frames
-/// free of serialization churn).
-const DEFERRED_SAVE_MS: u64 = 1_500;
+/// Delay before flushing automatic/preset lock updates to `store.txt` (keeps swap frames
+/// completely free of synchronous `FlushFileBuffers` / `MoveFileExW(WRITE_THROUGH)` stalls).
+const DEFERRED_SAVE_MS: u64 = 2_500;
 /// Ticks inside a gym zone before entering Workout (~0.8 s at 400 ms watcher tick).
 const WORKOUT_ZONE_ENTER_TICKS: u8 = 2;
 /// Consecutive ticks with no workout signal before restoring the previous outfit (~2.4 s).
@@ -810,13 +810,6 @@ fn merge_clothing_only(cur_items: &[Item], target_items: &[Item], piece_slots: &
 /// What the player last wore for each live-kept kind (body/genital hair, piercings), seen while
 /// Outfit Lock watched the ped. An empty list means the player took that kind off on purpose.
 type KeptMemory = BTreeMap<u32, Vec<Item>>;
-
-/// The items of `items` whose kind is live-kept, sorted.
-fn kept_part(items: &[Item], kept_kinds: &BTreeMap<u32, u32>) -> Vec<Item> {
-    let mut out: Vec<Item> = items.iter().copied().filter(|i| kept_kinds.contains_key(&i.hash)).collect();
-    out.sort_unstable_by_key(|i| (i.hash, i.variant));
-    out
-}
 
 /// Builds the outfit to put on from `target` (a snapshot, preset or merge), but with every
 /// live-kept kind (body/genital hair, genital shape, piercings/earrings) taken from the ped as it
@@ -1711,19 +1704,18 @@ impl LockState {
         }
         let need_kinds = c.catalog.len() != self.classified;
         let fresh: Vec<(u32, u32)> = if need_kinds {
+            let slice = c.catalog.entries_since(self.classified).to_vec();
             self.classified = c.catalog.len();
-            c.catalog
-                .entries()
-                .filter(|(h, _)| !self.piece_slots.contains_key(h) && !self.known_non_clothing.contains(h))
-                .collect()
+            slice
         } else {
             Vec::new()
         };
         let fresh_sports: Vec<u32> = {
             let count = c.catalog.sports_len();
             if count != self.sports_synced {
+                let slice = c.catalog.sports_since(self.sports_synced).to_vec();
                 self.sports_synced = count;
-                c.catalog.sports_entries().filter(|h| !self.sports_pieces.contains(h)).collect()
+                slice
             } else {
                 Vec::new()
             }
@@ -2737,12 +2729,9 @@ fn equip_preset_items_with_live(
         let mut st = state.borrow_mut();
         plan_preset_equip(&mut st, model, cur_items, preset_items)
     };
-    if announce {
-        state.borrow_mut().set_locked_items(g, model, target.clone());
-    } else {
-        // Automatic threshold transition: defer store serialization off the swap frame.
-        set_locked_items_deferred(g, state, model, target.clone());
-    }
+    // Always defer store serialization off the swap frame so `FlushFileBuffers` / `MoveFileExW`
+    // never fires during clothing streaming or preset application.
+    set_locked_items_deferred(g, state, model, target.clone());
     if !changed {
         if announce {
             let _ = g.notify(&TR.f("lock.restored", &[("what", &reason_text(reason))]));
@@ -2757,7 +2746,13 @@ fn equip_preset_items_with_live(
 ///   or active workout `AnimScene`s (`shared::active_anim_scene_hashes()`).
 /// - Signal C: player is inside a detected public gym interior (auto-identified via gym staff NPCs)
 ///   or a player-marked gym interior / outdoor workout spot.
-fn collect_workout_signals(g: &Game<'_>, state: &Rc<RefCell<LockState>>, who: Character, me: &Ped<'_>) -> WorkoutSignals {
+fn collect_workout_signals(
+    g: &Game<'_>,
+    state: &Rc<RefCell<LockState>>,
+    who: Character,
+    me: &Ped<'_>,
+    active_scenes: &[u32],
+) -> WorkoutSignals {
     let pos = me.position().ok();
     let mut activity = me.is_wearing(CHARACTER_PLAYER_OUTFIT_WORKOUT).unwrap_or(false);
     if !activity {
@@ -2765,12 +2760,9 @@ fn collect_workout_signals(g: &Game<'_>, state: &Rc<RefCell<LockState>>, who: Ch
         let mut st = state.borrow_mut();
         activity = st.any_workout_hash(scripts.into_iter().map(|s| s.name_hash()));
     }
-    if !activity {
-        let scenes = shared::active_anim_scene_hashes();
-        if !scenes.is_empty() {
-            let mut st = state.borrow_mut();
-            activity = st.any_workout_hash(scenes);
-        }
+    if !activity && !active_scenes.is_empty() {
+        let mut st = state.borrow_mut();
+        activity = st.any_workout_hash(active_scenes.iter().copied());
     }
 
     let interior_id = me.entity().interior().ok().flatten();
@@ -2836,7 +2828,7 @@ fn collect_workout_signals(g: &Game<'_>, state: &Rc<RefCell<LockState>>, who: Ch
 /// One watcher tick for Outfit Lock, on the player's current outfit (`cur_items`, sorted). The
 /// caller checked that the lock is watching, nothing is being applied, and (with "Allow Cutscene
 /// Outfits") no cutscene plays. Returns whether it started dressing the player.
-pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[Item]) -> bool {
+pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[Item], active_scenes: &[u32]) -> bool {
     let state = &app.lock;
     let (full_lock, has_slot_locks, locked_model, allow_special, auto_home) = {
         let st = state.borrow();
@@ -2880,7 +2872,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         (st.auto_workout && has_preset) || st.has_workout_session(who)
     };
     if should_eval_workout {
-        let signals = collect_workout_signals(g, state, who, me);
+        let signals = collect_workout_signals(g, state, who, me, active_scenes);
         let action = state.borrow_mut().evaluate_workout(who, model, cur_items, signals);
         match action {
             WorkoutAction::EquipWorkout { items, trigger } => {
@@ -2930,7 +2922,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
     } else if state.borrow().auto_workout_watching() {
         // Active player has no Workout preset, but the companion protagonist does: still detect
         // public gym interiors so the companion auto-switches when visiting a gym together.
-        let _ = collect_workout_signals(g, state, who, me);
+        let _ = collect_workout_signals(g, state, who, me, active_scenes);
     }
 
     // Auto-switch Home <-> Outside preset (respecting HomeSwitchMode and Home Exit Buffer).
@@ -3042,9 +3034,10 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
             None
         } else if let Some(reason) = drifted {
             Some((target, reason))
-        } else if kept_part(&target, &st.kept_kinds) != kept_part(cur_items, &st.kept_kinds) {
-            Some((target, "hair & piercings"))
         } else {
+            // No locked slot or locked clothing drifted (e.g. player changed an unlocked garment
+            // in Wardrobe or Appearance Menu that natively hides a piercing or body hair): do NOT
+            // fight the intentional clothing change with a redundant full-outfit re-apply.
             None
         }
     };
@@ -3168,8 +3161,9 @@ impl LockState {
             self.player_quick_gear_grace_until = [0; 3];
             return;
         }
+        let prev_mask: u8 = self.player_last_quick_gear.keys().copied().fold(0u8, |acc, bit| acc | bit);
         let live_mask: u8 = live.keys().copied().fold(0u8, |acc, bit| acc | bit);
-        let removed_mask = self.player_equipped_quick_gear & !live_mask;
+        let removed_mask = (self.player_equipped_quick_gear | prev_mask) & !live_mask;
         for (idx, group) in [QuickGearGroup::Hat, QuickGearGroup::Glasses, QuickGearGroup::Mask]
             .into_iter()
             .enumerate()
@@ -3580,37 +3574,14 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model) -> bool {
         target.len(),
         cur.len()
     );
-    let want = target.clone();
     let res = shared::apply_to(
         g,
         &app.core,
         Some(handle),
         target,
-        alloc::boxed::Box::new(move |g, res| {
-            match res {
-                Ok(accepted) => {
-                    // Read back what the ped wears a moment later, for the log.
-                    g.after(800, move |g| {
-                        if let Some(p) = g.ped_from_handle(handle) {
-                            if let Ok(o) = Outfit::of(g, &p) {
-                                let now_items = sorted_items(g, o);
-                                o.release(g);
-                                let missing = want.iter().filter(|i| !now_items.contains(i)).count();
-                                viper::log!(
-                                    "outfit-lock: {} dressed: {} of {} target items worn ({} accepted, {} worn: {})",
-                                    other_who.name(),
-                                    want.len() - missing,
-                                    want.len(),
-                                    accepted.len(),
-                                    now_items.len(),
-                                    encode_items(&now_items)
-                                );
-                            }
-                        }
-                        Ok(())
-                    });
-                }
-                Err(e) => viper::log!("outfit-lock: dressing {} failed: {e:?}", other_who.name()),
+        alloc::boxed::Box::new(move |_g, res| {
+            if let Err(e) = res {
+                viper::log!("outfit-lock: dressing {} failed: {e:?}", other_who.name());
             }
         }),
     );
@@ -6869,5 +6840,43 @@ mod tests {
         st.keep_anchor_accessory = false;
         let (planned_off, _) = plan_preset_equip(&mut st, LEAD_WOMAN, &cur_dressed, bare_preset.clone());
         assert_eq!(planned_off, bare_preset);
+    }
+
+    #[test]
+    fn pre_worn_quick_gear_unequip_arms_companion_grace_window() {
+        let mut core = Core::default();
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (0x4101, 0x9925_C067), // hat
+            (0x4102, 0xD49A_5421), // shades
+            (0x4103, 0x7505_EF42), // mask
+            (0x4104, 0xB717_4333), // tshirt
+        ]);
+        let mut st = LockState::new(Rc::new(RefCell::new(core)));
+        let hat = item(0x4101, 1);
+        let shades = item(0x4102, 1);
+        let mask = item(0x4103, 1);
+        let shirt = item(0x4104, 1);
+        let mut initial = vec![hat, shades, mask, shirt];
+        initial.sort_unstable_by_key(|i| (i.hash, i.variant));
+        st.refresh_piece_slots_for(&initial);
+
+        // Initial observation on save load / startup: player is ALREADY wearing hat + shades + mask.
+        st.core.borrow_mut().now = 10_000;
+        st.observe_player_quick_gear(LEAD_MAN, &initial, 10_000);
+        assert_eq!(st.active_player_quick_gear_mask(), 0);
+
+        // Player takes off the pre-worn hat & shades: companion grace window MUST arm immediately!
+        let mut unequipped = vec![mask, shirt];
+        unequipped.sort_unstable_by_key(|i| (i.hash, i.variant));
+        st.core.borrow_mut().now = 10_400;
+        st.observe_player_quick_gear(LEAD_MAN, &unequipped, 10_400);
+        let mask_now = st.active_player_quick_gear_mask();
+        assert_ne!(mask_now & (QuickGearGroup::Hat as u8), 0, "pre-worn hat unequip must arm grace");
+        assert_ne!(mask_now & (QuickGearGroup::Glasses as u8), 0, "pre-worn shades unequip must arm grace");
+        assert_eq!(mask_now & (QuickGearGroup::Mask as u8), 0, "still-worn pre-existing mask not falsely flagged");
+
+        // After QUICK_GEAR_UNEQUIP_GRACE_MS elapses, grace cleanly expires.
+        st.core.borrow_mut().now = 10_400 + QUICK_GEAR_UNEQUIP_GRACE_MS;
+        assert_eq!(st.active_player_quick_gear_mask(), 0);
     }
 }

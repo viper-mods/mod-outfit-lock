@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.17
+
+- **Fixed: remaining 1–2 second hitch/freeze when changing clothing (measured & eliminated in live GTA VI).**
+  - **Eliminated spurious NPC-set disk streaming stalls & synchronous 916 KB `NPC_CACHE` parses on normal clothing swaps**: `Core::hold_sets_for` now probes `PIECES_GLOBAL` in O(1) first and skips items already loaded in the live catalog (previously, any protagonist/wardrobe item that also appeared in `NPC_CACHE` parsed the 916 KB NPC index and fired a `SET_REQUEST` NPC model+set stream, stalling swaps by 1,000+ ms!). `Core::release_unused_sets` now returns immediately in 0 ns when no NPC sets are held, and `Catalog::know` probes `PIECES_GLOBAL` before touching `NPC_CACHE`.
+  - **Eliminated 40 ms startup & 10 ms per-piece 20,000-entry catalog scans**: `Catalog` now resolves worn/preset/locked pieces on demand via O(1) SwissTable probes into `PIECES_GLOBAL` (no eager 19,829-piece table scan at startup) and exposes append-only delta cursors (`entries_since`, `sports_since`), dropping `+1` newly streamed garment classification in both `Outfit Lock` and `Outfit Layers` from ~9.6 ms down to `< 0.1 ms`.
+  - **Eliminated `OUTFIT_LOCK` contention storms during outfit swaps**: cached `allow_supported()` / `sets_supported()` once per session, pre-marked already-worn items as allowed, batched `allow_items` into a single `OUTFIT_LOCK` acquisition (after lock-free `has_style` filtering), and cached the 12-byte streaming request ID inside `stream()` so per-frame `OUTFIT_REQUEST_IS_LOADED` polls never re-acquire `OUTFIT_LOCK`.
+  - **Eliminated spurious `"hair & piercings"` re-applies on unlocked clothing changes**: when a player changes an unlocked garment in Wardrobe or Appearance Menu (`Slot Locks` / `Clothing Only`) that natively hides a piercing or body hair, Outfit Lock no longer triggers a redundant full-outfit re-apply (while still restoring body hair and piercings whenever a locked outfit/slot actually drifts).
+  - **Completed companion headwear unequip grace coverage & reduced steady-state overhead**: unequipping pre-worn hats, glasses, or masks now also arms the 2.5 s companion grace window (`QUICK_GEAR_UNEQUIP_GRACE_MS`), `watch_tick` shares a single `anim_scenes()` poll with workout detection, deferred store flushes (`DEFERRED_SAVE_MS = 2.5 s`) cover both manual and automatic preset equips, and removed the post-dress 800 ms diagnostic `Outfit::of` read on the companion protagonist.
+
 ## v0.5.16
 
 - **New: `Keep Anchor Accessory (Anti-Outfit-Reset)` toggle in `F7 > Outfit Lock` (default ON, persisted in `store.txt` and `settings.toml`).**
