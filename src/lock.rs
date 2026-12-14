@@ -34,12 +34,13 @@ const ROW_SLOT_BASE: usize = 3; // rows 3..=9 are individual slots
 const ROW_PRESETS_SUBMENU: usize = 10;
 const ROW_ALLOW_SPECIAL: usize = 11;
 const ROW_ALLOW_CUTSCENE: usize = 12;
-const ROW_OTHER_LEAD: usize = 13;
-const ROW_CLEAR_HEAT: usize = 14;
-const ROW_RESNAPSHOT: usize = 15;
-const ROW_RESTORE_NOW: usize = 16;
-const ROW_NOTIFY: usize = 17;
-const ROW_CLEAR: usize = 18;
+const ROW_KEEP_ANCHOR: usize = 13;
+const ROW_OTHER_LEAD: usize = 14;
+const ROW_CLEAR_HEAT: usize = 15;
+const ROW_RESNAPSHOT: usize = 16;
+const ROW_RESTORE_NOW: usize = 17;
+const ROW_NOTIFY: usize = 18;
+const ROW_CLEAR: usize = 19;
 
 // Presets submenu rows
 const PROW_SAVE_HOME: usize = 0;
@@ -98,6 +99,8 @@ const OTHER_FIGHT_RESTORES: usize = 3;
 const OTHER_FIGHT_WINDOW_MS: u64 = 60_000;
 const OTHER_BACKOFF_MS: u64 = 180_000;
 const KEY_CLEAR_HEAT_ON_SWAP: &str = "outfit_lock.clear_heat_on_swap";
+const KEY_KEEP_ANCHOR: &str = "outfit_lock.keep_anchor_accessory";
+const SETTING_KEEP_ANCHOR: &str = "keep_anchor_accessory";
 
 // Auto-Switch Workout constants (all hashes verified directly against GTA VI's live memory).
 const KEY_AUTO_WORKOUT: &str = "outfit_lock.auto_workout";
@@ -546,6 +549,36 @@ const fn is_live_kept_kind(kind: u32) -> bool {
 /// Kinds that identify which character a saved outfit was made on (head, upper and lower body).
 const fn is_identity_kind(kind: u32) -> bool {
     matches!(kind, 0x378A_D10C | 0x3817_131D | 0x4492_5BFD)
+}
+
+/// Priority for picking 1 tiny unobtrusive anchor accessory to keep on a ped when an outfit has
+/// 0 clothing items (preventing GTA VI from forcing a default outfit switch to jeans + tank top).
+/// Lower values are preferred; `0..=5` are tiny jewelry/piercing pieces eligible for cross-outfit
+/// memory, `6` are small accessories kept only if already live, and `None` excludes bulky gear
+/// (backpacks, towels, goggles, masks, holsters) and normal clothing.
+const fn anchor_priority_for_kind(kind: u32) -> Option<u8> {
+    if is_piercing_kind(kind) {
+        return Some(5);
+    }
+    match kind {
+        0x7939_AA29 => Some(0), // rings
+        0xC612_EE21 => Some(1), // anklets
+        0xE42F_A6F7 | 0x192E_2C0B => Some(2), // bracelets / braceletleft
+        0x7FE8_4E9E => Some(3), // watches
+        0x284F_1925 => Some(4), // necklaces
+        0xEABE_0032 // gloves
+        | 0x30A1_9102 // bodychains
+        | 0x2BBA_24D3 // beltbuckles
+        | 0xF833_735A // pins
+        | 0xF964_BFB7 // tags
+        | 0x3F7F_3587 // badges
+        | 0x5374_A87E // patches
+        | 0x5FC2_9285 // neckwear
+        | 0xD49A_5421 // shades
+        | 0xAA76_2282 // specs
+        => Some(6),
+        _ => None,
+    }
 }
 
 /// Quick-equip headwear / eyewear / mask groups that GTA VI's duo/companion AI mirrors onto the
@@ -1076,6 +1109,10 @@ pub struct LockState {
     notify_on_restore: bool,
     allow_special_events: bool,
     allow_cutscenes: bool,
+    /// When ON (default), ensures Outfit Lock never applies a 0-clothing outfit without at least 1
+    /// tiny anchor accessory (ring, anklet, bracelet, watch, necklace, or piercing) so GTA VI does
+    /// not force a default outfit switch (blue jeans + black tank top).
+    keep_anchor_accessory: bool,
     clear_heat_on_swap: bool,
     last_heat_clear_ms: Option<u64>,
     auto_home_outside: bool,
@@ -1130,6 +1167,12 @@ pub struct LockState {
     sports_pieces: BTreeSet<u32>,
     /// Piece -> quick-equip group (hat / glasses / mask) for companion gear sync preservation.
     quick_gear_pieces: BTreeMap<u32, QuickGearGroup>,
+    /// Piece -> anchor priority (`0..=6`) for tiny unobtrusive accessories (anti-outfit-reset).
+    anchor_pieces: BTreeMap<u32, u8>,
+    /// Piercing / earring pieces (`is_piercing_kind`), which also satisfy GTA VI's non-empty check.
+    piercing_pieces: BTreeSet<u32>,
+    /// Smallest tiny jewelry/piercing accessory (`priority <= 5`) last observed on each model.
+    last_anchor_by_model: BTreeMap<u64, Item>,
     /// Protagonist model last observed by `observe_player_quick_gear`.
     player_quick_gear_model: Option<Model>,
     /// Active player's previous quick-equip items per `QuickGearGroup` bit.
@@ -1291,6 +1334,7 @@ impl LockState {
             notify_on_restore: true,
             allow_special_events: true,
             allow_cutscenes: true,
+            keep_anchor_accessory: true,
             clear_heat_on_swap: false,
             last_heat_clear_ms: None,
             auto_home_outside: false,
@@ -1323,6 +1367,9 @@ impl LockState {
             bra_pieces: BTreeSet::new(),
             sports_pieces: BTreeSet::new(),
             quick_gear_pieces: BTreeMap::new(),
+            anchor_pieces: BTreeMap::new(),
+            piercing_pieces: BTreeSet::new(),
+            last_anchor_by_model: BTreeMap::new(),
             player_quick_gear_model: None,
             player_last_quick_gear: BTreeMap::new(),
             player_equipped_quick_gear: 0,
@@ -1427,6 +1474,7 @@ impl LockState {
         s.set_bool("outfit_lock.notify", self.notify_on_restore);
         s.set_bool("outfit_lock.allow_special", self.allow_special_events);
         s.set_bool("outfit_lock.allow_cutscene", self.allow_cutscenes);
+        s.set_bool(KEY_KEEP_ANCHOR, self.keep_anchor_accessory);
         s.set_bool(KEY_CLEAR_HEAT_ON_SWAP, self.clear_heat_on_swap);
         s.set_bool("outfit_lock.auto_home_outside", self.auto_home_outside);
         s.set_bool(KEY_HOME_EXIT_BUFFER, self.home_exit_buffer);
@@ -1496,6 +1544,7 @@ impl LockState {
         let _ = cfg.set(SETTING_HOME_SWITCH_MODE, self.home_switch_mode.key());
         let _ = cfg.set(SETTING_AUTO_WORKOUT, self.auto_workout);
         let _ = cfg.set(SETTING_WORKOUT_MODE, self.workout_mode.key());
+        let _ = cfg.set(SETTING_KEEP_ANCHOR, self.keep_anchor_accessory);
         let _ = cfg.save();
     }
 
@@ -1504,6 +1553,7 @@ impl LockState {
         self.notify_on_restore = s.get_bool("outfit_lock.notify").unwrap_or(true);
         self.allow_special_events = s.get_bool("outfit_lock.allow_special").unwrap_or(true);
         self.allow_cutscenes = s.get_bool("outfit_lock.allow_cutscene").unwrap_or(true);
+        self.keep_anchor_accessory = s.get_bool(KEY_KEEP_ANCHOR).unwrap_or(true);
         self.clear_heat_on_swap = s.get_bool(KEY_CLEAR_HEAT_ON_SWAP).unwrap_or(false);
         self.auto_home_outside = s.get_bool("outfit_lock.auto_home_outside").unwrap_or(false);
         self.home_exit_buffer = s.get_bool(KEY_HOME_EXIT_BUFFER).unwrap_or(true);
@@ -1587,13 +1637,17 @@ impl LockState {
         if let Some(mode) = cfg.get(SETTING_WORKOUT_MODE).and_then(|raw| WorkoutMode::from_key(&raw)) {
             self.workout_mode = mode;
         }
+        if let Some(v) = cfg.get_bool(SETTING_KEEP_ANCHOR) {
+            self.keep_anchor_accessory = v;
+        }
         let locked = self.locked_items.clone();
         self.refresh_piece_slots_for(&locked);
         viper::log!(
-            "outfit-lock: restored saved state ({} locked items, full={}, clothing_only={}, clear_heat={}, mask=0x{:02x}, auto_home={}, home_mode={}, exit_buf={}, auto_workout={}, workout_mode={}, gyms={}, homes=[{}])",
+            "outfit-lock: restored saved state ({} locked items, full={}, clothing_only={}, keep_anchor={}, clear_heat={}, mask=0x{:02x}, auto_home={}, home_mode={}, exit_buf={}, auto_workout={}, workout_mode={}, gyms={}, homes=[{}])",
             self.locked_items.len(),
             self.full_lock,
             self.clothing_only,
+            self.keep_anchor_accessory,
             self.clear_heat_on_swap,
             mask,
             self.auto_home_outside,
@@ -1616,6 +1670,12 @@ impl LockState {
         }
         if is_live_kept_kind(kind) {
             self.kept_kinds.insert(hash, kind);
+        }
+        if is_piercing_kind(kind) {
+            self.piercing_pieces.insert(hash);
+        }
+        if let Some(prio) = anchor_priority_for_kind(kind) {
+            self.anchor_pieces.insert(hash, prio);
         }
         if is_identity_kind(kind) {
             self.identity_pieces.insert(hash);
@@ -1910,8 +1970,8 @@ impl LockState {
         added_sports_bottom && removed_shirt && !has_any_shirt
     }
 
-    /// Merges a target preset or restore outfit onto `cur_items` respecting Clothing Only and
-    /// live-kept body/genital hair & piercings.
+    /// Merges a target preset or restore outfit onto `cur_items` respecting Clothing Only,
+    /// live-kept body/genital hair & piercings, and the anti-outfit-reset anchor accessory guard.
     fn merge_workout_target(&self, model: Model, cur_items: &[Item], target_items: &[Item]) -> Vec<Item> {
         let memory = self.kept.memory_for(model);
         let base = if self.clothing_only_active() {
@@ -1919,7 +1979,79 @@ impl LockState {
         } else {
             target_items.to_vec()
         };
-        keep_live_kinds(cur_items, &base, &self.kept_kinds, &memory)
+        let mut merged = keep_live_kinds(cur_items, &base, &self.kept_kinds, &memory);
+        self.ensure_anchor_accessory(model, cur_items, &mut merged);
+        merged
+    }
+
+    /// True if `items` contains at least 1 wearable clothing or piercing/earring piece that
+    /// prevents GTA VI's 0-clothing default-outfit fallback (body/hair/skin/genitals do not count).
+    fn has_anti_reset_item(&self, items: &[Item]) -> bool {
+        items
+            .iter()
+            .any(|i| is_clothing_item(&self.piece_slots, i.hash) || self.piercing_pieces.contains(&i.hash))
+    }
+
+    /// Picks the smallest unobtrusive anchor accessory in `items` whose priority is `<= max_prio`.
+    fn best_anchor_in(&self, items: &[Item], max_prio: u8) -> Option<Item> {
+        items
+            .iter()
+            .copied()
+            .filter_map(|i| self.anchor_pieces.get(&i.hash).copied().filter(|&p| p <= max_prio).map(|p| (p, i)))
+            .min_by_key(|&(p, i)| (p, i.hash, i.variant))
+            .map(|(_, i)| i)
+    }
+
+    /// Remembers the smallest tiny jewelry/piercing accessory (`priority <= 5`) observed on `model`
+    /// so we can restore a tiny unobtrusive anchor if a 0-clothing preset/lock would otherwise
+    /// trigger GTA VI's forced default outfit switch.
+    fn observe_anchor_accessory(&mut self, model: Model, cur_items: &[Item]) {
+        if let Some(best) = self.best_anchor_in(cur_items, 5) {
+            self.last_anchor_by_model.insert(model.hash(), best);
+        }
+    }
+
+    /// Ensures `target` holds at least 1 wearable accessory when `keep_anchor_accessory` is ON and
+    /// `target` would otherwise have 0 clothing/piercing items (preventing GTA VI from forcing a
+    /// default outfit switch to blue jeans + black tank top). Complete no-op whenever `target`
+    /// already wears any clothing item or piercing/earring.
+    fn ensure_anchor_accessory(&self, model: Model, cur_items: &[Item], target: &mut Vec<Item>) {
+        if !self.keep_anchor_accessory || self.piece_slots.is_empty() || self.has_anti_reset_item(target) {
+            return;
+        }
+        let who = Character::of(model);
+        let anchor = self
+            .best_anchor_in(cur_items, 5)
+            .or_else(|| self.last_anchor_by_model.get(&model.hash()).copied())
+            .or_else(|| {
+                let key = who.key();
+                let mut best: Option<(u8, Item)> = None;
+                let mut consider = |slice: &[Item]| {
+                    if let Some(item) = self.best_anchor_in(slice, 5) {
+                        let p = self.anchor_pieces.get(&item.hash).copied().unwrap_or(5);
+                        if best.is_none_or(|(bp, bi)| (p, item.hash, item.variant) < (bp, bi.hash, bi.variant)) {
+                            best = Some((p, item));
+                        }
+                    }
+                };
+                if let Some(set) = self.presets.get(&key) {
+                    for p in set {
+                        consider(p);
+                    }
+                }
+                if let Some(lead) = self.lead_locks.get(&key) {
+                    consider(lead);
+                }
+                best.map(|(_, i)| i)
+            })
+            .or_else(|| self.best_anchor_in(cur_items, 6));
+        if let Some(item) = anchor {
+            if !target.contains(&item) {
+                target.push(item);
+                target.sort_unstable_by_key(|i| (i.hash, i.variant));
+                target.dedup();
+            }
+        }
     }
 
     /// Chooses what outfit to restore when a workout session ends: Home or Outside preset (or the
@@ -2562,15 +2694,17 @@ fn plan_preset_equip(
         } else {
             preset_items
         };
-        let merged = keep_live_kinds(cur_items, &base, &st.kept_kinds, &memory);
+        let mut merged = keep_live_kinds(cur_items, &base, &st.kept_kinds, &memory);
+        st.ensure_anchor_accessory(model, cur_items, &mut merged);
         let changed = merged != cur_items;
         (merged, changed)
     } else {
         // Never force-apply old preset body/genital hair if live items weren't readable.
-        let filtered: Vec<Item> = preset_items
+        let mut filtered: Vec<Item> = preset_items
             .into_iter()
             .filter(|i| !st.kept_kinds.contains_key(&i.hash))
             .collect();
+        st.ensure_anchor_accessory(model, &[], &mut filtered);
         (filtered, true)
     }
 }
@@ -2725,6 +2859,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         st.refresh_piece_slots_for(cur_items);
         let LockState { kept, kept_kinds, .. } = &mut *st;
         kept.observe(model, cur_items, kept_kinds);
+        st.observe_anchor_accessory(model, cur_items);
         if st.cooldown > 0 {
             st.rebase_player_quick_gear(model, cur_items);
             st.cooldown -= 1;
@@ -2901,7 +3036,8 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                 None => (cur_items.to_vec(), None),
             }
         };
-        let target = keep_live_kinds(cur_items, &base, &st.kept_kinds, &memory);
+        let mut target = keep_live_kinds(cur_items, &base, &st.kept_kinds, &memory);
+        st.ensure_anchor_accessory(model, cur_items, &mut target);
         if target == cur_items {
             None
         } else if let Some(reason) = drifted {
@@ -3244,6 +3380,7 @@ impl LockState {
         if !slot_mode {
             self.preserve_companion_quick_gear(cur, &mut target);
         }
+        self.ensure_anchor_accessory(model, cur, &mut target);
         target.sort_unstable_by_key(|i| (i.hash, i.variant));
         target.dedup();
         (target != cur).then_some(target)
@@ -3265,6 +3402,7 @@ impl LockState {
         self.refresh_piece_slots_for(cur);
         let LockState { kept, kept_kinds, .. } = self;
         kept.observe(other_model, cur, kept_kinds);
+        self.observe_anchor_accessory(other_model, cur);
 
         // 1. Dual-protagonist Gym / Workout Auto-Switch (works whenever `auto_workout` is ON and
         //    the other protagonist has a saved Workout preset, even if `other_lead` is OFF!).
@@ -3501,7 +3639,7 @@ pub fn rows(st: &LockState) -> Vec<Row> {
     } else {
         TR.t("lock.full_desc_new_all")
     };
-    let mut rows = Vec::with_capacity(19);
+    let mut rows = Vec::with_capacity(20);
     rows.push(enabled);
     rows.push(Row::toggle(full_label, st.full_lock).description(full_desc));
     rows.push(Row::toggle(TR.t("lock.clothing_only"), st.clothing_only).description(TR.t("lock.clothing_only_desc")));
@@ -3516,6 +3654,7 @@ pub fn rows(st: &LockState) -> Vec<Row> {
     rows.push(Row::submenu(TR.t("lock.presets")).description(TR.t("lock.presets_desc")));
     rows.push(Row::toggle(TR.t("lock.allow_special"), st.allow_special_events).description(TR.t("lock.allow_special_desc")));
     rows.push(Row::toggle(TR.t("lock.allow_cutscene"), st.allow_cutscenes).description(TR.t("lock.allow_cutscene_desc")));
+    rows.push(Row::toggle(TR.t("lock.keep_anchor"), st.keep_anchor_accessory).description(TR.t("lock.keep_anchor_desc")));
     rows.push(Row::toggle(TR.t("lock.other_lead"), st.other_lead).description(TR.t("lock.other_lead_desc")));
     rows.push(Row::toggle(TR.t("lock.clear_heat"), st.clear_heat_on_swap).description(TR.t("lock.clear_heat_desc")));
     rows.push(Row::action(TR.t("lock.resnapshot")).description(TR.t("lock.resnapshot_desc")));
@@ -3838,6 +3977,24 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             } else {
                 "lock.allow_cutscene_off"
             }));
+        }
+        Event::Toggled {
+            page: MAIN,
+            row: ROW_KEEP_ANCHOR,
+            on,
+        } => {
+            {
+                let mut st = app.lock.borrow_mut();
+                st.keep_anchor_accessory = on;
+                st.save(g);
+                st.save_auto_settings(g);
+            }
+            let _ = g.notify(&TR.t(if on {
+                "lock.keep_anchor_on"
+            } else {
+                "lock.keep_anchor_off"
+            }));
+            refresh(g, app, menu);
         }
         Event::Toggled {
             page: MAIN,
@@ -4274,7 +4431,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                         let memory = model.map(|m| st.kept.memory_for(m)).unwrap_or_default();
                         let changed = diff_clothing_only(&cur_items, &locked_items, &st.piece_slots).is_some();
                         let merged = merge_clothing_only(&cur_items, &locked_items, &st.piece_slots).0;
-                        (keep_live_kinds(&cur_items, &merged, &st.kept_kinds, &memory), changed)
+                        let mut merged = keep_live_kinds(&cur_items, &merged, &st.kept_kinds, &memory);
+                        if let Some(m) = model {
+                            st.ensure_anchor_accessory(m, &cur_items, &mut merged);
+                        }
+                        (merged, changed)
                     };
                     apply_items(g, app, merged, true, changed, "clothing")?;
                 } else {
@@ -4282,7 +4443,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                         let mut st = app.lock.borrow_mut();
                         st.refresh_piece_slots_for(&cur_items);
                         let memory = model.map(|m| st.kept.memory_for(m)).unwrap_or_default();
-                        keep_live_kinds(&cur_items, &locked_items, &st.kept_kinds, &memory)
+                        let mut target = keep_live_kinds(&cur_items, &locked_items, &st.kept_kinds, &memory);
+                        if let Some(m) = model {
+                            st.ensure_anchor_accessory(m, &cur_items, &mut target);
+                        }
+                        target
                     } else {
                         locked_items
                     };
@@ -6608,5 +6773,101 @@ mod tests {
         jason_preset_with_cap.sort_unstable_by_key(|i| (i.hash, i.variant));
         st.rebase_player_quick_gear(LEAD_MAN, &jason_preset_with_cap);
         assert_eq!(st.player_equipped_quick_gear, 0);
+    }
+
+    #[test]
+    fn keep_anchor_accessory_prevents_zero_clothing_reset_and_persists() {
+        let mut core = Core::default();
+        let body_skin = item(0x9001, 0);
+        let genital_hair = item(0x9002, 0);
+        let hair = item(0x8001, 0);
+        let ring = item(0x6001, 0);
+        let necklace = item(0x6002, 0);
+        let earring = item(0x6003, 0);
+        let backpack = item(0x6004, 0);
+        let shirt = item(0x2001, 0);
+        let jeans = item(0x3001, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (body_skin.hash, 0x0000_0001),    // body (non-clothing)
+            (genital_hair.hash, 0x8C8F_5410), // genitalhair (body hair, non-clothing)
+            (hair.hash, 0x864B_03AE),         // hair (non-clothing)
+            (ring.hash, 0x7939_AA29),         // rings (prio 0 — tiniest anchor)
+            (necklace.hash, 0x284F_1925),     // necklaces (prio 4)
+            (earring.hash, 0xCC22_98F7),      // piercinginvearlobes (prio 5)
+            (backpack.hash, 0xA0D2_7180),     // backpacks (bulky — never picked as anchor)
+            (shirt.hash, 0xB717_4333),        // tshirts
+            (jeans.hash, 0x1D4C_528A),        // pants
+        ]);
+        let mut st = LockState::new(Rc::new(RefCell::new(core)));
+        assert!(st.keep_anchor_accessory, "Keep Anchor Accessory defaults to ON");
+
+        // Persistence round-trip (false -> true).
+        let mut store = MemStore::default();
+        st.keep_anchor_accessory = false;
+        st.save_to(&mut store);
+        assert_eq!(store.get_bool(KEY_KEEP_ANCHOR), Some(false));
+        let mut reloaded = test_state();
+        reloaded.load_from(&store);
+        assert!(!reloaded.keep_anchor_accessory);
+        st.keep_anchor_accessory = true;
+        st.save_to(&mut store);
+        reloaded.load_from(&store);
+        assert!(reloaded.keep_anchor_accessory);
+
+        let all = [body_skin, genital_hair, hair, ring, necklace, earring, backpack, shirt, jeans];
+        st.refresh_piece_slots_for(&all);
+
+        // 1. Outfit already wearing clothing OR a piercing/earring -> complete NO-OP.
+        let mut clothed = vec![body_skin, hair, shirt, jeans];
+        clothed.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut target_clothed = clothed.clone();
+        st.ensure_anchor_accessory(LEAD_WOMAN, &clothed, &mut target_clothed);
+        assert_eq!(target_clothed, clothed);
+
+        let mut bare_with_earring = vec![body_skin, genital_hair, hair, earring];
+        bare_with_earring.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut target_earring = bare_with_earring.clone();
+        st.ensure_anchor_accessory(LEAD_WOMAN, &bare_with_earring, &mut target_earring);
+        assert_eq!(target_earring, bare_with_earring);
+
+        // 2. Equipping a 0-clothing bare Home preset while currently wearing shirt + jeans + ring + necklace:
+        //    spares ONLY the tiniest accessory (ring, prio 0) so GTA VI won't force default jeans+tank!
+        let mut bare_preset = vec![body_skin, genital_hair, hair];
+        bare_preset.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut cur_dressed = vec![body_skin, genital_hair, hair, ring, necklace, backpack, shirt, jeans];
+        cur_dressed.sort_unstable_by_key(|i| (i.hash, i.variant));
+        st.observe_anchor_accessory(LEAD_WOMAN, &cur_dressed);
+        let (planned, changed) = plan_preset_equip(&mut st, LEAD_WOMAN, &cur_dressed, bare_preset.clone());
+        assert!(changed);
+        let mut expected_bare_anchored = vec![body_skin, genital_hair, hair, ring];
+        expected_bare_anchored.sort_unstable_by_key(|i| (i.hash, i.variant));
+        assert_eq!(planned, expected_bare_anchored, "must spare ring (not shirt/jeans/backpack)");
+
+        // 3. When already wearing the anchored bare outfit, re-planning or steady-state lock is a NO-OP (zero loop!).
+        let (planned_again, changed_again) = plan_preset_equip(&mut st, LEAD_WOMAN, &expected_bare_anchored, bare_preset.clone());
+        assert_eq!(planned_again, expected_bare_anchored);
+        assert!(!changed_again);
+
+        // 4. If GTA VI forces default jeans + shirt (stripping the ring) onto a locked 0-clothing companion,
+        //    other_lead_target restores bare + remembered ring (NOT jeans/shirt!).
+        st.full_lock = true;
+        st.other_lead = true;
+        st.lead_locks.insert(Character::Lucia.key(), bare_preset.clone());
+        let mut forced_default = vec![body_skin, genital_hair, hair, shirt, jeans];
+        forced_default.sort_unstable_by_key(|i| (i.hash, i.variant));
+        assert_eq!(
+            st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &forced_default, None, None, false),
+            Some((expected_bare_anchored.clone(), "locked outfit", false))
+        );
+        // Once restored to bare + ring, subsequent companion ticks are NO-OPs!
+        assert_eq!(
+            st.evaluate_other_lead(Character::Lucia, LEAD_WOMAN, &expected_bare_anchored, None, None, false),
+            None
+        );
+
+        // 5. Turning Keep Anchor Accessory OFF allows pure 0-clothing outfits cleanly.
+        st.keep_anchor_accessory = false;
+        let (planned_off, _) = plan_preset_equip(&mut st, LEAD_WOMAN, &cur_dressed, bare_preset.clone());
+        assert_eq!(planned_off, bare_preset);
     }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.16
+
+- **New: `Keep Anchor Accessory (Anti-Outfit-Reset)` toggle in `F7 > Outfit Lock` (default ON, persisted in `store.txt` and `settings.toml`).**
+  - Matches `NPC Slot Unequip`'s anti-fallback guard inside **Outfit Lock** (presets, Home/Outside/Workout auto-switch, Full Lock restores, Restore Locked Outfit Now, and companion protagonist): whenever an outfit or preset would leave **0 wearable clothing/piercing items** (e.g., a bare Home preset with only body/skin/hair/genitals), Outfit Lock keeps 1 tiny unobtrusive accessory (preferring a live ring, anklet, bracelet, watch, necklace, or piercing, else the smallest tiny accessory previously seen on that character or in their saved presets) so GTA VI does not force a default outfit switch (blue jeans + black tank top).
+  - Complete no-op whenever the outfit already wears any clothing item or piercing/earring, and never fights Appearance Menu or loops against itself.
+
 ## v0.5.15
 
 - **Fixed: main-thread hitch / freeze when unequipping headwear, masks, or glasses (and when new AnimScenes / newly streamed pieces appear).**
