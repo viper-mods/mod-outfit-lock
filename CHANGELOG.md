@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.20
+
+- **Fixed: interaction-wheel hat, glasses, and mask equips on Jason blocked by the `v0.5.19` forced-swap guard.**
+  - Upgraded the frame-0 `Ped_ApplyOutfitRequest` (`0x02778520`) interceptor (`guard_should_block` / `detour_ped_apply`) to be **slot-aware and fail-open**: it now classifies newly added items via lock-free O(1) `PIECES_GLOBAL` probes (`CoreShirt`, `CorePants`, `CoreShoes`, `QuickGear`, `Other`), fast-paths layered/partial applies (`mode != 0`), falls back to `CONT_ITEM_COUNT`/`CONT_ITEMS` (`+0x8C`/`+0x90`) when `CONT_LIVE_ITEM_COUNT` (`+0x18C`) is empty, and never blocks unreadable/non-custom wheel requests or non-clothing multi-hash swaps (Jason's hair-tuck + beard/stubble/mustache/body-hair morphs). Still blocks genuine multi-slot forced default-outfit swaps (`>= 2` core clothing slots added simultaneously) and forced Workout/disallowed special swaps at frame 0.
+- **Fixed: remaining hitching when manually adding/removing hats, masks, or glasses while wearing your Outside outfit.**
+  - Added `Catalog::know_live` / `refresh_live_piece_slots_for` so live ped observations (`watch_tick` / `tick_other`) probe `PIECES_GLOBAL` in O(1) only and **never** trigger a synchronous 916 KB `NPC_CACHE` parse on the main game thread.
+  - Added per-preset `prewarmed_preset_keys` tracking so toggling hats, glasses, or masks (and any resulting hair-tuck hash swap) no longer invalidates or re-streams already pre-warmed `Home` / `Workout` `PreparedOutfit` handles in the background.
+  - Extended `preserve_companion_quick_gear` to also preserve the companion protagonist's live `Slot::Hair` (hair-tuck / beard-trim) when mirroring a hat or mask, preventing redundant companion ped rebuilds.
+
 ## v0.5.19
 
 - **Fixed: zero-frame default-outfit flash & remaining hitch on automatic outfit swaps and hat/glasses/mask toggles.**
