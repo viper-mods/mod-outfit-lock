@@ -930,8 +930,44 @@ impl Catalog {
         }
     }
 
+    /// Fast-path for live ped observations (`watch_tick` / `tick_other`): probes `PIECES_GLOBAL`
+    /// in O(1) ONLY and NEVER parses the 916 KB `NPC_CACHE` synchronously on the game thread.
+    /// Live protagonist wardrobe items (hats, glasses, masks, hair-tucks, clothes) are already in
+    /// `PIECES_GLOBAL`; unindexed/internal hashes are memoized in `misses` so they never re-probe.
+    pub fn know_live(&mut self, hashes: impl IntoIterator<Item = u32>, _now: u64) {
+        let mut unseen: Vec<u32> = Vec::new();
+        for h in hashes {
+            if self.kinds.contains_key(&h) || self.misses.contains(&h) || unseen.contains(&h) {
+                continue;
+            }
+            unseen.push(h);
+        }
+        if unseen.is_empty() {
+            return;
+        }
+        let mut m = SafeMem::default();
+        let Some(hdr) = read_pieces_header(&mut m) else {
+            return;
+        };
+        for h in unseen {
+            if let Some(rec) = probe_piece_record(&mut m, hdr, h) {
+                let kind = resolve_kind_direct(&mut m, hdr, rec);
+                self.insert_kind(h, kind);
+                if resolve_is_sports_direct(&mut m, hdr, rec) {
+                    self.insert_sports(h);
+                }
+            } else if self.misses.len() < MAX_CATALOG_MISSES {
+                self.misses.insert(h);
+            }
+        }
+    }
+
     pub fn know_items(&mut self, items: &[Item], now: u64) {
         self.know(items.iter().map(|i| i.hash), now);
+    }
+
+    pub fn know_live_items(&mut self, items: &[Item], now: u64) {
+        self.know_live(items.iter().map(|i| i.hash), now);
     }
 
     /// The kind of a known piece (0: it has none); `None` if the piece is unknown.
@@ -1200,36 +1236,118 @@ static INTERCEPTED_PLAYER_WORKOUT: AtomicBool = AtomicBool::new(false);
 static INTERCEPTED_COMPANION_WORKOUT: AtomicBool = AtomicBool::new(false);
 static GUARD_BLOCKED_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
+/// Coarse slot category resolved lock-free inside `detour_ped_apply` so the frame-0 forced-swap
+/// guard tells genuine multi-slot default-outfit swaps (Shirt + Pants + Shoes) apart from Jason's
+/// or Lucia's interaction-wheel hat/glasses/mask equips (even when hair, beard, stubble, mustache,
+/// or body-hair morphs swap 3+ hashes simultaneously).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardItemKind {
+    CoreShirt,
+    CorePants,
+    CoreShoes,
+    QuickGear,
+    Other,
+}
+
+/// Maps a GTA VI piece `kind` hash to its [`GuardItemKind`] (matches `lock::slot_for_kind` and
+/// `lock::quick_gear_group_for_kind`). Pure `const fn` — zero locks, zero allocations.
+pub const fn guard_classify_kind(kind: u32) -> GuardItemKind {
+    match kind {
+        // Core Shirts / Tops / Jackets / Dresses / Full-body outfits
+        0xB717_4333 // tshirts
+        | 0xC2F6_269A // tshirt
+        | 0x3F50_F104 // tanktops
+        | 0x1B3E_549C // shirts
+        | 0x690F_FEE0 // sweatshirts
+        | 0x70D4_BE6A // hoodies
+        | 0x96B7_9275 // bodice
+        | 0xB82D_0DBA // jackets
+        | 0xAC64_1C9A // gilets
+        | 0x485E_E834 // vests
+        | 0xE06D_30CE // coats
+        | 0xD26C_92CC // cape
+        | 0x3459_6CE1 // basetops
+        | 0xE067_789F // dress
+        | 0xAC82_AD6B // fullbody
+        | 0x9088_52AF // bodysuit
+        | 0x596D_BAB8 // costume
+        | 0x1FA3_2872 // swimsuit
+        | 0x76F0_E272 // aprons
+        | 0x5AE6_B7F8 // other clothes group 1
+        | 0x8821_AB7C // other clothes group 2
+        | 0x9043_C230 // other clothes group 3
+        | 0xB0BE_5649 // fitted
+        | 0xD3B8_0D0F // specialcase
+        => GuardItemKind::CoreShirt,
+
+        // Core Pants / Bottoms
+        0x1D4C_528A // pants
+        | 0x9173_11A8 // shorts
+        | 0xA0E3_AB7F // skirts
+        | 0x4E34_7DC1 // basebottoms
+        => GuardItemKind::CorePants,
+
+        // Core Shoes / Footwear
+        0xD7C6_BADD // shoes
+        | 0x777E_C6EF // boots
+        => GuardItemKind::CoreShoes,
+
+        // Interaction-wheel Quick Gear (hats, bandanas, shades, specs, masks, wraps)
+        0x9925_C067 // hats
+        | 0xB8F8_D0AE // bandanas
+        | 0xF987_293B // hatpresets
+        | 0xD49A_5421 // shades
+        | 0xAA76_2282 // specs
+        | 0xD8A1_F180 // glassesposition
+        | 0x7505_EF42 // masks
+        | 0xBF71_8B3A // wraps
+        => GuardItemKind::QuickGear,
+
+        _ => GuardItemKind::Other,
+    }
+}
+
 /// Pure decision function for the `Ped_ApplyOutfitRequest` forced-swap interceptor (unit-tested).
 /// Returns `(block, is_forced_workout)`:
 /// - Never blocks when `flags == 0` or `suppress_ui` (cutscene, Appearance Menu, Wardrobe/Shop).
-/// - Never blocks allowed Swimwear, Sleepwear/Robes, Shower (`<= 2` items), or Towel swaps.
-/// - Always allows 1–2 piece quick-gear / single-item Wardrobe deltas (`added <= 2 && removed <= 2`)
-///   so adding or removing hats, glasses, masks, or hair-tuck NEVER hitches or gets fought!
-/// - Blocks forced preset refs (`flag != 2`) and sudden multi-slot forced default-outfit swaps
-///   (`added >= 3 || (added >= 2 && removed >= 2)`) at frame 0 (ZERO frames of default outfit flash!).
+/// - Never blocks allowed Swimwear, Sleepwear/Robes, Shower (`<= 2` items), or Towel swaps; blocks
+///   them when their individual allow toggle is OFF under strict/home guard.
+/// - Never blocks partial/layered applies (`mode != 0`) or unreadable containers (`incoming == None`,
+///   fail-open so non-custom interaction-wheel hat/glasses/mask requests are never swallowed!).
+/// - Always allows interaction-wheel hat/glasses/mask equips and hair/beard/facial-hair/body-hair
+///   swaps (regardless of how many non-clothing hashes swap simultaneously on Jason or Lucia!).
+/// - Blocks forced Workout presets (`0x5A9A_00A4`) and sudden multi-slot forced core-clothing
+///   replacements (`>= 2` distinct core clothing slots among Shirt/Pants/Shoes added in one call,
+///   e.g. Apartment 202 doorway default outfit) at frame 0.
 pub fn guard_should_block(
     flags: u8,
     suppress_ui: bool,
     allow_mask: u8,
     req_w0: u32,
-    req_flag: u8,
+    mode: u8,
     cur_hashes: &[u32],
-    incoming_hashes: Option<&[u32]>,
+    incoming: Option<&[(u32, GuardItemKind)]>,
 ) -> (bool, bool) {
     if flags == 0 || suppress_ui {
         return (false, false);
     }
+    let strict_or_home = (flags & (GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD)) != 0;
+
     // 1. Check verified GTA VI preset outfit hashes in `req_id[0]`.
-    if req_w0 == GUARD_SWIMWEAR_OUTFIT_HASH && (allow_mask & GUARD_ALLOW_SWIM) != 0 {
-        return (false, false);
+    if req_w0 == GUARD_SWIMWEAR_OUTFIT_HASH {
+        if (allow_mask & GUARD_ALLOW_SWIM) != 0 {
+            return (false, false);
+        }
+        return (strict_or_home, false);
     }
     if matches!(
         req_w0,
         GUARD_SLEEPWEAR_01_HASH | GUARD_SLEEPWEAR_02_HASH | GUARD_ROBES_001_HASH
-    ) && (allow_mask & GUARD_ALLOW_SLEEP) != 0
-    {
-        return (false, false);
+    ) {
+        if (allow_mask & GUARD_ALLOW_SLEEP) != 0 {
+            return (false, false);
+        }
+        return (strict_or_home, false);
     }
     if req_w0 == GUARD_WORKOUT_OUTFIT_HASH {
         if (flags & GUARD_FLAG_WORKOUT_WATCH) != 0 {
@@ -1238,52 +1356,58 @@ pub fn guard_should_block(
         return ((flags & GUARD_FLAG_STRICT) != 0, false);
     }
 
-    // 2. Inspect incoming container items when available.
-    if let Some(inc) = incoming_hashes {
-        if inc.is_empty() {
-            // Unreadable/empty custom container: only block non-custom preset refs.
-            return (req_flag != 2 && (flags & (GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD)) != 0, false);
-        }
-        // Allowed Shower strip (`<= 2` items) or Shower Towel.
-        if inc.len() <= 2 && (allow_mask & GUARD_ALLOW_SHOWER) != 0 {
+    // 2. Partial/layered applies (`mode != 0`) are accessory/piece overlays, never forced full-outfit swaps.
+    if mode != 0 {
+        return (false, false);
+    }
+
+    // 3. Inspect incoming container items when available; fail-open when unreadable/empty so
+    //    non-custom interaction-wheel accessory requests are NEVER silently swallowed.
+    let Some(inc) = incoming.filter(|s| !s.is_empty()) else {
+        return (false, false);
+    };
+
+    // Allowed Shower strip (`<= 2` items).
+    if inc.len() <= 2 && (allow_mask & GUARD_ALLOW_SHOWER) != 0 {
+        return (false, false);
+    }
+    // Shower Towel: allow if `Allow Towel` is ON, block if OFF under strict/home guard.
+    if inc
+        .iter()
+        .any(|&(h, _)| matches!(h, GUARD_TOWEL_MR1_HASH | GUARD_TOWEL_FR1_HASH))
+    {
+        if (allow_mask & GUARD_ALLOW_TOWEL) != 0 {
             return (false, false);
         }
-        if (allow_mask & GUARD_ALLOW_TOWEL) != 0
-            && inc.iter().any(|&h| matches!(h, GUARD_TOWEL_MR1_HASH | GUARD_TOWEL_FR1_HASH))
-        {
-            return (false, false);
+        return (strict_or_home, false);
+    }
+
+    if cur_hashes.is_empty() || !strict_or_home {
+        return (false, false);
+    }
+
+    // Count newly added core clothing slots (Shirt / Pants / Shoes). Interaction-wheel hats,
+    // glasses, masks, and Jason's hair/beard/stubble/mustache/body-hair swaps add 0 core clothing
+    // slots and ALWAYS pass through untouched!
+    let mut added_core_slots = 0u8;
+    for &(h, kind) in inc {
+        if h == 0 || cur_hashes.contains(&h) {
+            continue;
         }
-        if !cur_hashes.is_empty() {
-            let mut added = 0usize;
-            for &h in inc {
-                if h != 0 && !cur_hashes.contains(&h) {
-                    added += 1;
-                }
-            }
-            let mut removed = 0usize;
-            for &h in cur_hashes {
-                if h != 0 && !inc.contains(&h) {
-                    removed += 1;
-                }
-            }
-            // Quick-gear (hat/glasses/mask + optional hair-tuck) or 1-piece Wardrobe edit:
-            // ALWAYS pass through cleanly with zero hitch!
-            if added <= 2 && removed <= 2 {
-                return (false, false);
-            }
-            // Sudden multi-slot forced replacement (e.g. Apartment 202 doorway forced default
-            // outfit adding graphic tee + camo shorts + socks + sneakers, or naked fallback):
-            // BLOCK at frame 0 when Full Lock, Home zone, or Workout session is active!
-            let multi_slot_forced = added >= 3 || (added >= 2 && removed >= 2);
-            if multi_slot_forced && (flags & (GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD)) != 0 {
-                return (true, false);
-            }
-            return (false, false);
+        match kind {
+            GuardItemKind::CoreShirt => added_core_slots |= 1 << 0,
+            GuardItemKind::CorePants => added_core_slots |= 1 << 1,
+            GuardItemKind::CoreShoes => added_core_slots |= 1 << 2,
+            GuardItemKind::QuickGear | GuardItemKind::Other => {}
         }
     }
 
-    // Fallback when container wasn't readable: block non-custom preset refs under strict/home guard.
-    (req_flag != 2 && (flags & (GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD)) != 0, false)
+    // Genuine forced default replacement (e.g. Apartment 202 doorway adding graphic tee + camo
+    // shorts + sneakers simultaneously): >= 2 distinct core clothing slots added in one call.
+    if added_core_slots.count_ones() >= 2 {
+        return (true, false);
+    }
+    (false, false)
 }
 
 /// Updates the lock-free guard state for the `Ped_ApplyOutfitRequest` detour (called on `watch_tick`).
@@ -1446,9 +1570,14 @@ extern "C" fn detour_ped_apply(
     }
 
     // SAFETY: `req_id` is a valid non-null pointer to GTA VI's 12-byte outfit request ID.
-    let (w0, w2) = unsafe { (*req_id, *req_id.add(2)) };
-    let req_flag = (w2 & 0x0E) as u8;
+    let w0 = unsafe { *req_id };
     let allow_mask = GUARD_ALLOW_MASK.load(Ordering::Relaxed);
+
+    // Zero-overhead fast-path for layered/partial applies (`mode != 0`, e.g. wheel accessories):
+    // skip `OUTFIT_CONTAINER_FIND` and `SafeMem` completely unless it's the Workout preset.
+    if mode != 0 && w0 != GUARD_WORKOUT_OUTFIT_HASH {
+        return orig(ped, req_id, mode, p4, p5, p6, p7, p8);
+    }
 
     let mut cur_buf = [0u32; GUARD_MAX_CUR_HASHES];
     let cur_n = if is_player {
@@ -1456,9 +1585,11 @@ extern "C" fn detour_ped_apply(
     } else {
         0
     };
+    let cur_slice = &cur_buf[..cur_n];
 
-    // Safely read incoming container items (`OutfitContainer_Find` -> `+0x18C` count, `+0x190` 24-byte entries).
-    let mut inc_buf = [0u32; 128];
+    // Safely read incoming container items: prefer `+0x18C`/`+0x190` live-item array (24-byte
+    // stride), falling back to `+0x8C`/`+0x90` (`ItemDef*` array, hash at `+0x50`) when empty.
+    let mut inc_buf = [(0u32, GuardItemKind::Other); 128];
     let mut inc_len: Option<usize> = None;
     // SAFETY: `OUTFIT_CONTAINER_FIND` is a verified layout symbol taking `*const [u32; 3]`.
     let find_fn: extern "C" fn(*const u32) -> usize =
@@ -1475,7 +1606,7 @@ extern "C" fn detour_ped_apply(
                 let mut ok_all = true;
                 for (i, dst) in inc_buf.iter_mut().take(n).enumerate() {
                     if let Some(h) = m.get::<u32>(arr + i * CONT_LIVE_ITEM_STRIDE) {
-                        *dst = h;
+                        dst.0 = h;
                     } else {
                         ok_all = false;
                         break;
@@ -1486,6 +1617,54 @@ extern "C" fn detour_ped_apply(
                 }
             }
         }
+        if inc_len.is_none() {
+            if let (Some(cnt), Some(arr)) = (
+                m.get::<u32>(cont + cmd::ped_outfit::CONT_ITEM_COUNT),
+                m.get::<usize>(cont + cmd::ped_outfit::CONT_ITEMS),
+            ) {
+                let n = (cnt as usize).min(inc_buf.len());
+                if n > 0 && arr != 0 {
+                    let mut ok_all = true;
+                    for (i, dst) in inc_buf.iter_mut().take(n).enumerate() {
+                        if let Some(item_ptr) = m.get::<usize>(arr + i * core::mem::size_of::<usize>()) {
+                            if item_ptr != 0 {
+                                if let Some(h) = m.get::<u32>(item_ptr + cmd::ped_outfit::ITEM_DEF_HASH) {
+                                    dst.0 = h;
+                                    continue;
+                                }
+                            }
+                        }
+                        ok_all = false;
+                        break;
+                    }
+                    if ok_all {
+                        inc_len = Some(n);
+                    }
+                }
+            }
+        }
+        // Only probe `PIECES_GLOBAL` for newly added items when >= 2 new hashes appear (0–1 new
+        // items can never be a 2-core-clothing-slot forced swap; zero extra VirtualQuery overhead!).
+        if let Some(n) = inc_len {
+            let added_count = inc_buf[..n]
+                .iter()
+                .filter(|&&(h, _)| h != 0 && !cur_slice.contains(&h))
+                .count();
+            if added_count >= 2 {
+                if let Some(hdr) = read_pieces_header(&mut m) {
+                    for slot in &mut inc_buf[..n] {
+                        let h = slot.0;
+                        if h == 0 || cur_slice.contains(&h) {
+                            continue;
+                        }
+                        if let Some(rec) = probe_piece_record(&mut m, hdr, h) {
+                            let kind = resolve_kind_direct(&mut m, hdr, rec);
+                            slot.1 = guard_classify_kind(kind);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let (block, forced_workout) = guard_should_block(
@@ -1493,8 +1672,8 @@ extern "C" fn detour_ped_apply(
         false,
         allow_mask,
         w0,
-        req_flag,
-        &cur_buf[..cur_n],
+        mode,
+        cur_slice,
         inc_len.map(|n| &inc_buf[..n]),
     );
     if block {
@@ -1592,6 +1771,10 @@ impl Core {
         self.prepared.iter().any(|p| p.items == items)
     }
 
+    pub fn prepared_len(&self) -> usize {
+        self.prepared.len()
+    }
+
     fn touch_prepared(&mut self, items: &[Item]) -> bool {
         if let Some(p) = self.prepared.iter_mut().find(|p| p.items == items) {
             self.prep_seq = self.prep_seq.wrapping_add(1);
@@ -1682,6 +1865,12 @@ impl Core {
     pub fn know_items(&mut self, items: &[Item]) {
         let now = self.now;
         self.catalog.know_items(items, now);
+    }
+
+    /// Live-ped fast path: probes `PIECES_GLOBAL` only without ever parsing `NPC_CACHE`.
+    pub fn know_live_items(&mut self, items: &[Item]) {
+        let now = self.now;
+        self.catalog.know_live_items(items, now);
     }
 
     /// The outfit a part wants kept dressable: NPC sets its pieces need stay loaded.
@@ -2283,63 +2472,152 @@ mod tests {
         let base_cur = [0x1001, 0x1002, 0x1003, 0x1004, 0x6001]; // bare + necklace Home preset
         let allow_all = GUARD_ALLOW_SHOWER | GUARD_ALLOW_TOWEL | GUARD_ALLOW_SWIM | GUARD_ALLOW_SLEEP;
 
-        // 1. Apartment 202 doorway forced default outfit (+4 clothing pieces: shirt, pants, socks, shoes)
+        // 1. Apartment 202 doorway forced default outfit (+3 core clothing slots: shirt, pants, shoes)
         //    while inside Home cylinder (`GUARD_FLAG_HOME_THRESHOLD`, even with Full Lock OFF!):
         //    MUST BLOCK AT FRAME 0!
-        let forced_default = [0x1001, 0x1002, 0x1003, 0x1004, 0x6001, 0x2001, 0x3001, 0x4001, 0x5001];
+        let forced_default = [
+            (0x1001, GuardItemKind::Other),
+            (0x1002, GuardItemKind::Other),
+            (0x1003, GuardItemKind::Other),
+            (0x1004, GuardItemKind::Other),
+            (0x6001, GuardItemKind::Other),
+            (0x2001, GuardItemKind::CoreShirt),
+            (0x3001, GuardItemKind::CorePants),
+            (0x4001, GuardItemKind::Other),
+            (0x5001, GuardItemKind::CoreShoes),
+        ];
         assert_eq!(
-            guard_should_block(GUARD_FLAG_HOME_THRESHOLD, false, allow_all, 0xAABBCCDD, 2, &base_cur, Some(&forced_default)),
+            guard_should_block(GUARD_FLAG_HOME_THRESHOLD, false, allow_all, 0xAABBCCDD, 0, &base_cur, Some(&forced_default)),
             (true, false),
             "forced apartment default outfit must be blocked at frame 0"
         );
 
-        // 2. Quick-wheel hat / glasses / mask add (+1 piece) or add + hair-tuck (+2, -1) or remove (-1):
-        //    MUST ALWAYS PASS THROUGH cleanly with zero interference!
-        let add_shades = [0x1001, 0x1002, 0x1003, 0x1004, 0x6001, 0x6002];
-        let add_hat_and_tuck = [0x1001, 0x1002, 0x1003, 0x9999, 0x6001, 0x1111];
-        let remove_shades = [0x1001, 0x1002, 0x1003, 0x1004];
-        for inc in [&add_shades[..], &add_hat_and_tuck[..], &remove_shades[..]] {
+        // 2. Quick-wheel hat / glasses / mask equips on Jason & Lucia — INCLUDING multi-hash hair,
+        //    beard, stubble, mustache, and body-hair swaps, partial/layered `mode != 0`, AND
+        //    unreadable non-custom wheel `req_id`s (`incoming = None`): MUST ALWAYS PASS THROUGH!
+        let jason_cur = [
+            0x1001, // body
+            0x1002, // hair
+            0x1003, // beard
+            0x1004, // stubble
+            0x1005, // mustache
+            0x1006, // body hair
+            0x2001, // shorts
+        ];
+        // Jason equips a mask -> swaps hair-tuck + beard-hide + stubble-hide + adds mask (+4 added, -3 removed!)
+        let jason_wheel_mask = [
+            (0x1001, GuardItemKind::Other),
+            (0x9002, GuardItemKind::Other), // tucked hair
+            (0x9003, GuardItemKind::Other), // trimmed beard
+            (0x9004, GuardItemKind::Other), // trimmed stubble
+            (0x1006, GuardItemKind::Other),
+            (0x2001, GuardItemKind::CorePants),
+            (0x7001, GuardItemKind::QuickGear), // mask
+        ];
+        // Jason equips a hat -> swaps hair-tuck + hair-cap + adds hat (+3 added, -2 removed)
+        let jason_wheel_hat = [
+            (0x1001, GuardItemKind::Other),
+            (0x9002, GuardItemKind::Other),
+            (0x9009, GuardItemKind::Other),
+            (0x1003, GuardItemKind::Other),
+            (0x1004, GuardItemKind::Other),
+            (0x1005, GuardItemKind::Other),
+            (0x1006, GuardItemKind::Other),
+            (0x2001, GuardItemKind::CorePants),
+            (0x7002, GuardItemKind::QuickGear), // hat
+        ];
+        // Jason equips glasses -> adds shades + glassesposition (+2 added)
+        let jason_wheel_glasses = [
+            (0x1001, GuardItemKind::Other),
+            (0x1002, GuardItemKind::Other),
+            (0x1003, GuardItemKind::Other),
+            (0x1004, GuardItemKind::Other),
+            (0x1005, GuardItemKind::Other),
+            (0x1006, GuardItemKind::Other),
+            (0x2001, GuardItemKind::CorePants),
+            (0x7003, GuardItemKind::QuickGear), // shades
+            (0x7004, GuardItemKind::QuickGear), // glassesposition
+        ];
+        for inc in [&jason_wheel_mask[..], &jason_wheel_hat[..], &jason_wheel_glasses[..]] {
             assert_eq!(
                 guard_should_block(
                     GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD,
                     false,
                     allow_all,
                     0x12345678,
-                    2,
-                    &base_cur,
+                    0,
+                    &jason_cur,
                     Some(inc)
                 ),
                 (false, false),
-                "quick-gear / 1-2 item delta must pass through untouched"
+                "Jason wheel hat/glasses/mask with beard/hair morph swaps must pass through untouched"
             );
         }
+        // Unreadable/non-custom wheel request (`incoming = None`) MUST fail-open (never swallow wheel equips)!
+        assert_eq!(
+            guard_should_block(
+                GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD,
+                false,
+                allow_all,
+                0xCAFEBABE,
+                0,
+                &jason_cur,
+                None
+            ),
+            (false, false),
+            "unreadable non-custom request must fail-open so wheel accessories are never blocked"
+        );
+        // Layered/partial apply (`mode != 0`) MUST pass through!
+        assert_eq!(
+            guard_should_block(
+                GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD,
+                false,
+                allow_all,
+                0xAABBCCDD,
+                1,
+                &base_cur,
+                Some(&forced_default)
+            ),
+            (false, false),
+            "layered/partial apply mode != 0 must pass through"
+        );
 
         // 3. Appearance Menu / Wardrobe / Cutscene (`suppress_ui = true`): ALWAYS PASS THROUGH!
         assert_eq!(
-            guard_should_block(GUARD_FLAG_STRICT, true, allow_all, 0xAABBCCDD, 2, &base_cur, Some(&forced_default)),
+            guard_should_block(GUARD_FLAG_STRICT, true, allow_all, 0xAABBCCDD, 0, &base_cur, Some(&forced_default)),
             (false, false)
         );
 
         // 4. Allowed Shower (<= 2 items), Towel, Swimwear, Sleepwear: ALWAYS PASS THROUGH when allowed,
         //    and BLOCKED when the individual toggle is OFF!
-        let shower_strip = [0x1001];
-        let towel_outfit = [0x1001, 0x1002, 0x1003, GUARD_TOWEL_MR1_HASH, 0x2001, 0x3001, 0x4001];
+        let shower_strip = [(0x1001, GuardItemKind::Other)];
+        let towel_outfit = [
+            (0x1001, GuardItemKind::Other),
+            (0x1002, GuardItemKind::Other),
+            (0x1003, GuardItemKind::Other),
+            (GUARD_TOWEL_MR1_HASH, GuardItemKind::Other),
+        ];
         assert_eq!(
-            guard_should_block(GUARD_FLAG_STRICT, false, GUARD_ALLOW_SHOWER, 0x11, 2, &base_cur, Some(&shower_strip)),
+            guard_should_block(GUARD_FLAG_STRICT, false, GUARD_ALLOW_SHOWER, 0x11, 0, &base_cur, Some(&shower_strip)),
             (false, false)
         );
         assert_eq!(
-            guard_should_block(GUARD_FLAG_STRICT, false, GUARD_ALLOW_TOWEL, 0x11, 2, &base_cur, Some(&towel_outfit)),
+            guard_should_block(GUARD_FLAG_STRICT, false, GUARD_ALLOW_TOWEL, 0x11, 0, &base_cur, Some(&towel_outfit)),
             (false, false)
         );
         assert_eq!(
-            guard_should_block(GUARD_FLAG_STRICT, false, 0, 0x11, 2, &base_cur, Some(&towel_outfit)),
+            guard_should_block(GUARD_FLAG_STRICT, false, 0, 0x11, 0, &base_cur, Some(&towel_outfit)),
             (true, false),
             "towel blocked when Allow Towel is OFF"
         );
         assert_eq!(
             guard_should_block(GUARD_FLAG_STRICT, false, GUARD_ALLOW_SWIM, GUARD_SWIMWEAR_OUTFIT_HASH, 0, &base_cur, None),
             (false, false)
+        );
+        assert_eq!(
+            guard_should_block(GUARD_FLAG_STRICT, false, 0, GUARD_SWIMWEAR_OUTFIT_HASH, 0, &base_cur, None),
+            (true, false),
+            "swimwear blocked when Allow Swim is OFF"
         );
         assert_eq!(
             guard_should_block(GUARD_FLAG_STRICT, false, GUARD_ALLOW_SLEEP, GUARD_SLEEPWEAR_01_HASH, 0, &base_cur, None),
@@ -2356,5 +2634,22 @@ mod tests {
             guard_should_block(GUARD_FLAG_WORKOUT_WATCH, false, allow_all, GUARD_WORKOUT_OUTFIT_HASH, 0, &base_cur, None),
             (true, true)
         );
+
+        // 6. Verify `guard_classify_kind` maps core clothing vs quick-gear vs hair/beard accurately.
+        assert_eq!(guard_classify_kind(0xB717_4333), GuardItemKind::CoreShirt);
+        assert_eq!(guard_classify_kind(0x1D4C_528A), GuardItemKind::CorePants);
+        assert_eq!(guard_classify_kind(0xD7C6_BADD), GuardItemKind::CoreShoes);
+        assert_eq!(guard_classify_kind(0x9925_C067), GuardItemKind::QuickGear); // hats
+        assert_eq!(guard_classify_kind(0xD49A_5421), GuardItemKind::QuickGear); // shades
+        assert_eq!(guard_classify_kind(0x7505_EF42), GuardItemKind::QuickGear); // masks
+        assert_eq!(guard_classify_kind(0x44D2_709F), GuardItemKind::Other); // beard
+        assert_eq!(guard_classify_kind(0x864B_03AE), GuardItemKind::Other); // hair
+    }
+
+    #[test]
+    fn catalog_know_live_never_parses_npc_cache_on_missing_piece() {
+        let mut cat = Catalog::default();
+        cat.know_live([0xDEAD_BEEF, 0xCAFE_BABE], 1000);
+        assert!(cat.npc.is_none(), "know_live must never synchronously parse the 916 KB NPC_CACHE");
     }
 }

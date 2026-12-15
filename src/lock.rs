@@ -1260,6 +1260,10 @@ pub struct LockState {
     last_apply_ms: u64,
     /// Last timestamp when background preset pre-warming ran.
     last_prewarm_ms: u64,
+    /// `(character_key, slot_tag)` presets already pre-warmed into `Core::prepared` so adding or
+    /// removing hats, glasses, or masks (and any resulting hair-tuck hash swap) NEVER triggers
+    /// redundant background `Outfit::new` + `engine::outfit_request` streaming churn!
+    prewarmed_preset_keys: BTreeSet<(String, u8)>,
     /// Last live player outfit observed + timestamp when it last changed (debounces pre-warming
     /// so adding/removing hats, glasses, or masks triggers zero background streaming churn).
     last_player_items: Vec<Item>,
@@ -1523,6 +1527,7 @@ impl LockState {
             last_gym_scan_interior: None,
             last_apply_ms: 0,
             last_prewarm_ms: 0,
+            prewarmed_preset_keys: BTreeSet::new(),
             last_player_items: Vec::new(),
             last_outfit_change_ms: 0,
             workout_poll_parity: false,
@@ -1908,6 +1913,17 @@ impl LockState {
     /// the slot maps up to date with the catalog. Fast-paths with zero allocations when every hash
     /// is already classified and the catalog hasn't grown.
     fn refresh_piece_slots_for(&mut self, items: &[Item]) {
+        self.refresh_piece_slots_inner(items, false);
+    }
+
+    /// Live-ped fast path (`watch_tick` / `tick_other`): probes `PIECES_GLOBAL` only without ever
+    /// parsing the 916 KB `NPC_CACHE` synchronously on the game thread when a new hat, glasses,
+    /// mask, or hair-tuck piece appears on the player.
+    fn refresh_live_piece_slots_for(&mut self, items: &[Item]) {
+        self.refresh_piece_slots_inner(items, true);
+    }
+
+    fn refresh_piece_slots_inner(&mut self, items: &[Item], live_only: bool) {
         let all_known = items
             .iter()
             .all(|i| self.piece_slots.contains_key(&i.hash) || self.known_non_clothing.contains(&i.hash));
@@ -1920,7 +1936,11 @@ impl LockState {
         let core = Rc::clone(&self.core);
         let mut c = core.borrow_mut();
         if !all_known {
-            c.know_items(items);
+            if live_only {
+                c.know_live_items(items);
+            } else {
+                c.know_items(items);
+            }
         }
         let need_kinds = c.catalog.len() != self.classified;
         let fresh: Vec<(u32, u32)> = if need_kinds {
@@ -2932,7 +2952,17 @@ impl LockState {
     }
 
     fn set_preset(&mut self, who: Character, kind: PresetKind, items: Vec<Item>) {
-        self.presets.entry(who.key()).or_default()[kind as usize] = items;
+        let key = who.key();
+        self.prewarmed_preset_keys.remove(&(key.clone(), kind as u8));
+        self.presets.entry(key).or_default()[kind as usize] = items;
+    }
+
+    fn should_prewarm_slot(&self, key: &str, slot_tag: u8, core_prepared_len: usize) -> bool {
+        core_prepared_len == 0 || !self.prewarmed_preset_keys.contains(&(String::from(key), slot_tag))
+    }
+
+    fn mark_prewarmed_slot(&mut self, key: &str, slot_tag: u8) {
+        self.prewarmed_preset_keys.insert((String::from(key), slot_tag));
     }
 
     fn legacy_count(&self) -> usize {
@@ -3285,7 +3315,7 @@ fn prewarm_next_preset(g: &Game<'_>, app: &App, who: Character, model: Model, cu
     if app.core.borrow().applying() {
         return;
     }
-    let candidates: Vec<Vec<Item>> = {
+    let candidates: Vec<(String, u8, Vec<Item>)> = {
         let mut st = app.lock.borrow_mut();
         if now.saturating_sub(st.last_prewarm_ms) < PREWARM_INTERVAL_MS
             || now.saturating_sub(st.last_apply_ms) < PREWARM_SETTLE_MS
@@ -3293,8 +3323,8 @@ fn prewarm_next_preset(g: &Game<'_>, app: &App, who: Character, model: Model, cu
         {
             return;
         }
-        st.last_prewarm_ms = now;
-        let mut out: Vec<Vec<Item>> = Vec::new();
+        let prepared_len = app.core.borrow().prepared_len();
+        let mut out: Vec<(String, u8, Vec<Item>)> = Vec::new();
         let key = who.key();
         // 1. Next Home <-> Outside transition target.
         if st.auto_home_outside && !st.homes.is_empty() {
@@ -3302,18 +3332,19 @@ fn prewarm_next_preset(g: &Game<'_>, app: &App, who: Character, model: Model, cu
                 Some(true) => match st.home_switch_mode {
                     HomeSwitchMode::HomeOnly => {
                         if let Some(sess) = st.home_only_sessions.get(&key) {
-                            if !sess.pre_home_items.is_empty() {
+                            if !sess.pre_home_items.is_empty() && st.should_prewarm_slot(&key, 3, prepared_len) {
                                 let target = st.merge_workout_target(model, cur_items, &sess.pre_home_items);
-                                out.push(target);
+                                out.push((key.clone(), 3, target));
                             }
                         }
                     }
                     HomeSwitchMode::Both | HomeSwitchMode::OutsideOnly => {
+                        let slot_tag = PresetKind::Outside as u8;
                         let preset = st.preset(who, PresetKind::Outside);
-                        if !preset.is_empty() {
+                        if !preset.is_empty() && st.should_prewarm_slot(&key, slot_tag, prepared_len) {
                             let (target, changed) = plan_preset_equip(&mut st, model, cur_items, preset);
                             if changed {
-                                out.push(target);
+                                out.push((key.clone(), slot_tag, target));
                             }
                         }
                     }
@@ -3323,11 +3354,12 @@ fn prewarm_next_preset(g: &Game<'_>, app: &App, who: Character, model: Model, cu
                         HomeSwitchMode::Both | HomeSwitchMode::HomeOnly => PresetKind::Home,
                         HomeSwitchMode::OutsideOnly => PresetKind::Outside,
                     };
+                    let slot_tag = kind as u8;
                     let preset = st.preset(who, kind);
-                    if !preset.is_empty() {
+                    if !preset.is_empty() && st.should_prewarm_slot(&key, slot_tag, prepared_len) {
                         let (target, changed) = plan_preset_equip(&mut st, model, cur_items, preset);
                         if changed {
-                            out.push(target);
+                            out.push((key.clone(), slot_tag, target));
                         }
                     }
                 }
@@ -3336,31 +3368,38 @@ fn prewarm_next_preset(g: &Game<'_>, app: &App, who: Character, model: Model, cu
         // 2. Next Workout or post-Workout restore target.
         if st.auto_workout {
             if let Some(sess) = st.workout_sessions.get(&key) {
-                if !sess.restore_items.is_empty() {
+                if !sess.restore_items.is_empty() && st.should_prewarm_slot(&key, 4, prepared_len) {
                     let target = st.merge_workout_target(model, cur_items, &sess.restore_items);
-                    out.push(target);
+                    out.push((key.clone(), 4, target));
                 }
             } else {
+                let slot_tag = PresetKind::Workout as u8;
                 let preset = st.preset(who, PresetKind::Workout);
-                if !preset.is_empty() {
+                if !preset.is_empty() && st.should_prewarm_slot(&key, slot_tag, prepared_len) {
                     let (target, changed) = plan_preset_equip(&mut st, model, cur_items, preset);
                     if changed {
-                        out.push(target);
+                        out.push((key.clone(), slot_tag, target));
                     }
                 }
             }
         }
+        if !out.is_empty() {
+            st.last_prewarm_ms = now;
+        }
         out
     };
 
-    for target in candidates {
+    for (key, slot_tag, target) in candidates {
         if target.is_empty() || target == cur_items {
             continue;
         }
         if app.core.borrow().has_prepared(&target) {
+            app.lock.borrow_mut().mark_prewarmed_slot(&key, slot_tag);
             continue;
         }
-        let _ = shared::prewarm(g, &app.core, target);
+        if shared::prewarm(g, &app.core, target) {
+            app.lock.borrow_mut().mark_prewarmed_slot(&key, slot_tag);
+        }
         break;
     }
 }
@@ -3515,7 +3554,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
     let (prev_player_items, wardrobe_open, in_cooldown) = {
         let mut st = state.borrow_mut();
         let now_ms = st.core.borrow().now;
-        st.refresh_piece_slots_for(cur_items);
+        st.refresh_live_piece_slots_for(cur_items);
         let prev = st.last_player_items.clone();
         if st.last_player_items != cur_items {
             st.last_player_items = cur_items.to_vec();
@@ -3926,13 +3965,16 @@ impl LockState {
 
     /// Keeps any quick-equip hat / glasses / mask currently worn by the companion protagonist when
     /// the active player equipped that same gear group (or just unequipped it within the grace
-    /// window so GTA VI finishes the companion's native unequip animation cleanly).
+    /// window so GTA VI finishes the companion's native unequip animation cleanly). Also preserves
+    /// the companion's live `Slot::Hair` (hair-tuck / beard-trim) while a Hat or Mask is active so
+    /// `tick_other` never triggers a redundant full ped rebuild hitch!
     fn preserve_companion_quick_gear(&self, cur: &[Item], target: &mut Vec<Item>) {
         let active_mask = self.active_player_quick_gear_mask();
         if active_mask == 0 || self.quick_gear_pieces.is_empty() {
             return;
         }
         let cur_groups = self.group_quick_gear(cur);
+        let mut preserved_head_gear = false;
         for bit in [QuickGearGroup::Hat as u8, QuickGearGroup::Glasses as u8, QuickGearGroup::Mask as u8] {
             if (active_mask & bit) == 0 {
                 continue;
@@ -3942,6 +3984,17 @@ impl LockState {
             };
             target.retain(|i| self.quick_gear_pieces.get(&i.hash).map(|&g| g as u8) != Some(bit));
             target.extend(live_items.iter().copied());
+            if bit == (QuickGearGroup::Hat as u8) || bit == (QuickGearGroup::Mask as u8) {
+                preserved_head_gear = true;
+            }
+        }
+        if preserved_head_gear {
+            target.retain(|i| self.piece_slots.get(&i.hash) != Some(&Slot::Hair));
+            target.extend(
+                cur.iter()
+                    .copied()
+                    .filter(|i| self.piece_slots.get(&i.hash) == Some(&Slot::Hair)),
+            );
         }
     }
 
@@ -4142,7 +4195,7 @@ impl LockState {
         workout_activity: bool,
         live_special: SpecialEvents,
     ) -> Option<(Vec<Item>, &'static str, bool)> {
-        self.refresh_piece_slots_for(cur);
+        self.refresh_live_piece_slots_for(cur);
         let LockState { kept, kept_kinds, .. } = self;
         kept.observe(other_model, cur, kept_kinds);
         self.observe_anchor_accessory(other_model, cur);
@@ -4319,13 +4372,19 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
                 && now.saturating_sub(st.last_apply_ms) >= PREWARM_SETTLE_MS
                 && now.saturating_sub(st.last_outfit_change_ms) >= PREWARM_SETTLE_MS
             {
+                let other_key = other_who.key();
+                let prepared_len = st.core.borrow().prepared_len();
                 let preset = st.preset(other_who, PresetKind::Workout);
-                if !preset.is_empty() {
+                if !preset.is_empty() && st.should_prewarm_slot(&other_key, PresetKind::Workout as u8, prepared_len) {
                     let candidate = st.merge_workout_target(other_model, &cur, &preset);
                     if !candidate.is_empty() && candidate != cur && !st.core.borrow().has_prepared(&candidate) {
                         st.last_prewarm_ms = now;
                         drop(st);
-                        let _ = shared::prewarm(g, &app.core, candidate);
+                        if shared::prewarm(g, &app.core, candidate) {
+                            state.borrow_mut().mark_prewarmed_slot(&other_key, PresetKind::Workout as u8);
+                        }
+                    } else if !candidate.is_empty() && st.core.borrow().has_prepared(&candidate) {
+                        st.mark_prewarmed_slot(&other_key, PresetKind::Workout as u8);
                     }
                 }
             }
@@ -4663,6 +4722,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
             {
                 let mut st = app.lock.borrow_mut();
                 st.clothing_only = on;
+                st.prewarmed_preset_keys.clear();
                 if on {
                     let locked = st.locked_items.clone();
                     st.refresh_piece_slots_for(&locked);
@@ -8038,6 +8098,83 @@ mod tests {
         assert!(
             !st.is_forced_multi_slot_swap(&home_bare, &single_shirt_wardrobe),
             "single-item Wardrobe shirt edit must NOT be treated as a forced swap"
+        );
+    }
+
+    #[test]
+    fn prewarm_slot_tracking_prevents_accessory_churn_and_invalidates_on_preset_edit() {
+        let mut st = LockState::new(Rc::new(RefCell::new(Core::default())));
+        let jason_key = Character::Jason.key();
+        let home_tag = PresetKind::Home as u8;
+
+        // Before pre-warming (or when cache is empty), slot is eligible to pre-warm.
+        assert!(st.should_prewarm_slot(&jason_key, home_tag, 0));
+        assert!(st.should_prewarm_slot(&jason_key, home_tag, 1));
+
+        // Once pre-warmed, manually adding/removing hats, glasses, or masks (hair-tuck)
+        // must NOT trigger redundant re-prewarming while the prepared cache is resident.
+        st.mark_prewarmed_slot(&jason_key, home_tag);
+        assert!(
+            !st.should_prewarm_slot(&jason_key, home_tag, 1),
+            "already-warmed Home preset must not re-stream on accessory/hair-tuck edits"
+        );
+        // Editing/saving the Home preset invalidates its pre-warmed slot cleanly.
+        st.set_preset(Character::Jason, PresetKind::Home, vec![item(0x2001, 0)]);
+        assert!(
+            st.should_prewarm_slot(&jason_key, home_tag, 1),
+            "editing a preset must invalidate its pre-warmed slot"
+        );
+    }
+
+    #[test]
+    fn companion_quick_gear_preserves_hair_tuck_and_beard_trim_without_rebuild() {
+        let mut core = Core::default();
+        let body = item(0x9001, 0);
+        let hair = item(0x9002, 0);
+        let hair_tucked = item(0x9003, 0);
+        let beard = item(0x9004, 0);
+        let beard_trimmed = item(0x9005, 0);
+        let shirt = item(0x2001, 0);
+        let pants = item(0x3001, 0);
+        let hat = item(0x1001, 0);
+        let mask = item(0x1002, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (hair.hash, 0x864B_03AE),          // hair
+            (hair_tucked.hash, 0x864B_03AE),   // hair
+            (beard.hash, 0x44D2_709F),         // beard
+            (beard_trimmed.hash, 0x44D2_709F), // beard
+            (shirt.hash, 0xB717_4333),         // tshirts
+            (pants.hash, 0x1D4C_528A),         // pants
+            (hat.hash, 0x9925_C067),           // hats
+            (mask.hash, 0x7505_EF42),          // masks
+        ]);
+        let mut st = LockState::new(Rc::new(RefCell::new(core)));
+        st.refresh_piece_slots_for(&[body, hair, hair_tucked, beard, beard_trimmed, shirt, pants, hat, mask]);
+        st.enabled = true;
+        st.full_lock = true;
+        st.clothing_only = false; // Full outfit lock (even hair/beard locked normally)
+        st.other_lead = true;
+
+        let lucia_base = vec![body, shirt, pants];
+        let mut lucia_with_mask = vec![mask, shirt, pants, body];
+        lucia_with_mask.sort_unstable_by_key(|i| (i.hash, i.variant));
+
+        let mut jason_locked = vec![shirt, pants, body, hair, beard];
+        jason_locked.sort_unstable_by_key(|i| (i.hash, i.variant));
+        st.lead_locks.insert(Character::Jason.key(), jason_locked);
+
+        // Baseline observation on Lucia (no gear).
+        st.observe_player_quick_gear(LEAD_WOMAN, &lucia_base, 1_000);
+        // Lucia equips a mask -> GTA VI mirrors mask onto Jason AND tucks Jason's hair + trims beard!
+        st.observe_player_quick_gear(LEAD_WOMAN, &lucia_with_mask, 1_400);
+        let mut jason_cur_with_mask_and_tuck = vec![mask, shirt, pants, body, hair_tucked, beard_trimmed];
+        jason_cur_with_mask_and_tuck.sort_unstable_by_key(|i| (i.hash, i.variant));
+
+        // Companion watcher MUST return None (zero redundant ped rebuild hitch!).
+        assert_eq!(
+            st.evaluate_other_lead(Character::Jason, LEAD_MAN, &jason_cur_with_mask_and_tuck, None, None, false),
+            None,
+            "companion quick-gear must preserve hair-tuck & beard-trim without triggering a ped rebuild"
         );
     }
 }
