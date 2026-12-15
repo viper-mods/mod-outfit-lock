@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.18
+
+- **Fixed: remaining 0.5–1 s outfit-swap hitch/freeze (profiled & eliminated live in GTA VI).**
+  - **Background `PreparedOutfit` pre-streaming cache (LRU cap 4)**: upcoming contextual presets (`Home`, `Outside`, `Workout`, and `Home Only` pre-home restore) are quietly pre-streamed into GTA VI's outfit request cache while idle (~0.24 ms setup). When you cross a doorway threshold or trigger a workout, `shared::apply_to` hits the pre-streamed request and calls `PED_APPLY_OUTFIT_REQUEST` synchronously on that exact tick — dropping live GTA VI swap completion from **1,197 ms (cold)** down to **0 ms wall-clock / 0.28 ms main-thread**.
+  - **Zero disk writes on automatic threshold swaps**: automatic Home <-> Outside transitions with Full/Slot locks OFF no longer flush `store.txt` to disk.
+  - **No gym-staff ped-pool scans in Home buildings or right after swaps**: interiors visited inside a saved Home (apartment, hallway, lobby, garage) are remembered and excluded from full ped-pool gym staff scans (`GYM_STAFF_SCAN_MS` raised to 30 s, post-apply 2.5 s quiet window, alternating non-urgent script polling).
+- **New: 3D Elevation (Z-Height) Bounds on Home & outdoor gym zones (`F7 > Outfit Lock > Contextual Presets / Homes` + Launcher UI).**
+  - Configurable vertical height tolerance (`±2 m`, `±3 m`, **`±3.5 m` default**, `±4 m`, `±6 m`, `±10 m`, or `Unlimited (2D)`), so standing in a ground-floor lobby or underground parking garage directly below an apartment marker never triggers your upstairs Home outfit. Existing saved Homes migrate cleanly preserving their full `(x, y, z, radius)` coordinates.
+- **New: Individual optional exception toggles (`Allow Shower`, `Allow Towel`, `Allow Swim / Scuba`, `Allow Sleep`) + Launcher Settings UI (`viper_outfit_lock.ui.html`).**
+  - Split the legacy combined `Allow Shower / Towel / Swim / Scuba` toggle into 4 independent persisted toggles (`Allow Shower`, `Allow Towel`, `Allow Swim / Scuba`, and `Allow Sleep` backed by verified GTA VI sleepwear/robe outfit & sleep/shower action hashes), cleanly migrating existing `allow_special` preferences.
+  - Added a custom VIper Launcher HTML settings UI (`viper_outfit_lock.ui.html`) exposing all 4 activity toggles, Home Elevation (Z) Bounds, Home/Outside Mode, Home Exit Buffer, Auto-Workout, Workout Trigger, Keep Anchor Accessory, and hotkeys. Translated across all 21 languages (`check-i18n.py`: 0 problems).
+
 ## v0.5.17
 
 - **Fixed: remaining 1–2 second hitch/freeze when changing clothing (measured & eliminated in live GTA VI).**

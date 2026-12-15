@@ -24,6 +24,9 @@ use viper_rt::sys;
 const SET_LOAD_MS: u64 = 12_000;
 /// How long an applied outfit handle is kept while the game finishes dressing the ped.
 const FREE_MS: u64 = 2_000;
+/// Maximum number of pre-streamed `Outfit` handles kept resident in RAM/VRAM for instant zero-hitch
+/// Home / Outside / Workout preset swaps (matches Appearance Menu's `prepared` architecture).
+const MAX_PREPARED: usize = 4;
 const MAX_CATALOG_MISSES: usize = 4096;
 const MAX_ALLOWED_CACHE: usize = 4096;
 
@@ -1168,6 +1171,16 @@ pub enum Keeper {
 /// Called once an apply finished: the items the game accepted, or why it failed.
 pub type Done = Box<dyn FnOnce(&Game<'_>, Result<Vec<Item>>)>;
 
+/// A pre-streamed outfit kept warm in GTA VI's streaming cache so Home / Outside / Workout
+/// swaps apply synchronously on the threshold tick with zero cold streaming hitch.
+struct PreparedOutfit {
+    items: Vec<Item>,
+    accepted: Vec<Item>,
+    outfit: Outfit,
+    req_id: [u64; 2],
+    used: u64,
+}
+
 #[derive(Default)]
 pub struct Core {
     pub catalog: Catalog,
@@ -1185,11 +1198,51 @@ pub struct Core {
     /// Cached byte-signature checks for `allow_supported()` and `sets_supported()` (checked once).
     allow_ok: Option<bool>,
     sets_ok: Option<bool>,
+    /// Pre-streamed `Outfit` handles kept warm for instant threshold/preset swaps (LRU cap 4).
+    prepared: Vec<PreparedOutfit>,
+    prep_seq: u64,
 }
 
 impl Core {
     pub fn applying(&self) -> bool {
         self.applying
+    }
+
+    pub fn has_prepared(&self, items: &[Item]) -> bool {
+        self.prepared.iter().any(|p| p.items == items)
+    }
+
+    fn touch_prepared(&mut self, items: &[Item]) -> bool {
+        if let Some(p) = self.prepared.iter_mut().find(|p| p.items == items) {
+            self.prep_seq = self.prep_seq.wrapping_add(1);
+            p.used = self.prep_seq;
+            return true;
+        }
+        false
+    }
+
+    fn take_prepared(&mut self, items: &[Item]) -> Option<PreparedOutfit> {
+        let idx = self.prepared.iter().position(|p| p.items == items)?;
+        Some(self.prepared.remove(idx))
+    }
+
+    fn evict_lru_prepared(&mut self, max_len: usize) -> Option<Outfit> {
+        if self.prepared.len() < max_len {
+            return None;
+        }
+        let idx = self
+            .prepared
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, p)| p.used)
+            .map(|(i, _)| i)?;
+        Some(self.prepared.remove(idx).outfit)
+    }
+
+    pub fn release_all_prepared(&mut self, g: &Game<'_>) {
+        for p in core::mem::take(&mut self.prepared) {
+            p.outfit.release(g);
+        }
     }
 
     fn is_allow_supported(&mut self) -> bool {
@@ -1329,6 +1382,65 @@ fn finish(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, done: Done, res: Res
     }
 }
 
+/// Pre-streams `items` into `Core::prepared` while idle so the upcoming Home / Outside / Workout
+/// threshold swap applies immediately with zero cold streaming hitch. Returns `true` if a new
+/// background streaming request was started.
+pub fn prewarm(g: &Game<'_>, core: &Rc<RefCell<Core>>, items: Vec<Item>) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    let (allow_unseen, evicted) = {
+        let mut c = core.borrow_mut();
+        if c.applying || c.touch_prepared(&items) {
+            return false;
+        }
+        let (wait, npc_hashes) = c.hold_sets_for(&items);
+        if !wait.is_empty() || !pieces_listed(&npc_hashes) {
+            // NPC sets started streaming in background; retry on a subsequent idle tick once listed.
+            return false;
+        }
+        let unseen = if c.is_allow_supported() {
+            items.iter().copied().filter(|&item| c.mark_allowed(item)).collect()
+        } else {
+            Vec::new()
+        };
+        let evicted = c.evict_lru_prepared(MAX_PREPARED);
+        (unseen, evicted)
+    };
+    if let Some(old) = evicted {
+        old.release(g);
+    }
+    if !allow_unseen.is_empty() {
+        let _ = allow_items_batched(&allow_unseen);
+    }
+    let Ok(outfit) = Outfit::new(g) else {
+        return false;
+    };
+    let mut accepted: Vec<Item> = Vec::with_capacity(items.len());
+    for &item in &items {
+        if outfit.add(g, item).is_ok() {
+            accepted.push(item);
+        }
+    }
+    // SAFETY: inside VIper's hook, with an outfit handle we own.
+    if accepted.is_empty() || !unsafe { engine::outfit_request(outfit.handle()) } {
+        outfit.release(g);
+        return false;
+    }
+    let req_id = outfit_request_id(outfit);
+    let mut c = core.borrow_mut();
+    c.prep_seq = c.prep_seq.wrapping_add(1);
+    let used = c.prep_seq;
+    c.prepared.push(PreparedOutfit {
+        items,
+        accepted,
+        outfit,
+        req_id,
+        used,
+    });
+    true
+}
+
 /// Puts `items` on the player: streams the NPC sets they need, unlocks story-gated styles, then
 /// applies them as one outfit. Does nothing (and never calls `done`) while another apply runs.
 pub fn apply(g: &Game<'_>, core: &Rc<RefCell<Core>>, items: Vec<Item>, done: Done) -> Result<()> {
@@ -1341,7 +1453,7 @@ pub fn apply_to(g: &Game<'_>, core: &Rc<RefCell<Core>>, ped: Option<ScriptHandle
     if items.is_empty() {
         return Err(Error::InvalidArgument("the outfit is empty"));
     }
-    let (gen, wait, npc_hashes) = {
+    let (gen, prepped, wait, npc_hashes) = {
         let mut c = core.borrow_mut();
         if c.applying {
             return Ok(());
@@ -1349,9 +1461,17 @@ pub fn apply_to(g: &Game<'_>, core: &Rc<RefCell<Core>>, ped: Option<ScriptHandle
         c.applying = true;
         c.apply_gen = c.apply_gen.wrapping_add(1);
         let gen = c.apply_gen;
-        let (wait, npc_hashes) = c.hold_sets_for(&items);
-        (gen, wait, npc_hashes)
+        if let Some(prep) = c.take_prepared(&items) {
+            (gen, Some(prep), Vec::new(), Vec::new())
+        } else {
+            let (wait, npc_hashes) = c.hold_sets_for(&items);
+            (gen, None, wait, npc_hashes)
+        }
     };
+
+    if let Some(prep) = prepped {
+        return apply_prepared(g, core, gen, ped, prep, done);
+    }
 
     if wait.is_empty() && pieces_listed(&npc_hashes) {
         return stream(g, core, gen, ped, items, done);
@@ -1374,6 +1494,80 @@ pub fn apply_to(g: &Game<'_>, core: &Rc<RefCell<Core>>, ped: Option<ScriptHandle
         let _ = stream(g, &core_wait, gen, ped, items, done);
         Ok(())
     });
+    Ok(())
+}
+
+/// Fast-path for an already pre-streamed [`PreparedOutfit`]: when `OUTFIT_REQUEST_IS_LOADED` is
+/// already `true`, dresses the ped immediately on the exact same tick (zero `Outfit::new`, zero
+/// `outfit.add` loop, zero `outfit_request`, zero streaming wait!).
+fn apply_prepared(
+    g: &Game<'_>,
+    core: &Rc<RefCell<Core>>,
+    gen: u64,
+    ped: Option<ScriptHandle>,
+    prep: PreparedOutfit,
+    done: Done,
+) -> Result<()> {
+    let target = match ped {
+        Some(h) => Ok(h),
+        None => g.player().and_then(|me| me.entity().handle()),
+    };
+    let ped_handle = match target {
+        Ok(h) => h,
+        Err(e) => {
+            prep.outfit.release(g);
+            finish(g, core, gen, done, Err(e));
+            return Err(e);
+        }
+    };
+    let PreparedOutfit {
+        outfit,
+        req_id,
+        accepted,
+        ..
+    } = prep;
+    if outfit_request_is_loaded(req_id) {
+        let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request_id(req_id, ped_handle);
+        let core_free = Rc::clone(core);
+        g.after(FREE_MS, move |g| {
+            outfit.release(g);
+            if let Ok(mut c) = core_free.try_borrow_mut() {
+                c.release_unused_sets();
+            }
+            Ok(())
+        });
+        let res = if applied { Ok(accepted) } else { Err(Error::EntityGone) };
+        finish(g, core, gen, done, res);
+        return Ok(());
+    }
+    let core_done = Rc::clone(core);
+    g.when(
+        APPLY_TIMEOUT_MS,
+        move |_| outfit_request_is_loaded(req_id),
+        move |g, loaded| {
+            if core_done.borrow().apply_gen != gen {
+                outfit.release(g);
+                return Ok(());
+            }
+            if !loaded {
+                outfit.release(g);
+                finish(g, &core_done, gen, done, Err(Error::Refused("the outfit didn't stream in in time")));
+                return Ok(());
+            }
+            let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request_id(req_id, ped_handle);
+            let core_free = Rc::clone(&core_done);
+            g.after(FREE_MS, move |g| {
+                outfit.release(g);
+                if let Ok(mut c) = core_free.try_borrow_mut() {
+                    c.release_unused_sets();
+                }
+                Ok(())
+            });
+            let res = if applied { Ok(accepted) } else { Err(Error::EntityGone) };
+            finish(g, &core_done, gen, done, res);
+            Ok(())
+        },
+    );
     Ok(())
 }
 
@@ -1629,5 +1823,41 @@ mod tests {
         );
         assert_eq!(miss, None);
         assert_eq!(miss_probes, 1, "must stop immediately on 0x80 EMPTY byte");
+    }
+
+    #[test]
+    fn prepared_outfit_lru_matches_touches_takes_and_evicts() {
+        // SAFETY: test-only synthetic Outfit handles (never passed to game natives).
+        let dummy = |h: u32| -> Outfit { unsafe { core::mem::transmute(h) } };
+        let mut core = Core::default();
+        let make = |id: u32| vec![Item { hash: id, variant: 0 }];
+
+        for id in 1..=4u32 {
+            core.prep_seq += 1;
+            let used = core.prep_seq;
+            core.prepared.push(PreparedOutfit {
+                items: make(id),
+                accepted: make(id),
+                outfit: dummy(id),
+                req_id: [id as u64, 0],
+                used,
+            });
+        }
+        assert!(core.has_prepared(&make(1)));
+        assert!(!core.has_prepared(&make(99)));
+
+        // Touch item 1 so item 2 becomes the least-recently-used entry.
+        assert!(core.touch_prepared(&make(1)));
+        assert!(!core.touch_prepared(&make(99)));
+        let evicted = core.evict_lru_prepared(MAX_PREPARED).expect("cache full -> must evict LRU");
+        assert_eq!(evicted.handle(), 2, "item 2 was least recently used after touching item 1");
+        assert!(!core.has_prepared(&make(2)));
+        assert!(core.has_prepared(&make(1)));
+
+        // Taking item 3 removes and returns its prepared request.
+        let taken = core.take_prepared(&make(3)).expect("item 3 should be prepared");
+        assert_eq!(taken.req_id, [3, 0]);
+        assert!(!core.has_prepared(&make(3)));
+        assert!(core.evict_lru_prepared(MAX_PREPARED).is_none(), "below cap -> no eviction");
     }
 }

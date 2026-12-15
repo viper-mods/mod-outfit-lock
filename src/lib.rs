@@ -457,7 +457,11 @@ fn register(m: &mut Mod) {
             g.cancel(id);
         }
         npc::stop(g, &unload_app);
-        unload_app.core.borrow_mut().release_all_sets();
+        {
+            let mut c = unload_app.core.borrow_mut();
+            c.release_all_prepared(g);
+            c.release_all_sets();
+        }
         Ok(())
     });
     // `menu` keeps Outfit Lock's F7 (and any rebinding of it).

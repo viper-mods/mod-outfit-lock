@@ -32,15 +32,18 @@ const ROW_FULL_LOCK: usize = 1;
 const ROW_CLOTHING_ONLY: usize = 2;
 const ROW_SLOT_BASE: usize = 3; // rows 3..=9 are individual slots
 const ROW_PRESETS_SUBMENU: usize = 10;
-const ROW_ALLOW_SPECIAL: usize = 11;
-const ROW_ALLOW_CUTSCENE: usize = 12;
-const ROW_KEEP_ANCHOR: usize = 13;
-const ROW_OTHER_LEAD: usize = 14;
-const ROW_CLEAR_HEAT: usize = 15;
-const ROW_RESNAPSHOT: usize = 16;
-const ROW_RESTORE_NOW: usize = 17;
-const ROW_NOTIFY: usize = 18;
-const ROW_CLEAR: usize = 19;
+const ROW_ALLOW_SHOWER: usize = 11;
+const ROW_ALLOW_TOWEL: usize = 12;
+const ROW_ALLOW_SWIM: usize = 13;
+const ROW_ALLOW_SLEEP: usize = 14;
+const ROW_ALLOW_CUTSCENE: usize = 15;
+const ROW_KEEP_ANCHOR: usize = 16;
+const ROW_OTHER_LEAD: usize = 17;
+const ROW_CLEAR_HEAT: usize = 18;
+const ROW_RESNAPSHOT: usize = 19;
+const ROW_RESTORE_NOW: usize = 20;
+const ROW_NOTIFY: usize = 21;
+const ROW_CLEAR: usize = 22;
 
 // Presets submenu rows
 const PROW_SAVE_HOME: usize = 0;
@@ -54,26 +57,34 @@ const PROW_HOMES: usize = 7;
 const PROW_AUTO_HOME_OUTSIDE: usize = 8;
 const PROW_HOME_SWITCH_MODE: usize = 9;
 const PROW_HOME_EXIT_BUFFER: usize = 10;
-const PROW_AUTO_WORKOUT: usize = 11;
-const PROW_WORKOUT_MODE: usize = 12;
-const PROW_MARK_GYM: usize = 13;
-const PROW_CLAIM_LEGACY: usize = 14;
+const PROW_HOME_Z_TOLERANCE: usize = 11;
+const PROW_AUTO_WORKOUT: usize = 12;
+const PROW_WORKOUT_MODE: usize = 13;
+const PROW_MARK_GYM: usize = 14;
+const PROW_CLAIM_LEGACY: usize = 15;
 
-// Homes page rows: "Add current spot", "Home Exit Buffer", then one row per Home.
+// Homes page rows: "Add current spot", "Home Exit Buffer", "Home Elevation", then one row per Home.
 const HROW_ADD: usize = 0;
 const HROW_EXIT_BUFFER: usize = 1;
-const HROW_FIRST_HOME: usize = 2;
+const HROW_Z_TOLERANCE: usize = 2;
+const HROW_FIRST_HOME: usize = 3;
 
 // One Home's page rows.
 const EROW_RADIUS: usize = 0;
 const EROW_MOVE_HERE: usize = 1;
 const EROW_REMOVE: usize = 2;
 
-/// The radii a Home cycles through (metres). 18 m is the radius every Home had before 0.5.10.
+/// The horizontal radii a Home cycles through (metres). 18 m is the radius every Home had before 0.5.10.
 const HOME_RADII: [f32; 9] = [5.0, 10.0, 18.0, 25.0, 40.0, 60.0, 100.0, 150.0, 250.0];
 const DEFAULT_HOME_RADIUS: f32 = 18.0;
 /// You leave a Home this far past its radius when Home Exit Buffer is on (hysteresis).
 const HOME_EXIT_MARGIN: f32 = 6.0;
+/// Vertical elevation (Z) tolerance choices for Home / outdoor gym zones (metres; `0.0` = Unlimited 2D).
+/// Default `3.5 m` covers a full apartment floor while rejecting lobbies and underground garages below.
+const HOME_Z_TOLERANCES: [f32; 7] = [2.0, 3.0, 3.5, 4.0, 6.0, 10.0, 0.0];
+const DEFAULT_HOME_Z_TOLERANCE: f32 = 3.5;
+/// Small vertical hysteresis margin (metres) when Home Exit Buffer is ON.
+const HOME_Z_EXIT_MARGIN: f32 = 1.0;
 const MAX_HOMES: usize = 10;
 /// `x,y,z,radius;x,y,z,radius;...`
 const KEY_HOMES: &str = "outfit_lock.homes";
@@ -81,8 +92,18 @@ const KEY_HOMES: &str = "outfit_lock.homes";
 const KEY_HOME_POS_LEGACY: &str = "outfit_lock.home_pos";
 const KEY_HOME_EXIT_BUFFER: &str = "outfit_lock.home_exit_buffer";
 const KEY_HOME_SWITCH_MODE: &str = "outfit_lock.home_switch_mode";
+const KEY_HOME_Z_TOLERANCE: &str = "outfit_lock.home_z_tolerance";
+const KEY_ALLOW_SHOWER: &str = "outfit_lock.allow_shower";
+const KEY_ALLOW_TOWEL: &str = "outfit_lock.allow_towel";
+const KEY_ALLOW_SWIM: &str = "outfit_lock.allow_swim";
+const KEY_ALLOW_SLEEP: &str = "outfit_lock.allow_sleep";
 const SETTING_HOME_EXIT_BUFFER: &str = "home_exit_buffer";
 const SETTING_HOME_SWITCH_MODE: &str = "home_switch_mode";
+const SETTING_HOME_Z_TOLERANCE: &str = "home_z_tolerance";
+const SETTING_ALLOW_SHOWER: &str = "allow_shower";
+const SETTING_ALLOW_TOWEL: &str = "allow_towel";
+const SETTING_ALLOW_SWIM: &str = "allow_swim";
+const SETTING_ALLOW_SLEEP: &str = "allow_sleep";
 
 const COOLDOWN_TICKS: u8 = 4; // ~1.6s grace window after each restore
 const HEAT_CLEAR_COOLDOWN_MS: u64 = 3_000;
@@ -108,8 +129,20 @@ const KEY_WORKOUT_MODE: &str = "outfit_lock.workout_mode";
 const KEY_GYMS: &str = "outfit_lock.gyms";
 const SETTING_AUTO_WORKOUT: &str = "auto_workout";
 const SETTING_WORKOUT_MODE: &str = "workout_mode";
-/// `CHARACTER_PLAYER_OUTFIT_WORKOUT` from GTA VI's global name dictionary (`NAMES_GLOBAL`).
+/// `CHARACTER_PLAYER_OUTFIT_*` hashes verified directly from GTA VI's live `NAMES_GLOBAL`.
 const CHARACTER_PLAYER_OUTFIT_WORKOUT: u32 = 0x5A9A_00A4;
+const CHARACTER_PLAYER_OUTFIT_SWIMWEAR: u32 = 0x84E5_08BA;
+const CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_01: u32 = 0x7332_AB2E;
+const CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_02: u32 = 0x6575_0FB3;
+const CHARACTER_PLAYER_OUTFIT_ROBES_001: u32 = 0xE3C0_7CEB;
+/// Verified GTA VI sleep / shower action & garment hashes (`NAMES_GLOBAL`).
+const AWARD_ACTION_SLEEP_001: u32 = 0x42DD_A765;
+const AWARD_ACTION_SHOWER_001: u32 = 0xF9AD_5AEF;
+const GARMENT_TOWELSHOWER_MR1: u32 = 0x4A19_048D;
+const GARMENT_TOWELSHOWER_FR1: u32 = 0xAFFE_B862;
+const KIND_TOWEL: u32 = 0x93D8_D754;
+const KIND_SWIMSUIT: u32 = 0x1FA3_2872;
+const KIND_GOGGLES: u32 = 0x7A4C_DFC3;
 /// Verified GTA VI gym/workout activity, script, and AnimScene name hashes (`NAMES_GLOBAL`).
 const WORKOUT_ACTIVITY_HASHES: [u32; 11] = [
     0x0474_30EA, // Gym
@@ -135,7 +168,11 @@ const KIND_BRAS: u32 = 0xA997_270C;
 const DEFAULT_GYM_RADIUS: f32 = 25.0;
 const GYM_EXIT_MARGIN: f32 = 6.0;
 const MAX_GYMS: usize = 10;
-const GYM_STAFF_SCAN_MS: u64 = 4_000;
+/// Re-scan a non-gym interior for gym staff NPCs at most every 30 s (prevents repeated `g.peds()`
+/// sweeps in apartment hallways, lobbies, and garages).
+const GYM_STAFF_SCAN_MS: u64 = 30_000;
+/// Minimum interval between background preset pre-warming calls (at most 1 preset per 2 s while idle).
+const PREWARM_INTERVAL_MS: u64 = 2_000;
 /// Delay before flushing automatic/preset lock updates to `store.txt` (keeps swap frames
 /// completely free of synchronous `FlushFileBuffers` / `MoveFileExW(WRITE_THROUGH)` stalls).
 const DEFERRED_SAVE_MS: u64 = 2_500;
@@ -265,12 +302,75 @@ enum GymZone {
 }
 
 impl GymZone {
-    fn contains_outdoor(&self, p: Vec3, extra_margin: f32) -> bool {
+    fn contains_outdoor_3d(&self, p: Vec3, extra_margin: f32, z_tol: f32) -> bool {
         match *self {
-            GymZone::Outdoor { pos, radius } => pos.distance(p) < radius + extra_margin,
+            GymZone::Outdoor { pos, radius } => {
+                let xy = Vec3::new(p.x - pos.x, p.y - pos.y, 0.0).length();
+                xy < radius + extra_margin && (z_tol <= 0.0 || (p.z - pos.z).abs() <= z_tol)
+            }
             GymZone::Interior(_) => false,
         }
     }
+
+    #[cfg(test)]
+    fn contains_outdoor(&self, p: Vec3, extra_margin: f32) -> bool {
+        self.contains_outdoor_3d(p, extra_margin, 0.0)
+    }
+}
+
+/// Active special-event outfit categories detected on a ped (each controlled by its own toggle).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SpecialEvents {
+    shower: bool,
+    towel: bool,
+    swim: bool,
+    sleep: bool,
+}
+
+impl SpecialEvents {
+    fn any(self) -> bool {
+        self.shower || self.towel || self.swim || self.sleep
+    }
+}
+
+/// Dynamic matcher for unseen GTA VI sleep / shower AnimScene or script names resolved from `NAMES_GLOBAL`.
+fn special_activity_kind_from_name(name: &str) -> (bool, bool) {
+    let lower = name.to_ascii_lowercase();
+    let is_shower = lower.contains("shower") && !lower.contains("towel");
+    let is_sleep = (lower.contains("sleep") || lower.contains("go_to_bed") || lower.contains("bed_rest"))
+        && !lower.contains("sleeper")
+        && !lower.contains("ambient");
+    (is_shower, is_sleep)
+}
+
+fn next_home_z_tolerance(cur: f32) -> f32 {
+    if cur <= 0.0 {
+        return HOME_Z_TOLERANCES[0];
+    }
+    HOME_Z_TOLERANCES
+        .iter()
+        .copied()
+        .find(|&v| v > cur + 0.1)
+        .unwrap_or(0.0)
+}
+
+fn format_z_tolerance_label(z_tol: f32) -> String {
+    if z_tol <= 0.0 {
+        TR.t("lock.home_z_unlimited")
+    } else if (z_tol - (z_tol as i32 as f32)).abs() < 0.05 {
+        TR.f("lock.home_z_metres", &[("z", &format!("{:.0}", z_tol))])
+    } else {
+        TR.f("lock.home_z_metres", &[("z", &format!("{:.1}", z_tol))])
+    }
+}
+
+fn parse_z_tolerance(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("unlimited") || trimmed.eq_ignore_ascii_case("2d") || trimmed.eq_ignore_ascii_case("off") {
+        return Some(0.0);
+    }
+    let v: f32 = trimmed.parse().ok()?;
+    (v.is_finite() && v >= 0.0 && v <= 500.0).then_some(v)
 }
 
 fn encode_gyms(gyms: &[GymZone]) -> String {
@@ -336,6 +436,7 @@ struct WorkoutSignals {
     interior_hash: Option<u64>,
     in_gym_zone: bool,
     pos: Option<Vec3>,
+    live_special: SpecialEvents,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1100,7 +1201,11 @@ pub struct LockState {
     clothing_only: bool,
     slot_locks: [bool; 7],
     notify_on_restore: bool,
-    allow_special_events: bool,
+    /// Independent special-event allow toggles (broken out from legacy `allow_special_events`).
+    allow_shower: bool,
+    allow_towel: bool,
+    allow_swim: bool,
+    allow_sleep: bool,
     allow_cutscenes: bool,
     /// When ON (default), ensures Outfit Lock never applies a 0-clothing outfit without at least 1
     /// tiny anchor accessory (ring, anklet, bracelet, watch, necklace, or piercing) so GTA VI does
@@ -1109,14 +1214,18 @@ pub struct LockState {
     clear_heat_on_swap: bool,
     last_heat_clear_ms: Option<u64>,
     auto_home_outside: bool,
-    /// When true (default), leaving a Home requires passing radius + 6 m; when false, exact radius.
+    /// When true (default), leaving a Home requires passing radius + 6 m (and Z + 1 m); when false, exact bounds.
     home_exit_buffer: bool,
+    /// Vertical elevation tolerance (metres) for Home & outdoor gym zones (`0.0` = Unlimited 2D).
+    home_z_tolerance: f32,
     /// Decoupled Home / Outside Auto-Switch behavior (`Both`, `HomeOnly`, `OutsideOnly`).
     home_switch_mode: HomeSwitchMode,
     /// Per-protagonist active `HomeOnly` sessions (pre-home outfit snapshot + temporary Home preset).
     home_only_sessions: BTreeMap<String, HomeOnlySession>,
     /// Per-protagonist Home-zone tracking for "Also Apply to the Other Protagonist".
     other_in_home: BTreeMap<String, bool>,
+    /// Interiors observed while inside a saved Home (never scanned repeatedly as public gyms).
+    home_interiors: BTreeSet<u64>,
     /// Automatically equip the saved Workout preset during workouts and restore after.
     auto_workout: bool,
     workout_mode: WorkoutMode,
@@ -1126,11 +1235,19 @@ pub struct LockState {
     detected_gym_interiors: BTreeSet<u64>,
     last_gym_scan_ms: u64,
     last_gym_scan_interior: Option<u64>,
+    /// Last timestamp when an outfit apply ran (suppresses gym ped-pool scans right after a swap).
+    last_apply_ms: u64,
+    /// Last timestamp when background preset pre-warming ran.
+    last_prewarm_ms: u64,
+    /// Alternates non-urgent `g.scripts()` checks to halve steady-state tick cost.
+    workout_poll_parity: bool,
     /// Active player's current gym context `(interior_hash, pos)` so a companion protagonist at the
     /// same gym switches into their own Workout preset in sync.
     last_player_gym_context: Option<(Option<u64>, Option<Vec3>)>,
     /// Session cache of `NAMES_GLOBAL` workout/gym checks for unseen script/AnimScene hashes.
     workout_name_cache: BTreeMap<u32, bool>,
+    /// Session cache of `NAMES_GLOBAL` `(is_shower, is_sleep)` checks for unseen script/AnimScene hashes.
+    special_name_cache: BTreeMap<u32, (bool, bool)>,
     /// The places that count as Home for Auto-Switch, each with its own radius.
     homes: Vec<Home>,
     in_home_zone: Option<bool>,
@@ -1152,8 +1269,10 @@ pub struct LockState {
     kept: KeptTracker,
     /// Head / upper body / lower body pieces: tell Jason's outfits from Lucia's.
     identity_pieces: BTreeSet<u32>,
-    /// Shower/swim/scuba event pieces (towel, swimsuit, goggles).
-    special_pieces: BTreeSet<u32>,
+    /// Towel pieces (`kind = 0x93D8_D754`).
+    towel_pieces: BTreeSet<u32>,
+    /// Swimsuit and diving goggle pieces (`kind = 0x1FA3_2872 | 0x7A4C_DFC3`).
+    swim_pieces: BTreeSet<u32>,
     /// Bra pieces (`kind = 0xA997_270C`): paired with `sports_pieces` to catch Lucia's sports bras.
     bra_pieces: BTreeSet<u32>,
     /// Pieces tagged as sports/track wear in the live catalog (`0xA947_3AB4`).
@@ -1217,24 +1336,49 @@ impl Home {
         self.pos.distance(p)
     }
 
-    /// Inside the Home: Auto-Switch puts the Home preset on.
-    fn contains(&self, p: Vec3) -> bool {
-        self.dist(p) < self.radius
+    /// Horizontal (XY) distance from the Home marker, ignoring elevation.
+    fn xy_dist(&self, p: Vec3) -> f32 {
+        Vec3::new(p.x - self.pos.x, p.y - self.pos.y, 0.0).length()
     }
 
-    /// Clearly out of the Home: past the radius plus `margin` (or at/past exact radius when `margin == 0`).
-    fn left_with_margin(&self, p: Vec3, margin: f32) -> bool {
-        if margin <= 0.0 {
-            self.dist(p) >= self.radius
+    /// Absolute vertical elevation difference (`|Δz|`) from the Home marker.
+    fn dz(&self, p: Vec3) -> f32 {
+        (p.z - self.pos.z).abs()
+    }
+
+    /// Inside the Home cylinder: within horizontal `radius` AND within `z_tol` vertical metres
+    /// (or any elevation when `z_tol <= 0.0`).
+    fn contains_3d(&self, p: Vec3, z_tol: f32) -> bool {
+        self.xy_dist(p) < self.radius && (z_tol <= 0.0 || self.dz(p) <= z_tol)
+    }
+
+    /// Clearly out of the Home cylinder: past horizontal `radius + xy_margin` OR past vertical
+    /// `z_tol + z_margin` (when `z_tol > 0.0`).
+    fn left_3d(&self, p: Vec3, xy_margin: f32, z_tol: f32, z_margin: f32) -> bool {
+        let xy_out = if xy_margin <= 0.0 {
+            self.xy_dist(p) >= self.radius
         } else {
-            self.dist(p) > self.radius + margin
-        }
+            self.xy_dist(p) > self.radius + xy_margin
+        };
+        let z_out = z_tol > 0.0
+            && if z_margin <= 0.0 {
+                self.dz(p) > z_tol
+            } else {
+                self.dz(p) > z_tol + z_margin
+            };
+        xy_out || z_out
     }
 
-    /// Clearly out of the Home with the default hysteresis margin.
+    /// Inside the Home (2D / default-unlimited helper for tests).
+    #[cfg(test)]
+    fn contains(&self, p: Vec3) -> bool {
+        self.contains_3d(p, 0.0)
+    }
+
+    /// Clearly out of the Home with the default hysteresis margin (2D helper for tests).
     #[cfg(test)]
     fn left(&self, p: Vec3) -> bool {
-        self.left_with_margin(p, HOME_EXIT_MARGIN)
+        self.left_3d(p, HOME_EXIT_MARGIN, 0.0, 0.0)
     }
 
     /// The next radius in [`HOME_RADII`] (wrapping round).
@@ -1325,24 +1469,33 @@ impl LockState {
             clothing_only: false,
             slot_locks: [false; 7],
             notify_on_restore: true,
-            allow_special_events: true,
+            allow_shower: true,
+            allow_towel: true,
+            allow_swim: true,
+            allow_sleep: true,
             allow_cutscenes: true,
             keep_anchor_accessory: true,
             clear_heat_on_swap: false,
             last_heat_clear_ms: None,
             auto_home_outside: false,
             home_exit_buffer: true,
+            home_z_tolerance: DEFAULT_HOME_Z_TOLERANCE,
             home_switch_mode: HomeSwitchMode::Both,
             home_only_sessions: BTreeMap::new(),
             other_in_home: BTreeMap::new(),
+            home_interiors: BTreeSet::new(),
             auto_workout: true,
             workout_mode: WorkoutMode::EquipmentAndGyms,
             gyms: Vec::new(),
             detected_gym_interiors: BTreeSet::new(),
             last_gym_scan_ms: 0,
             last_gym_scan_interior: None,
+            last_apply_ms: 0,
+            last_prewarm_ms: 0,
+            workout_poll_parity: false,
             last_player_gym_context: None,
             workout_name_cache: BTreeMap::new(),
+            special_name_cache: BTreeMap::new(),
             homes: Vec::new(),
             in_home_zone: None,
             editing_home: 0,
@@ -1356,7 +1509,8 @@ impl LockState {
             kept_kinds: BTreeMap::new(),
             kept: KeptTracker::default(),
             identity_pieces: BTreeSet::new(),
-            special_pieces: BTreeSet::new(),
+            towel_pieces: BTreeSet::new(),
+            swim_pieces: BTreeSet::new(),
             bra_pieces: BTreeSet::new(),
             sports_pieces: BTreeSet::new(),
             quick_gear_pieces: BTreeMap::new(),
@@ -1465,12 +1619,16 @@ impl LockState {
         s.set_bool("outfit_lock.clothing_only", self.clothing_only);
         s.set_i64("outfit_lock.slots", self.slot_mask() as i64);
         s.set_bool("outfit_lock.notify", self.notify_on_restore);
-        s.set_bool("outfit_lock.allow_special", self.allow_special_events);
+        s.set_bool(KEY_ALLOW_SHOWER, self.allow_shower);
+        s.set_bool(KEY_ALLOW_TOWEL, self.allow_towel);
+        s.set_bool(KEY_ALLOW_SWIM, self.allow_swim);
+        s.set_bool(KEY_ALLOW_SLEEP, self.allow_sleep);
         s.set_bool("outfit_lock.allow_cutscene", self.allow_cutscenes);
         s.set_bool(KEY_KEEP_ANCHOR, self.keep_anchor_accessory);
         s.set_bool(KEY_CLEAR_HEAT_ON_SWAP, self.clear_heat_on_swap);
         s.set_bool("outfit_lock.auto_home_outside", self.auto_home_outside);
         s.set_bool(KEY_HOME_EXIT_BUFFER, self.home_exit_buffer);
+        s.set_str(KEY_HOME_Z_TOLERANCE, &format!("{:.1}", self.home_z_tolerance));
         s.set_str(KEY_HOME_SWITCH_MODE, self.home_switch_mode.key());
         s.set_bool(KEY_AUTO_WORKOUT, self.auto_workout);
         s.set_str(KEY_WORKOUT_MODE, self.workout_mode.key());
@@ -1531,25 +1689,29 @@ impl LockState {
         self.save_to(&mut s);
     }
 
-    fn save_auto_settings(&self, g: &Game<'_>) {
+    fn save_setting(&self, g: &Game<'_>, key: &str, value: impl core::fmt::Display) {
         let cfg = g.settings();
-        let _ = cfg.set(SETTING_HOME_EXIT_BUFFER, self.home_exit_buffer);
-        let _ = cfg.set(SETTING_HOME_SWITCH_MODE, self.home_switch_mode.key());
-        let _ = cfg.set(SETTING_AUTO_WORKOUT, self.auto_workout);
-        let _ = cfg.set(SETTING_WORKOUT_MODE, self.workout_mode.key());
-        let _ = cfg.set(SETTING_KEEP_ANCHOR, self.keep_anchor_accessory);
+        let _ = cfg.set(key, value);
         let _ = cfg.save();
     }
 
     fn load_from(&mut self, s: &impl StateStore) -> u8 {
         self.clothing_only = s.get_bool("outfit_lock.clothing_only").unwrap_or(false);
         self.notify_on_restore = s.get_bool("outfit_lock.notify").unwrap_or(true);
-        self.allow_special_events = s.get_bool("outfit_lock.allow_special").unwrap_or(true);
+        let legacy_special = s.get_bool("outfit_lock.allow_special").unwrap_or(true);
+        self.allow_shower = s.get_bool(KEY_ALLOW_SHOWER).unwrap_or(legacy_special);
+        self.allow_towel = s.get_bool(KEY_ALLOW_TOWEL).unwrap_or(legacy_special);
+        self.allow_swim = s.get_bool(KEY_ALLOW_SWIM).unwrap_or(legacy_special);
+        self.allow_sleep = s.get_bool(KEY_ALLOW_SLEEP).unwrap_or(legacy_special);
         self.allow_cutscenes = s.get_bool("outfit_lock.allow_cutscene").unwrap_or(true);
         self.keep_anchor_accessory = s.get_bool(KEY_KEEP_ANCHOR).unwrap_or(true);
         self.clear_heat_on_swap = s.get_bool(KEY_CLEAR_HEAT_ON_SWAP).unwrap_or(false);
         self.auto_home_outside = s.get_bool("outfit_lock.auto_home_outside").unwrap_or(false);
         self.home_exit_buffer = s.get_bool(KEY_HOME_EXIT_BUFFER).unwrap_or(true);
+        self.home_z_tolerance = s
+            .get_str(KEY_HOME_Z_TOLERANCE)
+            .and_then(|raw| parse_z_tolerance(&raw))
+            .unwrap_or(DEFAULT_HOME_Z_TOLERANCE);
         self.home_switch_mode = s
             .get_str(KEY_HOME_SWITCH_MODE)
             .and_then(|raw| HomeSwitchMode::from_key(&raw))
@@ -1618,8 +1780,23 @@ impl LockState {
         let s = g.store();
         let mask = self.load_from(&s);
         let cfg = g.settings();
+        if let Some(v) = cfg.get_bool(SETTING_ALLOW_SHOWER) {
+            self.allow_shower = v;
+        }
+        if let Some(v) = cfg.get_bool(SETTING_ALLOW_TOWEL) {
+            self.allow_towel = v;
+        }
+        if let Some(v) = cfg.get_bool(SETTING_ALLOW_SWIM) {
+            self.allow_swim = v;
+        }
+        if let Some(v) = cfg.get_bool(SETTING_ALLOW_SLEEP) {
+            self.allow_sleep = v;
+        }
         if let Some(v) = cfg.get_bool(SETTING_HOME_EXIT_BUFFER) {
             self.home_exit_buffer = v;
+        }
+        if let Some(v) = cfg.get(SETTING_HOME_Z_TOLERANCE).and_then(|raw| parse_z_tolerance(&raw)) {
+            self.home_z_tolerance = v;
         }
         if let Some(mode) = cfg.get(SETTING_HOME_SWITCH_MODE).and_then(|raw| HomeSwitchMode::from_key(&raw)) {
             self.home_switch_mode = mode;
@@ -1636,16 +1813,21 @@ impl LockState {
         let locked = self.locked_items.clone();
         self.refresh_piece_slots_for(&locked);
         viper::log!(
-            "outfit-lock: restored saved state ({} locked items, full={}, clothing_only={}, keep_anchor={}, clear_heat={}, mask=0x{:02x}, auto_home={}, home_mode={}, exit_buf={}, auto_workout={}, workout_mode={}, gyms={}, homes=[{}])",
+            "outfit-lock: restored saved state ({} locked items, full={}, clothing_only={}, allow=[shower={},towel={},swim={},sleep={}], keep_anchor={}, clear_heat={}, mask=0x{:02x}, auto_home={}, home_mode={}, exit_buf={}, z_tol={:.1}, auto_workout={}, workout_mode={}, gyms={}, homes=[{}])",
             self.locked_items.len(),
             self.full_lock,
             self.clothing_only,
+            self.allow_shower,
+            self.allow_towel,
+            self.allow_swim,
+            self.allow_sleep,
             self.keep_anchor_accessory,
             self.clear_heat_on_swap,
             mask,
             self.auto_home_outside,
             self.home_switch_mode.key(),
             self.home_exit_buffer,
+            self.home_z_tolerance,
             self.auto_workout,
             self.workout_mode.key(),
             self.gyms.len(),
@@ -1655,8 +1837,11 @@ impl LockState {
     }
 
     fn classify(&mut self, hash: u32, kind: u32) {
-        if matches!(kind, 0x93D8_D754 | 0x1FA3_2872 | 0x7A4C_DFC3) {
-            self.special_pieces.insert(hash);
+        if kind == KIND_TOWEL || matches!(hash, GARMENT_TOWELSHOWER_MR1 | GARMENT_TOWELSHOWER_FR1) {
+            self.towel_pieces.insert(hash);
+        }
+        if matches!(kind, KIND_SWIMSUIT | KIND_GOGGLES) {
+            self.swim_pieces.insert(hash);
         }
         if kind == KIND_BRAS {
             self.bra_pieces.insert(hash);
@@ -1736,13 +1921,79 @@ impl LockState {
         c.release_unused_sets();
     }
 
-    fn is_special_event_outfit(&self, items: &[Item]) -> bool {
-        // Showering typically strips to <=2 items (or puts on a towel); swimming/scuba equips
-        // swimsuit or diving goggles.
-        if items.len() <= 2 {
-            return true;
+    fn detect_special_events(&self, items: &[Item], live: SpecialEvents) -> SpecialEvents {
+        let towel = live.towel
+            || items
+                .iter()
+                .any(|i| self.towel_pieces.contains(&i.hash) || matches!(i.hash, GARMENT_TOWELSHOWER_MR1 | GARMENT_TOWELSHOWER_FR1));
+        let swim = live.swim || items.iter().any(|i| self.swim_pieces.contains(&i.hash));
+        let sleep = live.sleep;
+        // Showering either activates a shower script/scene or strips the ped to <= 2 items.
+        let shower = live.shower || (!towel && !swim && !sleep && items.len() <= 2);
+        SpecialEvents {
+            shower,
+            towel,
+            swim,
+            sleep,
         }
-        items.iter().any(|i| self.special_pieces.contains(&i.hash))
+    }
+
+    fn allows_special(&self, ev: SpecialEvents) -> bool {
+        (ev.shower && self.allow_shower)
+            || (ev.towel && self.allow_towel)
+            || (ev.swim && self.allow_swim)
+            || (ev.sleep && self.allow_sleep)
+    }
+
+    fn special_allowed_for(&self, items: &[Item], live: SpecialEvents) -> bool {
+        self.allows_special(self.detect_special_events(items, live))
+    }
+
+    #[cfg(test)]
+    fn is_special_event_outfit(&self, items: &[Item]) -> bool {
+        self.detect_special_events(items, SpecialEvents::default()).any()
+    }
+
+    /// Checks whether any hash in `hashes` is a verified or dynamically resolved GTA VI
+    /// shower or sleep activity (`NAMES_GLOBAL`, cached per session).
+    fn special_activity_from_hashes(&mut self, hashes: impl IntoIterator<Item = u32>) -> (bool, bool) {
+        let mut is_shower = false;
+        let mut is_sleep = false;
+        let mut unseen: Vec<u32> = Vec::new();
+        for hash in hashes {
+            if hash == 0 {
+                continue;
+            }
+            if hash == AWARD_ACTION_SHOWER_001 {
+                is_shower = true;
+                continue;
+            }
+            if hash == AWARD_ACTION_SLEEP_001 {
+                is_sleep = true;
+                continue;
+            }
+            if let Some(&(sh, sl)) = self.special_name_cache.get(&hash) {
+                is_shower |= sh;
+                is_sleep |= sl;
+                continue;
+            }
+            unseen.push(hash);
+        }
+        if !unseen.is_empty() {
+            let resolved = shared::resolve_names(&unseen);
+            for hash in unseen {
+                let pair = resolved
+                    .get(&hash)
+                    .map(|n| special_activity_kind_from_name(n))
+                    .unwrap_or((false, false));
+                if self.special_name_cache.len() < MAX_WORKOUT_NAME_CACHE {
+                    self.special_name_cache.insert(hash, pair);
+                }
+                is_shower |= pair.0;
+                is_sleep |= pair.1;
+            }
+        }
+        (is_shower, is_sleep)
     }
 
     fn clothing_only_active(&self) -> bool {
@@ -1769,7 +2020,7 @@ impl LockState {
         }
     }
 
-    /// Active exit hysteresis buffer (metres): `+6 m` when Home Exit Buffer is on, `0 m` when off.
+    /// Active horizontal exit hysteresis buffer (metres): `+6 m` when Home Exit Buffer is on, `0 m` when off.
     fn home_exit_margin(&self) -> f32 {
         if self.home_exit_buffer {
             HOME_EXIT_MARGIN
@@ -1778,16 +2029,27 @@ impl LockState {
         }
     }
 
-    /// Auto-Switch at `pos`: `Some(true)` to switch to Home (inside any Home's radius),
-    /// `Some(false)` to switch to Outside (past every Home's radius plus the configured exit
+    /// Active vertical exit hysteresis buffer (metres): `+1 m` when Home Exit Buffer is on, `0 m` when off.
+    fn home_z_exit_margin(&self) -> f32 {
+        if self.home_exit_buffer {
+            HOME_Z_EXIT_MARGIN
+        } else {
+            0.0
+        }
+    }
+
+    /// Auto-Switch at `pos`: `Some(true)` to switch to Home (inside any Home's 3D cylinder),
+    /// `Some(false)` to switch to Outside (past every Home's cylinder plus the configured exit
     /// buffer), `None` to stay (no Homes, no change, or inside the exit buffer band).
     fn home_switch(&self, pos: Vec3) -> Option<bool> {
         if self.homes.is_empty() {
             return None;
         }
         let margin = self.home_exit_margin();
-        let inside = self.homes.iter().any(|h| h.contains(pos));
-        let outside = self.homes.iter().all(|h| h.left_with_margin(pos, margin));
+        let z_tol = self.home_z_tolerance;
+        let z_margin = self.home_z_exit_margin();
+        let inside = self.homes.iter().any(|h| h.contains_3d(pos, z_tol));
+        let outside = self.homes.iter().all(|h| h.left_3d(pos, margin, z_tol, z_margin));
         match self.in_home_zone {
             Some(true) if outside => Some(false),
             Some(false) | None if inside => Some(true),
@@ -1864,23 +2126,38 @@ impl LockState {
         }
     }
 
-    /// The Home `pos` is inside (the nearest one when several overlap).
+    /// The Home `pos` is inside (the nearest one when several overlap), respecting Z elevation.
     fn home_at(&self, pos: Vec3) -> Option<usize> {
+        let z_tol = self.home_z_tolerance;
         self.homes
             .iter()
             .enumerate()
-            .filter(|(_, h)| h.contains(pos))
+            .filter(|(_, h)| h.contains_3d(pos, z_tol))
             .min_by(|a, b| a.1.dist(pos).total_cmp(&b.1.dist(pos)))
             .map(|(i, _)| i)
     }
 
-    /// For the log: each Home's distance and radius from `pos`.
+    /// For the log: each Home's horizontal/vertical distance and cylinder bounds from `pos`.
     fn homes_summary(&self, pos: Vec3) -> String {
+        let z_tol = self.home_z_tolerance;
         let parts: Vec<String> = self
             .homes
             .iter()
             .enumerate()
-            .map(|(i, h)| format!("home {} {:.1} m (r {:.0})", i + 1, h.dist(pos), h.radius))
+            .map(|(i, h)| {
+                if z_tol > 0.0 {
+                    format!(
+                        "home {} xy {:.1} m dz {:.1} m (r {:.0}, z ±{:.1})",
+                        i + 1,
+                        h.xy_dist(pos),
+                        h.dz(pos),
+                        h.radius,
+                        z_tol
+                    )
+                } else {
+                    format!("home {} xy {:.1} m (r {:.0}, 2D)", i + 1, h.xy_dist(pos), h.radius)
+                }
+            })
             .collect();
         parts.join(", ")
     }
@@ -1901,9 +2178,12 @@ impl LockState {
         Some((self.homes.len() - 1, true))
     }
 
-    /// Whether `hash` is a sports/track top (including sports bras, excluding swimsuits).
+    /// Whether `hash` is a sports/track top (including sports bras, excluding swimsuits & towels).
     fn is_sports_top(&self, hash: u32) -> bool {
-        if !self.sports_pieces.contains(&hash) || self.special_pieces.contains(&hash) {
+        if !self.sports_pieces.contains(&hash)
+            || self.towel_pieces.contains(&hash)
+            || self.swim_pieces.contains(&hash)
+        {
             return false;
         }
         self.piece_slots.get(&hash) == Some(&Slot::Shirt) || self.bra_pieces.contains(&hash)
@@ -1911,7 +2191,10 @@ impl LockState {
 
     /// Whether `hash` is a sports/track bottom (shorts, track pants, base sports bottoms).
     fn is_sports_bottom(&self, hash: u32) -> bool {
-        if !self.sports_pieces.contains(&hash) || self.special_pieces.contains(&hash) {
+        if !self.sports_pieces.contains(&hash)
+            || self.towel_pieces.contains(&hash)
+            || self.swim_pieces.contains(&hash)
+        {
             return false;
         }
         self.piece_slots.get(&hash) == Some(&Slot::Pants)
@@ -1932,12 +2215,12 @@ impl LockState {
     /// Detects a single-tick transition where GTA VI auto-equips its default gym outfit (e.g.
     /// stepping onto home gym equipment): newly added items contain BOTH a sports top and sports
     /// bottom, OR a sports bottom while stripping the previous shirt. Ignores sports socks alone,
-    /// swimsuits, and outfits that already match the player's saved Workout preset.
+    /// swimsuits/towels/sleepwear, and outfits that already match the player's saved Workout preset.
     fn is_game_gym_outfit_swap(&self, prev: &[Item], cur: &[Item], workout_preset: &[Item]) -> bool {
         if prev.is_empty() || prev == cur || self.sports_pieces.is_empty() {
             return false;
         }
-        if self.is_special_event_outfit(cur) {
+        if self.detect_special_events(cur, SpecialEvents::default()).any() {
             return false;
         }
         // Already wearing the player's own Workout preset.
@@ -2060,8 +2343,10 @@ impl LockState {
         if self.auto_home_outside && !self.homes.is_empty() {
             if let Some(p) = pos {
                 let margin = self.home_exit_margin();
-                let inside_home = self.homes.iter().any(|h| h.contains(p));
-                let outside_all = self.homes.iter().all(|h| h.left_with_margin(p, margin));
+                let z_tol = self.home_z_tolerance;
+                let z_margin = self.home_z_exit_margin();
+                let inside_home = self.homes.iter().any(|h| h.contains_3d(p, z_tol));
+                let outside_all = self.homes.iter().all(|h| h.left_3d(p, margin, z_tol, z_margin));
                 let now_home = if inside_home {
                     true
                 } else if outside_all {
@@ -2183,7 +2468,7 @@ impl LockState {
         if !in_effective_gym {
             self.workout_suppressed_gym.remove(&key);
         }
-        let special = self.allow_special_events && self.is_special_event_outfit(cur_items);
+        let special = self.special_allowed_for(cur_items, signals.live_special);
 
         // Active workout session for `who`: enforce Workout preset and handle clean debounced exit.
         if let Some(mut session) = self.workout_sessions.remove(&key) {
@@ -2362,7 +2647,7 @@ impl LockState {
     }
 
     /// Whether `interior_hash` or `pos` lies inside a detected public gym or player-marked gym spot
-    /// for `who` (applying exit margin when `who` is already in a `GymZone` session).
+    /// for `who` (applying exit margin & Z elevation tolerance when `who` is outdoors).
     fn in_gym_zone_for(&self, who: Character, interior_hash: Option<u64>, pos: Option<Vec3>) -> bool {
         if let Some(h) = interior_hash {
             if self.detected_gym_interiors.contains(&h)
@@ -2372,16 +2657,17 @@ impl LockState {
             }
         }
         if let Some(p) = pos {
-            let margin = if self
+            let in_session = self
                 .workout_sessions
                 .get(&who.key())
-                .is_some_and(|s| s.trigger == WorkoutTrigger::GymZone)
-            {
-                GYM_EXIT_MARGIN
+                .is_some_and(|s| s.trigger == WorkoutTrigger::GymZone);
+            let margin = if in_session { GYM_EXIT_MARGIN } else { 0.0 };
+            let z_tol = if self.home_z_tolerance > 0.0 && in_session {
+                self.home_z_tolerance + HOME_Z_EXIT_MARGIN
             } else {
-                0.0
+                self.home_z_tolerance
             };
-            if self.gyms.iter().any(|z| z.contains_outdoor(p, margin)) {
+            if self.gyms.iter().any(|z| z.contains_outdoor_3d(p, margin, z_tol)) {
                 return true;
             }
         }
@@ -2395,7 +2681,8 @@ impl LockState {
     }
 
     /// True when the companion protagonist at `(other_interior, other_pos)` is in the same gym as
-    /// the active player (same gym interior, or within `DEFAULT_GYM_RADIUS` of an outdoor gym).
+    /// the active player (same gym interior, or within `DEFAULT_GYM_RADIUS` and Z tolerance of an
+    /// outdoor gym).
     fn companion_shares_player_gym(&self, other_interior: Option<u64>, other_pos: Option<Vec3>) -> bool {
         let Some((p_int, p_pos)) = self.last_player_gym_context else {
             return false;
@@ -2407,7 +2694,11 @@ impl LockState {
             return false;
         }
         match (p_pos, other_pos) {
-            (Some(a), Some(b)) => a.distance(b) <= DEFAULT_GYM_RADIUS,
+            (Some(a), Some(b)) => {
+                let xy = Vec3::new(a.x - b.x, a.y - b.y, 0.0).length();
+                xy <= DEFAULT_GYM_RADIUS
+                    && (self.home_z_tolerance <= 0.0 || (a.z - b.z).abs() <= self.home_z_tolerance)
+            }
             _ => false,
         }
     }
@@ -2426,7 +2717,11 @@ impl LockState {
             self.gyms.push(GymZone::Interior(h));
             return Ok((true, true));
         }
-        if let Some(idx) = self.gyms.iter().position(|z| z.contains_outdoor(pos, 0.0)) {
+        if let Some(idx) = self
+            .gyms
+            .iter()
+            .position(|z| z.contains_outdoor_3d(pos, 0.0, self.home_z_tolerance))
+        {
             self.gyms.remove(idx);
             return Ok((false, false));
         }
@@ -2576,7 +2871,11 @@ fn snapshot_current(g: &Game<'_>, st: &mut LockState) -> Result<usize> {
 /// Puts `items` on the player through the shared pipeline; then runs Outfit Lock's own follow-up
 /// (grace window, optional heat clear, notification).
 fn apply_items(g: &Game<'_>, app: &App, items: Vec<Item>, announce: bool, clear_heat: bool, reason: &'static str) -> Result<()> {
-    let notify = announce || app.lock.borrow().notify_on_restore;
+    let notify = {
+        let mut st = app.lock.borrow_mut();
+        st.last_apply_ms = g.now_ms();
+        announce || st.notify_on_restore
+    };
     let lock = Rc::clone(&app.lock);
     shared::apply(
         g,
@@ -2589,6 +2888,7 @@ fn apply_items(g: &Game<'_>, app: &App, items: Vec<Item>, announce: bool, clear_
 fn finish_apply(g: &Game<'_>, state: &Rc<RefCell<LockState>>, notify: bool, clear_heat: bool, reason: &'static str, res: Result<()>) {
     let mut st = state.borrow_mut();
     st.cooldown = COOLDOWN_TICKS;
+    st.last_apply_ms = g.now_ms();
     match res {
         Ok(()) => {
             viper::log!("outfit-lock: restored ({reason})");
@@ -2725,13 +3025,18 @@ fn equip_preset_items_with_live(
     reason: &'static str,
 ) -> Result<()> {
     let state = &app.lock;
-    let (target, changed) = {
+    let (target, changed, should_persist_lock) = {
         let mut st = state.borrow_mut();
-        plan_preset_equip(&mut st, model, cur_items, preset_items)
+        let (target, changed) = plan_preset_equip(&mut st, model, cur_items, preset_items);
+        // Only update/persist `locked_items` on manual equip (`announce`) or when a lock mode is
+        // actually active — automatic Home/Outside threshold swaps with lock OFF perform ZERO
+        // `store.txt` disk writes.
+        let persist = announce || st.full_lock || st.slot_locks.iter().any(|&b| b);
+        (target, changed, persist)
     };
-    // Always defer store serialization off the swap frame so `FlushFileBuffers` / `MoveFileExW`
-    // never fires during clothing streaming or preset application.
-    set_locked_items_deferred(g, state, model, target.clone());
+    if should_persist_lock {
+        set_locked_items_deferred(g, state, model, target.clone());
+    }
     if !changed {
         if announce {
             let _ = g.notify(&TR.f("lock.restored", &[("what", &reason_text(reason))]));
@@ -2739,6 +3044,133 @@ fn equip_preset_items_with_live(
         return Ok(());
     }
     apply_items(g, app, target, announce, true, reason)
+}
+
+/// Reads GTA VI's live special-event state (swimwear / sleepwear / robes / shower or sleep
+/// AnimScenes and optionally running scripts) for `ped`.
+fn collect_live_special_events(
+    g: &Game<'_>,
+    state: &Rc<RefCell<LockState>>,
+    ped: &Ped<'_>,
+    active_scenes: &[u32],
+    check_scripts: bool,
+) -> SpecialEvents {
+    let (want_shower, want_swim, want_sleep) = {
+        let st = state.borrow();
+        (st.allow_shower, st.allow_swim, st.allow_sleep)
+    };
+    let mut ev = SpecialEvents::default();
+    if want_swim {
+        ev.swim = ped.is_wearing(CHARACTER_PLAYER_OUTFIT_SWIMWEAR).unwrap_or(false);
+    }
+    if want_sleep {
+        ev.sleep = ped.is_wearing(CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_01).unwrap_or(false)
+            || ped.is_wearing(CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_02).unwrap_or(false)
+            || ped.is_wearing(CHARACTER_PLAYER_OUTFIT_ROBES_001).unwrap_or(false);
+    }
+    if (want_shower || want_sleep) && !active_scenes.is_empty() {
+        let (sh, sl) = state
+            .borrow_mut()
+            .special_activity_from_hashes(active_scenes.iter().copied());
+        ev.shower |= sh;
+        ev.sleep |= sl;
+    }
+    if check_scripts && ((want_shower && !ev.shower) || (want_sleep && !ev.sleep)) {
+        let scripts = g.scripts();
+        let (sh, sl) = state
+            .borrow_mut()
+            .special_activity_from_hashes(scripts.into_iter().map(|s| s.name_hash()));
+        ev.shower |= sh;
+        ev.sleep |= sl;
+    }
+    ev
+}
+
+/// Pre-warms at most ONE upcoming contextual preset (Home, Outside, HomeOnly restore, or Workout)
+/// in the background while idle so crossing a doorway or stepping onto gym equipment applies via
+/// `shared::apply_to`'s instant prepared-request fast path with zero streaming stall!
+fn prewarm_next_preset(g: &Game<'_>, app: &App, who: Character, model: Model, cur_items: &[Item]) {
+    let now = g.now_ms();
+    if app.core.borrow().applying() {
+        return;
+    }
+    let candidates: Vec<Vec<Item>> = {
+        let mut st = app.lock.borrow_mut();
+        if now.saturating_sub(st.last_prewarm_ms) < PREWARM_INTERVAL_MS
+            || now.saturating_sub(st.last_apply_ms) < PREWARM_INTERVAL_MS
+        {
+            return;
+        }
+        st.last_prewarm_ms = now;
+        let mut out: Vec<Vec<Item>> = Vec::new();
+        let key = who.key();
+        // 1. Next Home <-> Outside transition target.
+        if st.auto_home_outside && !st.homes.is_empty() {
+            match st.in_home_zone {
+                Some(true) => match st.home_switch_mode {
+                    HomeSwitchMode::HomeOnly => {
+                        if let Some(sess) = st.home_only_sessions.get(&key) {
+                            if !sess.pre_home_items.is_empty() {
+                                let target = st.merge_workout_target(model, cur_items, &sess.pre_home_items);
+                                out.push(target);
+                            }
+                        }
+                    }
+                    HomeSwitchMode::Both | HomeSwitchMode::OutsideOnly => {
+                        let preset = st.preset(who, PresetKind::Outside);
+                        if !preset.is_empty() {
+                            let (target, changed) = plan_preset_equip(&mut st, model, cur_items, preset);
+                            if changed {
+                                out.push(target);
+                            }
+                        }
+                    }
+                },
+                Some(false) | None => {
+                    let kind = match st.home_switch_mode {
+                        HomeSwitchMode::Both | HomeSwitchMode::HomeOnly => PresetKind::Home,
+                        HomeSwitchMode::OutsideOnly => PresetKind::Outside,
+                    };
+                    let preset = st.preset(who, kind);
+                    if !preset.is_empty() {
+                        let (target, changed) = plan_preset_equip(&mut st, model, cur_items, preset);
+                        if changed {
+                            out.push(target);
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Next Workout or post-Workout restore target.
+        if st.auto_workout {
+            if let Some(sess) = st.workout_sessions.get(&key) {
+                if !sess.restore_items.is_empty() {
+                    let target = st.merge_workout_target(model, cur_items, &sess.restore_items);
+                    out.push(target);
+                }
+            } else {
+                let preset = st.preset(who, PresetKind::Workout);
+                if !preset.is_empty() {
+                    let (target, changed) = plan_preset_equip(&mut st, model, cur_items, preset);
+                    if changed {
+                        out.push(target);
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    for target in candidates {
+        if target.is_empty() || target == cur_items {
+            continue;
+        }
+        if app.core.borrow().has_prepared(&target) {
+            continue;
+        }
+        let _ = shared::prewarm(g, &app.core, target);
+        break;
+    }
 }
 
 /// Reads GTA VI's live workout/gym signals for the player:
@@ -2755,10 +3187,23 @@ fn collect_workout_signals(
 ) -> WorkoutSignals {
     let pos = me.position().ok();
     let mut activity = me.is_wearing(CHARACTER_PLAYER_OUTFIT_WORKOUT).unwrap_or(false);
-    if !activity {
-        let scripts = g.scripts();
+    let mut live_special = collect_live_special_events(g, state, me, active_scenes, false);
+
+    let poll_scripts = {
         let mut st = state.borrow_mut();
-        activity = st.any_workout_hash(scripts.into_iter().map(|s| s.name_hash()));
+        st.workout_poll_parity = !st.workout_poll_parity;
+        st.workout_poll_parity || st.has_workout_session(who)
+    };
+    if !activity && poll_scripts {
+        let scripts = g.scripts();
+        let hashes: Vec<u32> = scripts.into_iter().map(|s| s.name_hash()).collect();
+        let mut st = state.borrow_mut();
+        activity = st.any_workout_hash(hashes.iter().copied());
+        if st.allow_shower || st.allow_sleep {
+            let (sh, sl) = st.special_activity_from_hashes(hashes.iter().copied());
+            live_special.shower |= sh;
+            live_special.sleep |= sl;
+        }
     }
     if !activity && !active_scenes.is_empty() {
         let mut st = state.borrow_mut();
@@ -2774,11 +3219,18 @@ fn collect_workout_signals(
             let now = g.now_ms();
             let should_scan = {
                 let mut st = state.borrow_mut();
-                // Never run a full ped-pool gym staff scan inside one of the player's saved Homes
-                // (avoids hitching on Home threshold crossings; home gym equipment uses Signals A/B).
-                let inside_saved_home = pos.is_some_and(|p| st.homes.iter().any(|h| h.contains(p)));
+                let z_tol = st.home_z_tolerance;
+                let inside_saved_home = pos.is_some_and(|p| st.homes.iter().any(|h| h.contains_3d(p, z_tol)));
+                if inside_saved_home {
+                    st.home_interiors.insert(int_hash);
+                }
+                // Never run a full ped-pool gym staff scan inside a Home building (apartment,
+                // hallway, lobby, garage) or right after an outfit swap!
+                let is_home_building = inside_saved_home || st.home_interiors.contains(&int_hash);
+                let recent_apply = now.saturating_sub(st.last_apply_ms) < 2_500;
                 let entered_new_interior = st.last_gym_scan_interior != Some(int_hash);
-                if !inside_saved_home
+                if !is_home_building
+                    && !recent_apply
                     && st.workout_mode == WorkoutMode::EquipmentAndGyms
                     && (entered_new_interior || now.saturating_sub(st.last_gym_scan_ms) >= GYM_STAFF_SCAN_MS)
                 {
@@ -2822,6 +3274,7 @@ fn collect_workout_signals(
         interior_hash,
         in_gym_zone,
         pos,
+        live_special,
     }
 }
 
@@ -2830,13 +3283,12 @@ fn collect_workout_signals(
 /// Outfits") no cutscene plays. Returns whether it started dressing the player.
 pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[Item], active_scenes: &[u32]) -> bool {
     let state = &app.lock;
-    let (full_lock, has_slot_locks, locked_model, allow_special, auto_home) = {
+    let (full_lock, has_slot_locks, locked_model, auto_home) = {
         let st = state.borrow();
         (
             st.full_lock,
             st.slot_locks.iter().any(|&b| b),
             st.locked_model,
-            st.allow_special_events,
             st.auto_home_outside,
         )
     };
@@ -2913,8 +3365,10 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
             }
             WorkoutAction::None => {
                 // While an automatic workout session is active for `who`, pause Home <-> Outside
-                // and normal lock restoration so they don't fight the Workout preset.
+                // and normal lock restoration so they don't fight the Workout preset (and pre-warm
+                // the restore outfit in the background so finishing the workout is instant).
                 if state.borrow().has_workout_session(who) {
+                    prewarm_next_preset(g, app, who, model, cur_items);
                     return false;
                 }
             }
@@ -2925,7 +3379,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         let _ = collect_workout_signals(g, state, who, me, active_scenes);
     }
 
-    // Auto-switch Home <-> Outside preset (respecting HomeSwitchMode and Home Exit Buffer).
+    // Auto-switch Home <-> Outside preset (respecting 3D Z elevation, HomeSwitchMode, and Exit Buffer).
     if auto_home {
         if let Ok(pos) = me.position() {
             let (action, summary) = {
@@ -2986,10 +3440,8 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         }
     }
 
-    if (!full_lock && !has_slot_locks) || Some(model) != locked_model {
-        return false;
-    }
-    if !state.borrow().has_snapshot() {
+    if (!full_lock && !has_slot_locks) || Some(model) != locked_model || !state.borrow().has_snapshot() {
+        prewarm_next_preset(g, app, who, model, cur_items);
         return false;
     }
 
@@ -2998,14 +3450,9 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         st.refresh_active_locked_slots(who);
     }
 
-    // Pause auto-restore during shower/towel/swimsuit/scuba events when enabled.
-    if allow_special && state.borrow().is_special_event_outfit(cur_items) {
-        return false;
-    }
-
     // Every mode builds its target, then takes body/genital hair and piercings from the live ped
     // (or puts back what a forced change stripped). A restore runs when the locked part drifted
-    // or a live-kept piece went missing in a forced change.
+    // and no allowed special event (Shower / Towel / Swim / Sleep) is active.
     let action: Option<(Vec<Item>, &'static str)> = {
         let st = state.borrow();
         let effective_locked = st
@@ -3042,10 +3489,17 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         }
     };
     if let Some((target, reason)) = action {
+        // Only check live Shower / Towel / Swim / Sleep events when drift is actually detected
+        // (zero steady-state script/native overhead on idle ticks!).
+        let live_special = collect_live_special_events(g, state, me, active_scenes, true);
+        if state.borrow().special_allowed_for(cur_items, live_special) {
+            return false;
+        }
         viper::log!("outfit-lock: detected {reason} change; restoring");
         let _ = apply_items(g, app, target, false, false, reason);
         return true;
     }
+    prewarm_next_preset(g, app, who, model, cur_items);
     false
 }
 
@@ -3235,8 +3689,10 @@ impl LockState {
             if let Some(p) = pos {
                 let key = who.key();
                 let margin = self.home_exit_margin();
-                let inside = self.homes.iter().any(|h| h.contains(p));
-                let outside = self.homes.iter().all(|h| h.left_with_margin(p, margin));
+                let z_tol = self.home_z_tolerance;
+                let z_margin = self.home_z_exit_margin();
+                let inside = self.homes.iter().any(|h| h.contains_3d(p, z_tol));
+                let outside = self.homes.iter().all(|h| h.left_3d(p, margin, z_tol, z_margin));
                 let prev_home = self.other_in_home.get(&key).copied();
                 let now_home = if inside {
                     Some(true)
@@ -3384,6 +3840,7 @@ impl LockState {
     /// `(other_interior, pos)` with live `cur` items and optional workout `activity`.
     /// Returns `Some((target, reason, intentional_transition))` when the companion should be dressed.
     /// Pure (no game calls) so simultaneous Jason + Lucia gym/Home transitions are unit-tested.
+    #[cfg(test)]
     fn evaluate_other_lead(
         &mut self,
         other_who: Character,
@@ -3392,6 +3849,27 @@ impl LockState {
         other_interior: Option<u64>,
         pos: Option<Vec3>,
         workout_activity: bool,
+    ) -> Option<(Vec<Item>, &'static str, bool)> {
+        self.evaluate_other_lead_with_special(
+            other_who,
+            other_model,
+            cur,
+            other_interior,
+            pos,
+            workout_activity,
+            SpecialEvents::default(),
+        )
+    }
+
+    fn evaluate_other_lead_with_special(
+        &mut self,
+        other_who: Character,
+        other_model: Model,
+        cur: &[Item],
+        other_interior: Option<u64>,
+        pos: Option<Vec3>,
+        workout_activity: bool,
+        live_special: SpecialEvents,
     ) -> Option<(Vec<Item>, &'static str, bool)> {
         self.refresh_piece_slots_for(cur);
         let LockState { kept, kept_kinds, .. } = self;
@@ -3412,6 +3890,7 @@ impl LockState {
                 interior_hash: other_interior,
                 in_gym_zone,
                 pos,
+                live_special,
             };
             match self.evaluate_workout_with_cadence(
                 other_who,
@@ -3454,7 +3933,7 @@ impl LockState {
         match self.other_lead_decision(other_who, cur, pos)? {
             OtherDecision::ZoneTransition { items, reason } => {
                 self.refresh_piece_slots_for(&items);
-                if self.allow_special_events && self.is_special_event_outfit(cur) {
+                if self.special_allowed_for(cur, live_special) {
                     return None;
                 }
                 let mut target = self.merge_workout_target(other_model, cur, &items);
@@ -3464,7 +3943,7 @@ impl LockState {
             }
             OtherDecision::Enforce { items, reason } => {
                 self.refresh_piece_slots_for(&items);
-                if self.allow_special_events && self.is_special_event_outfit(cur) {
+                if self.special_allowed_for(cur, live_special) {
                     return None;
                 }
                 let target = self.other_lead_target(other_model, cur, &items)?;
@@ -3527,6 +4006,7 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model) -> bool {
         .and_then(shared::interior_info)
         .map(|(_, h)| h);
     let workout_activity = ped.is_wearing(CHARACTER_PLAYER_OUTFIT_WORKOUT).unwrap_or(false);
+    let other_live_special = collect_live_special_events(g, state, ped, &[], false);
     let (target, reason) = {
         let mut st = state.borrow_mut();
         if st.other.seen != Some(addr) {
@@ -3542,9 +4022,15 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model) -> bool {
             viper::log!("outfit-lock: {}'s outfit changed:{}", other_who.name(), outfit_diff(&st.other.last_items, &cur));
         }
         st.other.last_items = cur.clone();
-        let Some((target, reason, intentional)) =
-            st.evaluate_other_lead(other_who, other_model, &cur, other_interior, pos, workout_activity)
-        else {
+        let Some((target, reason, intentional)) = st.evaluate_other_lead_with_special(
+            other_who,
+            other_model,
+            &cur,
+            other_interior,
+            pos,
+            workout_activity,
+            other_live_special,
+        ) else {
             return false;
         };
         if !intentional {
@@ -3610,7 +4096,7 @@ pub fn rows(st: &LockState) -> Vec<Row> {
     } else {
         TR.t("lock.full_desc_new_all")
     };
-    let mut rows = Vec::with_capacity(20);
+    let mut rows = Vec::with_capacity(23);
     rows.push(enabled);
     rows.push(Row::toggle(full_label, st.full_lock).description(full_desc));
     rows.push(Row::toggle(TR.t("lock.clothing_only"), st.clothing_only).description(TR.t("lock.clothing_only_desc")));
@@ -3623,7 +4109,10 @@ pub fn rows(st: &LockState) -> Vec<Row> {
         rows.push(Row::toggle(slot.label_tr(), st.slot_locks[slot as usize]).description(slot_desc));
     }
     rows.push(Row::submenu(TR.t("lock.presets")).description(TR.t("lock.presets_desc")));
-    rows.push(Row::toggle(TR.t("lock.allow_special"), st.allow_special_events).description(TR.t("lock.allow_special_desc")));
+    rows.push(Row::toggle(TR.t("lock.allow_shower"), st.allow_shower).description(TR.t("lock.allow_shower_desc")));
+    rows.push(Row::toggle(TR.t("lock.allow_towel"), st.allow_towel).description(TR.t("lock.allow_towel_desc")));
+    rows.push(Row::toggle(TR.t("lock.allow_swim"), st.allow_swim).description(TR.t("lock.allow_swim_desc")));
+    rows.push(Row::toggle(TR.t("lock.allow_sleep"), st.allow_sleep).description(TR.t("lock.allow_sleep_desc")));
     rows.push(Row::toggle(TR.t("lock.allow_cutscene"), st.allow_cutscenes).description(TR.t("lock.allow_cutscene_desc")));
     rows.push(Row::toggle(TR.t("lock.keep_anchor"), st.keep_anchor_accessory).description(TR.t("lock.keep_anchor_desc")));
     rows.push(Row::toggle(TR.t("lock.other_lead"), st.other_lead).description(TR.t("lock.other_lead_desc")));
@@ -3656,7 +4145,7 @@ fn preset_rows(st: &LockState) -> Vec<Row> {
         &[("who", &name)],
     );
     let save_desc = TR.f("lock.save_desc", &[("who", &name)]);
-    let mut rows = Vec::with_capacity(15);
+    let mut rows = Vec::with_capacity(16);
     for kind in PresetKind::ALL {
         let preset = kind.name_tr();
         rows.push(
@@ -3687,6 +4176,11 @@ fn preset_rows(st: &LockState) -> Vec<Row> {
             "lock.home_exit_buffer_desc",
             &[("margin", &metres(HOME_EXIT_MARGIN))],
         )),
+    );
+    rows.push(
+        Row::action(TR.t("lock.home_z"))
+            .detail(format_z_tolerance_label(st.home_z_tolerance))
+            .description(TR.t("lock.home_z_desc")),
     );
     rows.push(Row::toggle(TR.t("lock.auto_workout"), st.auto_workout).description(TR.t("lock.auto_workout_desc")));
     rows.push(
@@ -3732,10 +4226,10 @@ fn metres(v: f32) -> String {
     format!("{v:.0}")
 }
 
-/// The Homes page: "Add Current Spot as a Home", "Home Exit Buffer", then each Home with its
-/// radius and how far the player (at `pos`) is from it.
+/// The Homes page: "Add Current Spot as a Home", "Home Exit Buffer", "Home Elevation", then each
+/// Home with its radius and how far the player (at `pos`) is from it.
 fn homes_rows(st: &LockState, pos: Option<Vec3>) -> Vec<Row> {
-    let mut rows = Vec::with_capacity(st.homes.len() + 2);
+    let mut rows = Vec::with_capacity(st.homes.len() + 3);
     rows.push(
         Row::action(TR.t("lock.add_home"))
             .detail(homes_count(st))
@@ -3746,6 +4240,11 @@ fn homes_rows(st: &LockState, pos: Option<Vec3>) -> Vec<Row> {
             "lock.home_exit_buffer_desc",
             &[("margin", &metres(HOME_EXIT_MARGIN))],
         )),
+    );
+    rows.push(
+        Row::action(TR.t("lock.home_z"))
+            .detail(format_z_tolerance_label(st.home_z_tolerance))
+            .description(TR.t("lock.home_z_desc")),
     );
     let here = pos.and_then(|p| st.home_at(p));
     let margin = st.home_exit_margin();
@@ -3919,18 +4418,70 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
         }
         Event::Toggled {
             page: MAIN,
-            row: ROW_ALLOW_SPECIAL,
+            row: ROW_ALLOW_SHOWER,
             on,
         } => {
             {
                 let mut st = app.lock.borrow_mut();
-                st.allow_special_events = on;
+                st.allow_shower = on;
                 st.save(g);
+                st.save_setting(g, SETTING_ALLOW_SHOWER, on);
             }
             let _ = g.notify(&TR.t(if on {
-                "lock.allow_special_on"
+                "lock.allow_shower_on"
             } else {
-                "lock.allow_special_off"
+                "lock.allow_shower_off"
+            }));
+        }
+        Event::Toggled {
+            page: MAIN,
+            row: ROW_ALLOW_TOWEL,
+            on,
+        } => {
+            {
+                let mut st = app.lock.borrow_mut();
+                st.allow_towel = on;
+                st.save(g);
+                st.save_setting(g, SETTING_ALLOW_TOWEL, on);
+            }
+            let _ = g.notify(&TR.t(if on {
+                "lock.allow_towel_on"
+            } else {
+                "lock.allow_towel_off"
+            }));
+        }
+        Event::Toggled {
+            page: MAIN,
+            row: ROW_ALLOW_SWIM,
+            on,
+        } => {
+            {
+                let mut st = app.lock.borrow_mut();
+                st.allow_swim = on;
+                st.save(g);
+                st.save_setting(g, SETTING_ALLOW_SWIM, on);
+            }
+            let _ = g.notify(&TR.t(if on {
+                "lock.allow_swim_on"
+            } else {
+                "lock.allow_swim_off"
+            }));
+        }
+        Event::Toggled {
+            page: MAIN,
+            row: ROW_ALLOW_SLEEP,
+            on,
+        } => {
+            {
+                let mut st = app.lock.borrow_mut();
+                st.allow_sleep = on;
+                st.save(g);
+                st.save_setting(g, SETTING_ALLOW_SLEEP, on);
+            }
+            let _ = g.notify(&TR.t(if on {
+                "lock.allow_sleep_on"
+            } else {
+                "lock.allow_sleep_off"
             }));
         }
         Event::Toggled {
@@ -3958,7 +4509,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 let mut st = app.lock.borrow_mut();
                 st.keep_anchor_accessory = on;
                 st.save(g);
-                st.save_auto_settings(g);
+                st.save_setting(g, SETTING_KEEP_ANCHOR, on);
             }
             let _ = g.notify(&TR.t(if on {
                 "lock.keep_anchor_on"
@@ -4235,7 +4786,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.home_only_sessions.clear();
                 st.other_in_home.clear();
                 st.save(g);
-                st.save_auto_settings(g);
+                st.save_setting(g, SETTING_HOME_SWITCH_MODE, st.home_switch_mode.key());
                 st.home_switch_mode
             };
             let _ = g.notify(&TR.f("lock.home_mode_set", &[("mode", &mode.label_tr())]));
@@ -4257,7 +4808,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.in_home_zone = None;
                 st.other_in_home.clear();
                 st.save(g);
-                st.save_auto_settings(g);
+                st.save_setting(g, SETTING_HOME_EXIT_BUFFER, on);
             }
             let msg = if on {
                 TR.f("lock.home_exit_buffer_on", &[("margin", &metres(HOME_EXIT_MARGIN))])
@@ -4265,6 +4816,26 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 TR.t("lock.home_exit_buffer_off")
             };
             let _ = g.notify(&msg);
+            refresh(g, app, menu);
+        }
+        Event::Selected {
+            page: PRESETS,
+            row: PROW_HOME_Z_TOLERANCE,
+        }
+        | Event::Selected {
+            page: HOMES,
+            row: HROW_Z_TOLERANCE,
+        } => {
+            let z_tol = {
+                let mut st = app.lock.borrow_mut();
+                st.home_z_tolerance = next_home_z_tolerance(st.home_z_tolerance);
+                st.in_home_zone = None;
+                st.other_in_home.clear();
+                st.save(g);
+                st.save_setting(g, SETTING_HOME_Z_TOLERANCE, format!("{:.1}", st.home_z_tolerance));
+                st.home_z_tolerance
+            };
+            let _ = g.notify(&TR.f("lock.home_z_set", &[("z", &format_z_tolerance_label(z_tol))]));
             refresh(g, app, menu);
         }
         Event::Toggled {
@@ -4279,7 +4850,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                     st.cancel_all_workout_sessions(false);
                 }
                 st.save(g);
-                st.save_auto_settings(g);
+                st.save_setting(g, SETTING_AUTO_WORKOUT, on);
             }
             app.sync_watcher(g);
             let _ = g.notify(&TR.t(if on {
@@ -4298,7 +4869,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.workout_mode = st.workout_mode.next();
                 st.workout_zone_ticks.clear();
                 st.save(g);
-                st.save_auto_settings(g);
+                st.save_setting(g, SETTING_WORKOUT_MODE, st.workout_mode.key());
                 st.workout_mode
             };
             let _ = g.notify(&TR.f("lock.workout_mode_set", &[("mode", &mode.label_tr())]));
@@ -6445,6 +7016,7 @@ mod tests {
             interior_hash: Some(gym_int),
             in_gym_zone: true,
             pos: Some(gym_pos),
+            live_special: SpecialEvents::default(),
         };
         st.last_player_gym_context = Some((Some(gym_int), Some(gym_pos)));
 
@@ -6488,6 +7060,7 @@ mod tests {
             interior_hash: None,
             in_gym_zone: false,
             pos: Some(outside_pos),
+            live_special: SpecialEvents::default(),
         };
         st.last_player_gym_context = None;
 
@@ -6878,5 +7451,173 @@ mod tests {
         // After QUICK_GEAR_UNEQUIP_GRACE_MS elapses, grace cleanly expires.
         st.core.borrow_mut().now = 10_400 + QUICK_GEAR_UNEQUIP_GRACE_MS;
         assert_eq!(st.active_player_quick_gear_mask(), 0);
+    }
+
+    #[test]
+    fn home_elevation_z_bounds_reject_lobby_and_garage_and_support_unlimited_2d() {
+        let mut st = test_state();
+        st.auto_home_outside = true;
+        // Apartment marker on floor 3 at z = 30.0, horizontal radius 18 m, default Z tolerance ±3.5 m.
+        let apt = Home {
+            pos: Vec3::new(100.0, 200.0, 30.0),
+            radius: 18.0,
+        };
+        st.homes = vec![apt];
+        assert_eq!(st.home_z_tolerance, DEFAULT_HOME_Z_TOLERANCE);
+
+        // Same floor inside apartment -> inside Home.
+        assert_eq!(st.home_switch(Vec3::new(105.0, 200.0, 31.5)), Some(true));
+        st.in_home_zone = Some(true);
+
+        // Still on same floor within Z tolerance + 1 m exit buffer (dz = 4.2 m) -> stays inside.
+        assert_eq!(st.home_switch(Vec3::new(105.0, 200.0, 25.8)), None);
+
+        // Down in lobby (z = 22.0, dz = 8.0 m) or underground garage (z = 12.0, dz = 18.0 m),
+        // even directly beneath the marker (xy = 0 m!) -> cleanly switches to Outside!
+        assert_eq!(st.home_switch(Vec3::new(100.0, 200.0, 22.0)), Some(false));
+        assert_eq!(st.home_switch(Vec3::new(100.0, 200.0, 12.0)), Some(false));
+        assert_eq!(st.home_at(Vec3::new(100.0, 200.0, 12.0)), None);
+
+        // Rooftop above (z = 38.0, dz = 8.0 m) -> outside!
+        assert_eq!(st.home_switch(Vec3::new(100.0, 200.0, 38.0)), Some(false));
+
+        // Turning Home Exit Buffer OFF triggers immediately past exact Z tolerance (dz = 3.6 m > 3.5 m).
+        st.home_exit_buffer = false;
+        assert_eq!(st.home_switch(Vec3::new(100.0, 200.0, 26.4)), Some(false));
+
+        // Switching Home Elevation to Unlimited (0.0 = 2D) matches lobby & garage directly below.
+        st.home_z_tolerance = 0.0;
+        st.in_home_zone = Some(false);
+        assert_eq!(st.home_switch(Vec3::new(100.0, 200.0, 12.0)), Some(true));
+        assert_eq!(st.home_at(Vec3::new(100.0, 200.0, 12.0)), Some(0));
+
+        // Cycling through HOME_Z_TOLERANCES wraps cleanly back to 2.0 -> ... -> 0.0 -> 2.0.
+        let mut cur = HOME_Z_TOLERANCES[0];
+        for &expected in &HOME_Z_TOLERANCES[1..] {
+            cur = next_home_z_tolerance(cur);
+            assert_eq!(cur, expected);
+        }
+        assert_eq!(next_home_z_tolerance(0.0), HOME_Z_TOLERANCES[0]);
+
+        // Persistence round-trip for home_z_tolerance.
+        st.home_z_tolerance = 4.0;
+        let mut store = MemStore::default();
+        st.save_to(&mut store);
+        assert_eq!(store.get_str(KEY_HOME_Z_TOLERANCE).as_deref(), Some("4.0"));
+        let mut reloaded = test_state();
+        reloaded.load_from(&store);
+        assert_eq!(reloaded.home_z_tolerance, 4.0);
+        assert_eq!(parse_z_tolerance("unlimited"), Some(0.0));
+        assert_eq!(parse_z_tolerance("2d"), Some(0.0));
+        assert_eq!(parse_z_tolerance("3.5"), Some(3.5));
+
+        // Outdoor gym also respects home_z_tolerance.
+        let outdoor_gym = GymZone::Outdoor {
+            pos: Vec3::new(50.0, 50.0, 20.0),
+            radius: 25.0,
+        };
+        assert!(outdoor_gym.contains_outdoor_3d(Vec3::new(55.0, 50.0, 22.0), 0.0, 3.5));
+        assert!(!outdoor_gym.contains_outdoor_3d(Vec3::new(55.0, 50.0, 10.0), 0.0, 3.5));
+        assert!(outdoor_gym.contains_outdoor_3d(Vec3::new(55.0, 50.0, 10.0), 0.0, 0.0));
+    }
+
+    #[test]
+    fn independent_special_toggles_and_legacy_migration() {
+        // 1. Legacy `outfit_lock.allow_special = false` migrates cleanly to all 4 toggles = false.
+        let mut legacy_store = MemStore::default();
+        legacy_store.set_bool("outfit_lock.allow_special", false);
+        let mut migrated = test_state();
+        migrated.load_from(&legacy_store);
+        assert!(!migrated.allow_shower);
+        assert!(!migrated.allow_towel);
+        assert!(!migrated.allow_swim);
+        assert!(!migrated.allow_sleep);
+
+        // 2. Individual overrides persist independently without clobbering each other.
+        migrated.allow_shower = true;
+        migrated.allow_towel = false;
+        migrated.allow_swim = true;
+        migrated.allow_sleep = false;
+        let mut store = MemStore::default();
+        migrated.save_to(&mut store);
+        let mut reloaded = test_state();
+        reloaded.load_from(&store);
+        assert!(reloaded.allow_shower);
+        assert!(!reloaded.allow_towel);
+        assert!(reloaded.allow_swim);
+        assert!(!reloaded.allow_sleep);
+
+        // 3. Each category (Shower, Towel, Swim, Sleep) is gated strictly by its own toggle.
+        let mut core = Core::default();
+        let towel = item(GARMENT_TOWELSHOWER_MR1, 0);
+        let swimsuit = item(0x5501, 0);
+        let goggles = item(0x5502, 0);
+        let shirt = item(0x2001, 0);
+        let pants = item(0x3001, 0);
+        let shoes = item(0x5001, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (towel.hash, KIND_TOWEL),
+            (swimsuit.hash, KIND_SWIMSUIT),
+            (goggles.hash, KIND_GOGGLES),
+            (shirt.hash, 0xB717_4333),
+            (pants.hash, 0x1D4C_528A),
+            (shoes.hash, 0xD7C6_BADD),
+        ]);
+        let mut st = LockState::new(Rc::new(RefCell::new(core)));
+        st.refresh_piece_slots_for(&[towel, swimsuit, goggles, shirt, pants, shoes]);
+
+        let bare_shower = vec![item(0x9001, 0)]; // <= 2 items
+        let wearing_towel = vec![towel, item(0x9001, 0), item(0x9002, 0)];
+        let wearing_swim = vec![swimsuit, item(0x9001, 0), item(0x9002, 0)];
+        let wearing_regular = vec![shirt, pants, shoes];
+        let live_sleep = SpecialEvents {
+            sleep: true,
+            ..SpecialEvents::default()
+        };
+        let live_shower = SpecialEvents {
+            shower: true,
+            ..SpecialEvents::default()
+        };
+
+        // Shower only ON -> bare shower & live shower scene allowed; towel/swim/sleep blocked.
+        st.allow_shower = true;
+        st.allow_towel = false;
+        st.allow_swim = false;
+        st.allow_sleep = false;
+        assert!(st.special_allowed_for(&bare_shower, SpecialEvents::default()));
+        assert!(st.special_allowed_for(&wearing_regular, live_shower));
+        assert!(!st.special_allowed_for(&wearing_towel, SpecialEvents::default()));
+        assert!(!st.special_allowed_for(&wearing_swim, SpecialEvents::default()));
+        assert!(!st.special_allowed_for(&wearing_regular, live_sleep));
+
+        // Towel only ON -> towel allowed; bare shower/swim/sleep blocked.
+        st.allow_shower = false;
+        st.allow_towel = true;
+        assert!(st.special_allowed_for(&wearing_towel, SpecialEvents::default()));
+        assert!(!st.special_allowed_for(&bare_shower, SpecialEvents::default()));
+        assert!(!st.special_allowed_for(&wearing_swim, SpecialEvents::default()));
+        assert!(!st.special_allowed_for(&wearing_regular, live_sleep));
+
+        // Swim only ON -> swimsuit & goggles allowed; others blocked.
+        st.allow_towel = false;
+        st.allow_swim = true;
+        assert!(st.special_allowed_for(&wearing_swim, SpecialEvents::default()));
+        assert!(st.special_allowed_for(&[goggles, shirt, pants], SpecialEvents::default()));
+        assert!(!st.special_allowed_for(&wearing_towel, SpecialEvents::default()));
+        assert!(!st.special_allowed_for(&wearing_regular, live_sleep));
+
+        // Sleep only ON -> sleepwear / sleep action allowed; others blocked.
+        st.allow_swim = false;
+        st.allow_sleep = true;
+        assert!(st.special_allowed_for(&wearing_regular, live_sleep));
+        assert!(!st.special_allowed_for(&wearing_swim, SpecialEvents::default()));
+        assert!(!st.special_allowed_for(&wearing_towel, SpecialEvents::default()));
+        assert!(!st.special_allowed_for(&bare_shower, SpecialEvents::default()));
+
+        // Dynamic activity name matcher catches sleep/shower and rejects false positives.
+        assert_eq!(special_activity_kind_from_name("AWARD_ACTION_SLEEP_001"), (false, true));
+        assert_eq!(special_activity_kind_from_name("AWARD_ACTION_SHOWER_001"), (true, false));
+        assert_eq!(special_activity_kind_from_name("GARMENT_S01_TOWELSHOWER_MR1_002_001"), (false, false));
+        assert_eq!(special_activity_kind_from_name("ambient_sleeper_ped"), (false, false));
     }
 }

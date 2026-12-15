@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Outfit Tools Settings</title>
+<style>
+  :root {
+    --surface: rgba(255, 255, 255, 0.04);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.18);
+    --text: #f4f6fb;
+    --text-dim: #9aa4bf;
+    --text-muted: #687391;
+    --pink: #ff3e8a;
+    --amber: #ff9a44;
+    --cyan: #22d3ee;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: transparent;
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 2px;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 14px;
+  }
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    margin-bottom: 10px;
+  }
+  .toggle-list { display: flex; flex-direction: column; gap: 11px; }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .toggle-copy strong { display: block; font-size: 13px; font-weight: 600; }
+  .toggle-copy span { font-size: 11.5px; color: var(--text-dim); }
+  .switch { position: relative; display: inline-flex; align-items: center; cursor: pointer; flex-shrink: 0; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .track {
+    width: 40px; height: 22px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid var(--border-hi);
+    position: relative;
+    transition: background 0.18s ease;
+  }
+  .thumb {
+    position: absolute; top: 2px; left: 2px;
+    width: 16px; height: 16px; border-radius: 50%;
+    background: #fff;
+    transition: transform 0.18s ease;
+  }
+  .switch input:checked + .track {
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    border-color: transparent;
+  }
+  .switch input:checked + .track .thumb { transform: translateX(18px); }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 11px; font-weight: 500; color: var(--text-dim); }
+  input[type="text"], select {
+    width: 100%;
+    background: rgba(10, 12, 19, 0.85);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 7px 9px;
+    font-size: 12.5px;
+    outline: none;
+    transition: border-color 0.15s ease;
+  }
+  input[type="text"] { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
+  input[type="text"]:focus, select:focus { border-color: var(--pink); }
+  select option { background: #10131d; color: var(--text); }
+  .preview {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    background: rgba(10, 12, 19, 0.65);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+  .pill {
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(34, 211, 238, 0.14);
+    color: var(--cyan);
+    white-space: nowrap;
+  }
+  .actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 2px;
+  }
+  .status { font-size: 11.5px; color: var(--text-muted); }
+  .status.ok { color: var(--green); }
+  .status code { color: var(--text-dim); }
+  .btns { display: flex; gap: 8px; }
+  button {
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    padding: 7px 13px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.06);
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  button:hover { background: rgba(255, 255, 255, 0.11); }
+  button.primary {
+    border-color: transparent;
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    color: #fff;
+  }
+  button.primary:hover { filter: brightness(1.06); }
+</style>
+</head>
+<body>
+<div class="stack">
+  <div class="card">
+    <div class="section-title">Optional Activity Exceptions</div>
+    <div class="toggle-list">
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Allow Shower</strong>
+          <span>Pause Outfit Lock while showering instead of restoring over the shower state.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="allow_shower" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Allow Towel</strong>
+          <span>Pause Outfit Lock while wearing a bath or shower towel.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="allow_towel" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Allow Swim / Scuba</strong>
+          <span>Pause Outfit Lock while wearing swimwear or diving gear.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="allow_swim" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Allow Sleep</strong>
+          <span>Pause Outfit Lock while sleeping or wearing sleepwear / robes.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="allow_sleep" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Home &amp; Gym Zone Switching</div>
+    <div class="grid" style="margin-bottom: 12px;">
+      <div class="field">
+        <label for="home_z_tolerance">Home Elevation (Z) Bounds</label>
+        <select id="home_z_tolerance">
+          <option value="2.0">±2 m (Tight single floor)</option>
+          <option value="3.0">±3 m (Single floor)</option>
+          <option value="3.5" selected>±3.5 m (Default apartment floor)</option>
+          <option value="4.0">±4 m (High ceiling / loft)</option>
+          <option value="6.0">±6 m (Split-level / 2 floors)</option>
+          <option value="10.0">±10 m (Multi-story house)</option>
+          <option value="0.0">Unlimited (2D — ignore height)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="home_switch_mode">Home / Outside Mode</label>
+        <select id="home_switch_mode">
+          <option value="both" selected>Home &amp; Outside</option>
+          <option value="home_only">Home Only (Restore Previous)</option>
+          <option value="outside_only">Outside Only</option>
+        </select>
+      </div>
+    </div>
+    <div class="grid" style="margin-bottom: 12px;">
+      <div class="field">
+        <label for="workout_mode">Workout Trigger</label>
+        <select id="workout_mode">
+          <option value="equipment_and_gyms" selected>Equipment &amp; Gyms</option>
+          <option value="equipment_only">Equipment Only</option>
+        </select>
+      </div>
+      <div class="field" style="justify-content: center;">
+        <div class="toggle-row">
+          <div class="toggle-copy">
+            <strong>Home Exit Buffer (+6 m)</strong>
+            <span>Off = exact radius &amp; height</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="home_exit_buffer" checked /><span class="track"><span class="thumb"></span></span></label>
+        </div>
+      </div>
+    </div>
+    <div class="toggle-list">
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Auto-Switch Workout Outfit</strong>
+          <span>Equip saved Workout preset on gym equipment and inside gyms, then restore afterward.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="auto_workout" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Keep Anchor Accessory (Anti-Outfit-Reset)</strong>
+          <span>Keep 1 tiny accessory when a preset has 0 clothing so GTA VI won't reset to default clothes.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="keep_anchor_accessory" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Hotkeys</div>
+    <div class="grid-3">
+      <div class="field">
+        <label for="key_menu">Main Menu</label>
+        <input type="text" id="key_menu" value="F7" placeholder="F7" />
+      </div>
+      <div class="field">
+        <label for="key_npc_menu">NPC Unequip</label>
+        <input type="text" id="key_npc_menu" value="Numpad5" placeholder="Numpad5" />
+      </div>
+      <div class="field">
+        <label for="key_layers_menu">Outfit Layers</label>
+        <input type="text" id="key_layers_menu" value="None" placeholder="None" />
+      </div>
+    </div>
+  </div>
+
+  <div class="preview">
+    <span id="previewText">Shower / Towel / Swim / Sleep allowed · Home Z ±3.5 m</span>
+    <span id="previewBadge" class="pill">F7 Menu</span>
+  </div>
+
+  <div class="actions">
+    <div id="status" class="status">Saved to <code>mods/viper_outfit_lock.toml</code></div>
+    <div class="btns">
+      <button type="button" id="resetBtn">Defaults</button>
+      <button type="button" id="saveBtn" class="primary">Apply Settings</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  function boolOr(val, fallback) {
+    return val === undefined ? fallback : Boolean(val);
+  }
+
+  function normalizeZ(raw) {
+    if (raw === undefined || raw === null || raw === "") return "3.5";
+    const s = String(raw).trim().toLowerCase();
+    if (s === "unlimited" || s === "2d" || s === "off" || s === "0" || s === "0.0") return "0.0";
+    const n = Number(s);
+    if (!Number.isFinite(n) || n < 0) return "3.5";
+    const valid = ["2.0", "3.0", "3.5", "4.0", "6.0", "10.0", "0.0"];
+    const fmt = n.toFixed(1);
+    return valid.includes(fmt) ? fmt : "3.5";
+  }
+
+  function updatePreview() {
+    const allowed = [
+      $("allow_shower").checked && "Shower",
+      $("allow_towel").checked && "Towel",
+      $("allow_swim").checked && "Swim",
+      $("allow_sleep").checked && "Sleep",
+    ].filter(Boolean);
+    const zVal = $("home_z_tolerance").value;
+    const zText = zVal === "0.0" ? "2D Unlimited" : `±${Number(zVal)} m`;
+    const allowText = allowed.length ? `${allowed.join(" / ")} allowed` : "Strict lock (no exceptions)";
+    const menu = $("key_menu").value.trim() || "F7";
+    $("previewText").textContent = `${allowText} · Home Z ${zText}`;
+    $("previewBadge").textContent = `${menu} Menu`;
+  }
+
+  function applyState(parsed) {
+    const keys = parsed.keys || {};
+    const mod = parsed.mod || {};
+    $("key_menu").value = keys.menu || "F7";
+    $("key_npc_menu").value = keys.npc_menu || "Numpad5";
+    $("key_layers_menu").value = keys.layers_menu || "None";
+    $("allow_shower").checked = boolOr(mod.allow_shower, true);
+    $("allow_towel").checked = boolOr(mod.allow_towel, true);
+    $("allow_swim").checked = boolOr(mod.allow_swim, true);
+    $("allow_sleep").checked = boolOr(mod.allow_sleep, true);
+    $("home_z_tolerance").value = normalizeZ(mod.home_z_tolerance);
+    $("home_switch_mode").value = ["both", "home_only", "outside_only"].includes(String(mod.home_switch_mode || ""))
+      ? String(mod.home_switch_mode)
+      : "both";
+    $("home_exit_buffer").checked = boolOr(mod.home_exit_buffer, true);
+    $("auto_workout").checked = boolOr(mod.auto_workout, true);
+    $("workout_mode").value = ["equipment_and_gyms", "equipment_only"].includes(String(mod.workout_mode || ""))
+      ? String(mod.workout_mode)
+      : "equipment_and_gyms";
+    $("keep_anchor_accessory").checked = boolOr(mod.keep_anchor_accessory, true);
+    updatePreview();
+  }
+
+  function collectParsed() {
+    return {
+      keys: {
+        menu: ($("key_menu").value || "F7").trim(),
+        npc_menu: ($("key_npc_menu").value || "Numpad5").trim(),
+        layers_menu: ($("key_layers_menu").value || "None").trim(),
+      },
+      mod: {
+        allow_shower: $("allow_shower").checked,
+        allow_towel: $("allow_towel").checked,
+        allow_swim: $("allow_swim").checked,
+        allow_sleep: $("allow_sleep").checked,
+        home_z_tolerance: $("home_z_tolerance").value,
+        home_switch_mode: $("home_switch_mode").value,
+        home_exit_buffer: $("home_exit_buffer").checked,
+        auto_workout: $("auto_workout").checked,
+        workout_mode: $("workout_mode").value,
+        keep_anchor_accessory: $("keep_anchor_accessory").checked,
+      },
+    };
+  }
+
+  [
+    "allow_shower", "allow_towel", "allow_swim", "allow_sleep",
+    "home_z_tolerance", "home_switch_mode", "home_exit_buffer",
+    "auto_workout", "workout_mode", "keep_anchor_accessory"
+  ].forEach((id) => $(id).addEventListener("change", updatePreview));
+  ["key_menu", "key_npc_menu", "key_layers_menu"].forEach((id) => $(id).addEventListener("input", updatePreview));
+
+  $("saveBtn").addEventListener("click", () => {
+    if (window.viperMod && window.viperMod.saveParsed) {
+      window.viperMod.saveParsed(collectParsed());
+    }
+    const st = $("status");
+    st.textContent = "Settings applied!";
+    st.className = "status ok";
+    setTimeout(() => {
+      st.innerHTML = "Saved to <code>mods/viper_outfit_lock.toml</code>";
+      st.className = "status";
+    }, 2200);
+  });
+
+  $("resetBtn").addEventListener("click", () => {
+    applyState({
+      keys: { menu: "F7", npc_menu: "Numpad5", layers_menu: "None" },
+      mod: {
+        allow_shower: true,
+        allow_towel: true,
+        allow_swim: true,
+        allow_sleep: true,
+        home_z_tolerance: "3.5",
+        home_switch_mode: "both",
+        home_exit_buffer: true,
+        auto_workout: true,
+        workout_mode: "equipment_and_gyms",
+        keep_anchor_accessory: true,
+      },
+    });
+  });
+
+  updatePreview();
+  if (window.viperMod && window.viperMod.onConfig) {
+    window.viperMod.onConfig((_raw, parsed) => applyState(parsed));
+  }
+</script>
+</body>
+</html>
