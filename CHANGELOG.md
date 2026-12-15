@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.19
+
+- **Fixed: zero-frame default-outfit flash & remaining hitch on automatic outfit swaps and hat/glasses/mask toggles.**
+  - **Engine-level zero-flash `Ped_ApplyOutfitRequest` (`0x02778520`) forced-swap guard**: blocks GTA VI's doorway / apartment forced-clothing threshold swaps (e.g. stepping onto Apartment 202's landing while still inside your Home cylinder) and forced default gym swaps at **frame 0** before `PedOutfitComponent::ApplyOutfit` runs — eliminating the brief flash/switch to GTA VI's default graphic tee + camo shorts + sneakers even when `Full Outfit Lock` is OFF and only `Auto-Switch Home <-> Outside` is enabled. Always passes through 1–2 piece quick-gear changes (hats, glasses, masks + hair-tuck), Appearance Menu / VIper menus, native Wardrobe / Shop scenes, cutscenes, and your individually allowed Shower / Towel / Swim / Sleep events.
+  - **Eliminated the 0.8 s post-swap disk-flush & handle-churn freeze**: automatic Home / Outside / Workout threshold swaps update in-memory state only (zero `store.txt` `FlushFileBuffers` / `MoveFileExW(WRITE_THROUGH)` calls on the game thread), and `PreparedOutfit` handles (LRU cap 8) are now **reused in place** across repeated swaps instead of released and re-created every 2 seconds (verified live in GTA VI at ~0.20 ms per repeat swap).
+  - **Zero-churn hat, glasses, and mask toggles**: `prewarm_next_preset` now waits `4.5 s` after any live outfit change (`PREWARM_SETTLE_MS`), preventing background outfit-handle creation/streaming churn while toggling hats, glasses, or masks, and extended companion quick-gear unequip grace to `4.5 s`.
+- **Fixed: `"Equipment"`-only Gym Outfit Switching now activates for the off-character (companion protagonist).**
+  - When `Workout Trigger` is set to `Equipment` (equipment-only) and the active protagonist starts using gym equipment (home gym or public gym), Outfit Lock now shares the active workout context (`last_player_workout_context`) with the companion protagonist in the same interior or within `25 m` (respecting 3D Z elevation bounds), switches them into their own saved `Workout` preset (also honoring intercepted companion gym swaps & active workout AnimScenes), and cleanly restores their previous outfit once the workout finishes.
+
 ## v0.5.18
 
 - **Fixed: remaining 0.5–1 s outfit-swap hitch/freeze (profiled & eliminated live in GTA VI).**

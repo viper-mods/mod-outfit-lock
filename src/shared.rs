@@ -24,9 +24,9 @@ use viper_rt::sys;
 const SET_LOAD_MS: u64 = 12_000;
 /// How long an applied outfit handle is kept while the game finishes dressing the ped.
 const FREE_MS: u64 = 2_000;
-/// Maximum number of pre-streamed `Outfit` handles kept resident in RAM/VRAM for instant zero-hitch
-/// Home / Outside / Workout preset swaps (matches Appearance Menu's `prepared` architecture).
-const MAX_PREPARED: usize = 4;
+/// Maximum number of pre-streamed `Outfit` handles kept resident and reused in place across
+/// Home / Outside / Workout / companion preset swaps (zero re-creation, zero re-streaming).
+const MAX_PREPARED: usize = 8;
 const MAX_CATALOG_MISSES: usize = 4096;
 const MAX_ALLOWED_CACHE: usize = 4096;
 
@@ -1135,6 +1135,383 @@ fn allow_items_batched(items: &[Item]) -> usize {
     }
 }
 
+// --- Engine-level Ped_ApplyOutfitRequest (0x02778520) forced-swap guard ----------------------------
+//
+// Prevents GTA VI's forced-clothing threshold (e.g. stepping out of an apartment doorway in a
+// bare/minimal Home preset, or forced gym/default outfit swaps) from flashing the default outfit
+// for 1-24 frames before the watcher reacts. Uses pure lock-free atomics in the detour so NPCs,
+// Appearance Menu, Native Wardrobe, Quick-Wheel hats/glasses/masks, Cutscenes, and allowed
+// Shower/Towel/Swim/Sleep transitions pass through untouched.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+
+/// Guard mode flags stored per guarded ped (`GUARD_PLAYER_FLAGS` / `GUARD_COMPANION_FLAGS`).
+pub const GUARD_FLAG_STRICT: u8 = 1 << 0;
+pub const GUARD_FLAG_HOME_THRESHOLD: u8 = 1 << 1;
+pub const GUARD_FLAG_WORKOUT_WATCH: u8 = 1 << 2;
+
+/// Allowed special-event bits (`GUARD_ALLOW_MASK`).
+pub const GUARD_ALLOW_SHOWER: u8 = 1 << 0;
+pub const GUARD_ALLOW_TOWEL: u8 = 1 << 1;
+pub const GUARD_ALLOW_SWIM: u8 = 1 << 2;
+pub const GUARD_ALLOW_SLEEP: u8 = 1 << 3;
+
+const GUARD_WORKOUT_OUTFIT_HASH: u32 = 0x5A9A_00A4;
+const GUARD_SWIMWEAR_OUTFIT_HASH: u32 = 0x84E5_08BA;
+const GUARD_SLEEPWEAR_01_HASH: u32 = 0x7332_AB2E;
+const GUARD_SLEEPWEAR_02_HASH: u32 = 0x6575_0FB3;
+const GUARD_ROBES_001_HASH: u32 = 0xE3C0_7CEB;
+const GUARD_TOWEL_MR1_HASH: u32 = 0x4A19_048D;
+const GUARD_TOWEL_FR1_HASH: u32 = 0xAFFE_B862;
+
+/// Maximum live player item hashes tracked in the lock-free snapshot used by the detour to tell
+/// single-piece quick-gear/wardrobe edits (`added <= 2 && removed <= 2`) apart from multi-slot
+/// forced default-outfit threshold swaps.
+const GUARD_MAX_CUR_HASHES: usize = 96;
+
+#[cfg(not(test))]
+const PED_APPLY_RVA: u32 = 0x0277_8520;
+#[cfg(not(test))]
+const PED_APPLY_PROLOGUE: [u8; 19] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x08, 0x01, 0x00, 0x00,
+];
+/// `OutfitContainer` live-item array offsets verified from `0x039997C2` (`PedOutfitComponent::ApplyOutfit`).
+#[cfg(not(test))]
+const CONT_LIVE_ITEM_COUNT: usize = 0x18C;
+#[cfg(not(test))]
+const CONT_LIVE_ITEMS_PTR: usize = 0x190;
+#[cfg(not(test))]
+const CONT_LIVE_ITEM_STRIDE: usize = 24;
+
+#[cfg(not(test))]
+static ORIG_PED_APPLY: AtomicUsize = AtomicUsize::new(0);
+static IN_OUR_APPLY: AtomicBool = AtomicBool::new(false);
+static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GUARD_SUPPRESS_UI: AtomicBool = AtomicBool::new(false);
+static GUARD_ALLOW_MASK: AtomicU8 = AtomicU8::new(0x0F);
+static GUARD_PLAYER_ADDR: AtomicUsize = AtomicUsize::new(0);
+static GUARD_PLAYER_FLAGS: AtomicU8 = AtomicU8::new(0);
+static GUARD_COMPANION_ADDR: AtomicUsize = AtomicUsize::new(0);
+static GUARD_COMPANION_FLAGS: AtomicU8 = AtomicU8::new(0);
+static GUARD_PLAYER_CUR_LEN: AtomicUsize = AtomicUsize::new(0);
+static GUARD_PLAYER_CUR_SEQ: AtomicUsize = AtomicUsize::new(0);
+static GUARD_PLAYER_CUR_HASHES: [AtomicU32; GUARD_MAX_CUR_HASHES] = [const { AtomicU32::new(0) }; GUARD_MAX_CUR_HASHES];
+static INTERCEPTED_PLAYER_WORKOUT: AtomicBool = AtomicBool::new(false);
+static INTERCEPTED_COMPANION_WORKOUT: AtomicBool = AtomicBool::new(false);
+static GUARD_BLOCKED_TOTAL: AtomicUsize = AtomicUsize::new(0);
+
+/// Pure decision function for the `Ped_ApplyOutfitRequest` forced-swap interceptor (unit-tested).
+/// Returns `(block, is_forced_workout)`:
+/// - Never blocks when `flags == 0` or `suppress_ui` (cutscene, Appearance Menu, Wardrobe/Shop).
+/// - Never blocks allowed Swimwear, Sleepwear/Robes, Shower (`<= 2` items), or Towel swaps.
+/// - Always allows 1–2 piece quick-gear / single-item Wardrobe deltas (`added <= 2 && removed <= 2`)
+///   so adding or removing hats, glasses, masks, or hair-tuck NEVER hitches or gets fought!
+/// - Blocks forced preset refs (`flag != 2`) and sudden multi-slot forced default-outfit swaps
+///   (`added >= 3 || (added >= 2 && removed >= 2)`) at frame 0 (ZERO frames of default outfit flash!).
+pub fn guard_should_block(
+    flags: u8,
+    suppress_ui: bool,
+    allow_mask: u8,
+    req_w0: u32,
+    req_flag: u8,
+    cur_hashes: &[u32],
+    incoming_hashes: Option<&[u32]>,
+) -> (bool, bool) {
+    if flags == 0 || suppress_ui {
+        return (false, false);
+    }
+    // 1. Check verified GTA VI preset outfit hashes in `req_id[0]`.
+    if req_w0 == GUARD_SWIMWEAR_OUTFIT_HASH && (allow_mask & GUARD_ALLOW_SWIM) != 0 {
+        return (false, false);
+    }
+    if matches!(
+        req_w0,
+        GUARD_SLEEPWEAR_01_HASH | GUARD_SLEEPWEAR_02_HASH | GUARD_ROBES_001_HASH
+    ) && (allow_mask & GUARD_ALLOW_SLEEP) != 0
+    {
+        return (false, false);
+    }
+    if req_w0 == GUARD_WORKOUT_OUTFIT_HASH {
+        if (flags & GUARD_FLAG_WORKOUT_WATCH) != 0 {
+            return (true, true);
+        }
+        return ((flags & GUARD_FLAG_STRICT) != 0, false);
+    }
+
+    // 2. Inspect incoming container items when available.
+    if let Some(inc) = incoming_hashes {
+        if inc.is_empty() {
+            // Unreadable/empty custom container: only block non-custom preset refs.
+            return (req_flag != 2 && (flags & (GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD)) != 0, false);
+        }
+        // Allowed Shower strip (`<= 2` items) or Shower Towel.
+        if inc.len() <= 2 && (allow_mask & GUARD_ALLOW_SHOWER) != 0 {
+            return (false, false);
+        }
+        if (allow_mask & GUARD_ALLOW_TOWEL) != 0
+            && inc.iter().any(|&h| matches!(h, GUARD_TOWEL_MR1_HASH | GUARD_TOWEL_FR1_HASH))
+        {
+            return (false, false);
+        }
+        if !cur_hashes.is_empty() {
+            let mut added = 0usize;
+            for &h in inc {
+                if h != 0 && !cur_hashes.contains(&h) {
+                    added += 1;
+                }
+            }
+            let mut removed = 0usize;
+            for &h in cur_hashes {
+                if h != 0 && !inc.contains(&h) {
+                    removed += 1;
+                }
+            }
+            // Quick-gear (hat/glasses/mask + optional hair-tuck) or 1-piece Wardrobe edit:
+            // ALWAYS pass through cleanly with zero hitch!
+            if added <= 2 && removed <= 2 {
+                return (false, false);
+            }
+            // Sudden multi-slot forced replacement (e.g. Apartment 202 doorway forced default
+            // outfit adding graphic tee + camo shorts + socks + sneakers, or naked fallback):
+            // BLOCK at frame 0 when Full Lock, Home zone, or Workout session is active!
+            let multi_slot_forced = added >= 3 || (added >= 2 && removed >= 2);
+            if multi_slot_forced && (flags & (GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD)) != 0 {
+                return (true, false);
+            }
+            return (false, false);
+        }
+    }
+
+    // Fallback when container wasn't readable: block non-custom preset refs under strict/home guard.
+    (req_flag != 2 && (flags & (GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD)) != 0, false)
+}
+
+/// Updates the lock-free guard state for the `Ped_ApplyOutfitRequest` detour (called on `watch_tick`).
+pub fn update_apply_guard_player(
+    player_addr: usize,
+    flags: u8,
+    allow_mask: u8,
+    suppress_ui: bool,
+    cur_items: &[Item],
+) {
+    GUARD_PLAYER_ADDR.store(player_addr, Ordering::Relaxed);
+    GUARD_PLAYER_FLAGS.store(flags, Ordering::Relaxed);
+    GUARD_ALLOW_MASK.store(allow_mask, Ordering::Relaxed);
+    GUARD_SUPPRESS_UI.store(suppress_ui, Ordering::Relaxed);
+    update_apply_guard_player_items(cur_items);
+}
+
+/// Publishes the player's latest live item hashes to the seqlock snapshot (called both on
+/// `watch_tick` and immediately after our own player outfit applies so there is zero stale window).
+fn update_apply_guard_player_items(cur_items: &[Item]) {
+    // Seqlock write of current player item hashes (even -> odd -> write -> even).
+    let seq = GUARD_PLAYER_CUR_SEQ.load(Ordering::Relaxed);
+    GUARD_PLAYER_CUR_SEQ.store(seq.wrapping_add(1), Ordering::Release);
+    let n = cur_items.len().min(GUARD_MAX_CUR_HASHES);
+    for (slot, item) in GUARD_PLAYER_CUR_HASHES.iter().zip(cur_items.iter()).take(n) {
+        slot.store(item.hash, Ordering::Relaxed);
+    }
+    GUARD_PLAYER_CUR_LEN.store(n, Ordering::Relaxed);
+    GUARD_PLAYER_CUR_SEQ.store(seq.wrapping_add(2), Ordering::Release);
+}
+
+pub fn update_apply_guard_companion(companion_addr: usize, flags: u8) {
+    GUARD_COMPANION_ADDR.store(companion_addr, Ordering::Relaxed);
+    GUARD_COMPANION_FLAGS.store(flags, Ordering::Relaxed);
+}
+
+pub fn take_intercepted_player_workout() -> bool {
+    INTERCEPTED_PLAYER_WORKOUT.swap(false, Ordering::AcqRel)
+}
+
+pub fn take_intercepted_companion_workout() -> bool {
+    INTERCEPTED_COMPANION_WORKOUT.swap(false, Ordering::AcqRel)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn guard_blocked_count() -> usize {
+    GUARD_BLOCKED_TOTAL.load(Ordering::Relaxed)
+}
+
+pub fn deactivate_apply_guard() {
+    GUARD_ACTIVE.store(false, Ordering::Release);
+    GUARD_PLAYER_ADDR.store(0, Ordering::Release);
+    GUARD_PLAYER_FLAGS.store(0, Ordering::Release);
+    GUARD_COMPANION_ADDR.store(0, Ordering::Release);
+    GUARD_COMPANION_FLAGS.store(0, Ordering::Release);
+}
+
+#[cfg(not(test))]
+pub fn install_apply_guard() {
+    if ORIG_PED_APPLY.load(Ordering::Acquire) != 0 {
+        GUARD_ACTIVE.store(true, Ordering::Release);
+        return;
+    }
+    let base = viper_rt::link::game_base();
+    if base == 0 {
+        return;
+    }
+    // SAFETY: `base` is the mapped game PE image; read `e_lfanew` and `SizeOfImage`.
+    let image_size = unsafe {
+        let e_lfanew = *((base + 0x3C) as *const u32) as usize;
+        if e_lfanew == 0 || e_lfanew > 0x1000 {
+            return;
+        }
+        *((base + e_lfanew + 0x50) as *const u32) as usize
+    };
+    // SAFETY: 19-byte position-independent prologue verified byte-for-byte before patching.
+    match unsafe {
+        viper_rt::hooks::detour_prologue(
+            base,
+            image_size,
+            PED_APPLY_RVA,
+            &PED_APPLY_PROLOGUE,
+            detour_ped_apply as *const core::ffi::c_void,
+            Some(&ORIG_PED_APPLY),
+        )
+    } {
+        Ok(Some(_)) => {
+            GUARD_ACTIVE.store(true, Ordering::Release);
+            viper::log!("outfit-lock: installed zero-flash forced-outfit guard at {PED_APPLY_RVA:#010x}");
+        }
+        Ok(None) => {
+            viper::log!("outfit-lock: forced-outfit guard site already detoured; using watcher fallback");
+        }
+        Err(e) => {
+            viper::log!("outfit-lock: forced-outfit guard skipped ({e}); using watcher fallback");
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn install_apply_guard() {}
+
+#[cfg(not(test))]
+fn snapshot_player_cur_hashes(buf: &mut [u32; GUARD_MAX_CUR_HASHES]) -> usize {
+    for _ in 0..3 {
+        let s1 = GUARD_PLAYER_CUR_SEQ.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            continue;
+        }
+        let n = GUARD_PLAYER_CUR_LEN.load(Ordering::Relaxed).min(GUARD_MAX_CUR_HASHES);
+        for (dst, src) in buf.iter_mut().zip(GUARD_PLAYER_CUR_HASHES.iter()).take(n) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
+        let s2 = GUARD_PLAYER_CUR_SEQ.load(Ordering::Acquire);
+        if s1 == s2 {
+            return n;
+        }
+    }
+    0
+}
+
+#[cfg(not(test))]
+extern "C" fn detour_ped_apply(
+    ped: usize,
+    req_id: *const u32,
+    mode: u8,
+    p4: u32,
+    p5: usize,
+    p6: usize,
+    p7: usize,
+    p8: usize,
+) -> bool {
+    let orig_addr = ORIG_PED_APPLY.load(Ordering::Acquire);
+    // SAFETY: published by `detour_prologue` before the entry was patched.
+    let orig: extern "C" fn(usize, *const u32, u8, u32, usize, usize, usize, usize) -> bool =
+        unsafe { core::mem::transmute(orig_addr) };
+
+    if !GUARD_ACTIVE.load(Ordering::Relaxed)
+        || IN_OUR_APPLY.load(Ordering::Acquire)
+        || ped == 0
+        || req_id.is_null()
+    {
+        return orig(ped, req_id, mode, p4, p5, p6, p7, p8);
+    }
+
+    let is_player = ped == GUARD_PLAYER_ADDR.load(Ordering::Relaxed);
+    let is_companion = !is_player && ped == GUARD_COMPANION_ADDR.load(Ordering::Relaxed);
+    if !is_player && !is_companion {
+        return orig(ped, req_id, mode, p4, p5, p6, p7, p8);
+    }
+
+    let flags = if is_player {
+        GUARD_PLAYER_FLAGS.load(Ordering::Relaxed)
+    } else {
+        GUARD_COMPANION_FLAGS.load(Ordering::Relaxed)
+    };
+    if flags == 0 || GUARD_SUPPRESS_UI.load(Ordering::Relaxed) || viper::host::any_menu_blocking() {
+        return orig(ped, req_id, mode, p4, p5, p6, p7, p8);
+    }
+
+    // SAFETY: `req_id` is a valid non-null pointer to GTA VI's 12-byte outfit request ID.
+    let (w0, w2) = unsafe { (*req_id, *req_id.add(2)) };
+    let req_flag = (w2 & 0x0E) as u8;
+    let allow_mask = GUARD_ALLOW_MASK.load(Ordering::Relaxed);
+
+    let mut cur_buf = [0u32; GUARD_MAX_CUR_HASHES];
+    let cur_n = if is_player {
+        snapshot_player_cur_hashes(&mut cur_buf)
+    } else {
+        0
+    };
+
+    // Safely read incoming container items (`OutfitContainer_Find` -> `+0x18C` count, `+0x190` 24-byte entries).
+    let mut inc_buf = [0u32; 128];
+    let mut inc_len: Option<usize> = None;
+    // SAFETY: `OUTFIT_CONTAINER_FIND` is a verified layout symbol taking `*const [u32; 3]`.
+    let find_fn: extern "C" fn(*const u32) -> usize =
+        unsafe { core::mem::transmute(game_addr(cmd::OUTFIT_CONTAINER_FIND.rva)) };
+    let cont = find_fn(req_id);
+    if cont != 0 {
+        let mut m = SafeMem::default();
+        if let (Some(cnt), Some(arr)) = (
+            m.get::<u32>(cont + CONT_LIVE_ITEM_COUNT),
+            m.get::<usize>(cont + CONT_LIVE_ITEMS_PTR),
+        ) {
+            let n = (cnt as usize).min(inc_buf.len());
+            if n > 0 && arr != 0 {
+                let mut ok_all = true;
+                for (i, dst) in inc_buf.iter_mut().take(n).enumerate() {
+                    if let Some(h) = m.get::<u32>(arr + i * CONT_LIVE_ITEM_STRIDE) {
+                        *dst = h;
+                    } else {
+                        ok_all = false;
+                        break;
+                    }
+                }
+                if ok_all {
+                    inc_len = Some(n);
+                }
+            }
+        }
+    }
+
+    let (block, forced_workout) = guard_should_block(
+        flags,
+        false,
+        allow_mask,
+        w0,
+        req_flag,
+        &cur_buf[..cur_n],
+        inc_len.map(|n| &inc_buf[..n]),
+    );
+    if block {
+        GUARD_BLOCKED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        if forced_workout {
+            if is_player {
+                INTERCEPTED_PLAYER_WORKOUT.store(true, Ordering::Release);
+            } else {
+                INTERCEPTED_COMPANION_WORKOUT.store(true, Ordering::Release);
+            }
+        }
+        return true;
+    }
+
+    orig(ped, req_id, mode, p4, p5, p6, p7, p8)
+}
+
 fn outfit_request_id(o: Outfit) -> [u64; 2] {
     let mut a = Args::new();
     a.u32(o.handle());
@@ -1151,10 +1528,13 @@ fn outfit_request_is_loaded(id: [u64; 2]) -> bool {
 }
 
 fn apply_outfit_request_id(id: [u64; 2], ped: ScriptHandle) -> bool {
+    IN_OUR_APPLY.store(true, Ordering::Release);
     let mut a = Args::new();
     a.handle(ped).u64(id[0]).u64(id[1]).bool(false);
     // SAFETY: (Handle ped, 12-byte request id in two slots, bool) -> bool.
-    unsafe { raw::call(&cmd::PED_APPLY_OUTFIT_REQUEST, &a, 1) }.bool()
+    let ok = unsafe { raw::call(&cmd::PED_APPLY_OUTFIT_REQUEST, &a, 1) }.bool();
+    IN_OUR_APPLY.store(false, Ordering::Release);
+    ok
 }
 
 // --- Core state and dressing the player --------------------------------------------------------------
@@ -1221,6 +1601,31 @@ impl Core {
         false
     }
 
+    fn borrow_prepared(&mut self, items: &[Item]) -> Option<([u64; 2], Vec<Item>)> {
+        let idx = self.prepared.iter().position(|p| p.items == items)?;
+        self.prep_seq = self.prep_seq.wrapping_add(1);
+        let used = self.prep_seq;
+        let entry = &mut self.prepared[idx];
+        entry.used = used;
+        Some((entry.req_id, entry.accepted.clone()))
+    }
+
+    fn insert_prepared(&mut self, entry: PreparedOutfit, max_len: usize) -> Option<Outfit> {
+        if let Some(existing) = self.prepared.iter_mut().find(|p| p.items == entry.items) {
+            self.prep_seq = self.prep_seq.wrapping_add(1);
+            existing.used = self.prep_seq;
+            // Caller's duplicate handle should be released so we never leak an Outfit slot.
+            return Some(entry.outfit);
+        }
+        let evicted = self.evict_lru_prepared(max_len);
+        self.prep_seq = self.prep_seq.wrapping_add(1);
+        let mut entry = entry;
+        entry.used = self.prep_seq;
+        self.prepared.push(entry);
+        evicted
+    }
+
+    #[cfg(test)]
     fn take_prepared(&mut self, items: &[Item]) -> Option<PreparedOutfit> {
         let idx = self.prepared.iter().position(|p| p.items == items)?;
         Some(self.prepared.remove(idx))
@@ -1461,16 +1866,16 @@ pub fn apply_to(g: &Game<'_>, core: &Rc<RefCell<Core>>, ped: Option<ScriptHandle
         c.applying = true;
         c.apply_gen = c.apply_gen.wrapping_add(1);
         let gen = c.apply_gen;
-        if let Some(prep) = c.take_prepared(&items) {
-            (gen, Some(prep), Vec::new(), Vec::new())
+        if let Some((req_id, accepted)) = c.borrow_prepared(&items) {
+            (gen, Some((req_id, accepted)), Vec::new(), Vec::new())
         } else {
             let (wait, npc_hashes) = c.hold_sets_for(&items);
             (gen, None, wait, npc_hashes)
         }
     };
 
-    if let Some(prep) = prepped {
-        return apply_prepared(g, core, gen, ped, prep, done);
+    if let Some((req_id, accepted)) = prepped {
+        return apply_prepared(g, core, gen, ped, req_id, accepted, done);
     }
 
     if wait.is_empty() && pieces_listed(&npc_hashes) {
@@ -1497,15 +1902,17 @@ pub fn apply_to(g: &Game<'_>, core: &Rc<RefCell<Core>>, ped: Option<ScriptHandle
     Ok(())
 }
 
-/// Fast-path for an already pre-streamed [`PreparedOutfit`]: when `OUTFIT_REQUEST_IS_LOADED` is
-/// already `true`, dresses the ped immediately on the exact same tick (zero `Outfit::new`, zero
-/// `outfit.add` loop, zero `outfit_request`, zero streaming wait!).
+/// Fast-path for an already pre-streamed [`PreparedOutfit`]: reuses the cached `Outfit` handle in
+/// place (never releasing or re-streaming it across repeated Home <-> Outside <-> Workout swaps!).
+/// When `OUTFIT_REQUEST_IS_LOADED` is already `true`, dresses the ped immediately on the exact same
+/// tick in ~0.2–0.7 ms with zero streaming wait.
 fn apply_prepared(
     g: &Game<'_>,
     core: &Rc<RefCell<Core>>,
     gen: u64,
     ped: Option<ScriptHandle>,
-    prep: PreparedOutfit,
+    req_id: [u64; 2],
+    accepted: Vec<Item>,
     done: Done,
 ) -> Result<()> {
     let target = match ped {
@@ -1515,27 +1922,15 @@ fn apply_prepared(
     let ped_handle = match target {
         Ok(h) => h,
         Err(e) => {
-            prep.outfit.release(g);
             finish(g, core, gen, done, Err(e));
             return Err(e);
         }
     };
-    let PreparedOutfit {
-        outfit,
-        req_id,
-        accepted,
-        ..
-    } = prep;
     if outfit_request_is_loaded(req_id) {
         let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request_id(req_id, ped_handle);
-        let core_free = Rc::clone(core);
-        g.after(FREE_MS, move |g| {
-            outfit.release(g);
-            if let Ok(mut c) = core_free.try_borrow_mut() {
-                c.release_unused_sets();
-            }
-            Ok(())
-        });
+        if applied && ped.is_none() {
+            update_apply_guard_player_items(&accepted);
+        }
         let res = if applied { Ok(accepted) } else { Err(Error::EntityGone) };
         finish(g, core, gen, done, res);
         return Ok(());
@@ -1546,23 +1941,16 @@ fn apply_prepared(
         move |_| outfit_request_is_loaded(req_id),
         move |g, loaded| {
             if core_done.borrow().apply_gen != gen {
-                outfit.release(g);
                 return Ok(());
             }
             if !loaded {
-                outfit.release(g);
                 finish(g, &core_done, gen, done, Err(Error::Refused("the outfit didn't stream in in time")));
                 return Ok(());
             }
             let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request_id(req_id, ped_handle);
-            let core_free = Rc::clone(&core_done);
-            g.after(FREE_MS, move |g| {
-                outfit.release(g);
-                if let Ok(mut c) = core_free.try_borrow_mut() {
-                    c.release_unused_sets();
-                }
-                Ok(())
-            });
+            if applied && ped.is_none() {
+                update_apply_guard_player_items(&accepted);
+            }
             let res = if applied { Ok(accepted) } else { Err(Error::EntityGone) };
             finish(g, &core_done, gen, done, res);
             Ok(())
@@ -1632,15 +2020,38 @@ fn stream(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, ped: Option<ScriptHa
                 return Ok(());
             }
             let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request_id(req_id, ped_handle);
-            // Keep the outfit handle alive briefly while the game finishes dressing the ped.
-            let core_free = Rc::clone(&core_done);
-            g.after(FREE_MS, move |g| {
-                outfit.release(g);
-                if let Ok(mut c) = core_free.try_borrow_mut() {
-                    c.release_unused_sets();
+            // Promote the freshly streamed `Outfit` into `Core::prepared` so swapping back to it
+            // later reuses the live handle instantaneously with zero re-creation or re-streaming!
+            if applied {
+                if ped.is_none() {
+                    update_apply_guard_player_items(&accepted);
                 }
-                Ok(())
-            });
+                let evicted = core_done.borrow_mut().insert_prepared(
+                    PreparedOutfit {
+                        items,
+                        accepted: accepted.clone(),
+                        outfit,
+                        req_id,
+                        used: 0,
+                    },
+                    MAX_PREPARED,
+                );
+                if let Some(old) = evicted {
+                    g.after(FREE_MS, move |g| {
+                        old.release(g);
+                        Ok(())
+                    });
+                }
+            } else {
+                let core_free = Rc::clone(&core_done);
+                g.after(FREE_MS, move |g| {
+                    outfit.release(g);
+                    if let Ok(mut c) = core_free.try_borrow_mut() {
+                        c.release_unused_sets();
+                    }
+                    Ok(())
+                });
+            }
             let res = if applied { Ok(accepted) } else { Err(Error::EntityGone) };
             finish(g, &core_done, gen, done, res);
             Ok(())
@@ -1832,7 +2243,7 @@ mod tests {
         let mut core = Core::default();
         let make = |id: u32| vec![Item { hash: id, variant: 0 }];
 
-        for id in 1..=4u32 {
+        for id in 1..=(MAX_PREPARED as u32) {
             core.prep_seq += 1;
             let used = core.prep_seq;
             core.prepared.push(PreparedOutfit {
@@ -1854,10 +2265,96 @@ mod tests {
         assert!(!core.has_prepared(&make(2)));
         assert!(core.has_prepared(&make(1)));
 
+        // Borrowing item 3 reuses it IN PLACE without removing it from Core::prepared!
+        let (req3, acc3) = core.borrow_prepared(&make(3)).expect("item 3 should be prepared");
+        assert_eq!(req3, [3, 0]);
+        assert_eq!(acc3, make(3));
+        assert!(core.has_prepared(&make(3)), "reusable prepared outfit must stay resident after borrow");
+
         // Taking item 3 removes and returns its prepared request.
         let taken = core.take_prepared(&make(3)).expect("item 3 should be prepared");
         assert_eq!(taken.req_id, [3, 0]);
         assert!(!core.has_prepared(&make(3)));
         assert!(core.evict_lru_prepared(MAX_PREPARED).is_none(), "below cap -> no eviction");
+    }
+
+    #[test]
+    fn apply_guard_blocks_forced_default_threshold_and_allows_quick_gear_ui_and_specials() {
+        let base_cur = [0x1001, 0x1002, 0x1003, 0x1004, 0x6001]; // bare + necklace Home preset
+        let allow_all = GUARD_ALLOW_SHOWER | GUARD_ALLOW_TOWEL | GUARD_ALLOW_SWIM | GUARD_ALLOW_SLEEP;
+
+        // 1. Apartment 202 doorway forced default outfit (+4 clothing pieces: shirt, pants, socks, shoes)
+        //    while inside Home cylinder (`GUARD_FLAG_HOME_THRESHOLD`, even with Full Lock OFF!):
+        //    MUST BLOCK AT FRAME 0!
+        let forced_default = [0x1001, 0x1002, 0x1003, 0x1004, 0x6001, 0x2001, 0x3001, 0x4001, 0x5001];
+        assert_eq!(
+            guard_should_block(GUARD_FLAG_HOME_THRESHOLD, false, allow_all, 0xAABBCCDD, 2, &base_cur, Some(&forced_default)),
+            (true, false),
+            "forced apartment default outfit must be blocked at frame 0"
+        );
+
+        // 2. Quick-wheel hat / glasses / mask add (+1 piece) or add + hair-tuck (+2, -1) or remove (-1):
+        //    MUST ALWAYS PASS THROUGH cleanly with zero interference!
+        let add_shades = [0x1001, 0x1002, 0x1003, 0x1004, 0x6001, 0x6002];
+        let add_hat_and_tuck = [0x1001, 0x1002, 0x1003, 0x9999, 0x6001, 0x1111];
+        let remove_shades = [0x1001, 0x1002, 0x1003, 0x1004];
+        for inc in [&add_shades[..], &add_hat_and_tuck[..], &remove_shades[..]] {
+            assert_eq!(
+                guard_should_block(
+                    GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD,
+                    false,
+                    allow_all,
+                    0x12345678,
+                    2,
+                    &base_cur,
+                    Some(inc)
+                ),
+                (false, false),
+                "quick-gear / 1-2 item delta must pass through untouched"
+            );
+        }
+
+        // 3. Appearance Menu / Wardrobe / Cutscene (`suppress_ui = true`): ALWAYS PASS THROUGH!
+        assert_eq!(
+            guard_should_block(GUARD_FLAG_STRICT, true, allow_all, 0xAABBCCDD, 2, &base_cur, Some(&forced_default)),
+            (false, false)
+        );
+
+        // 4. Allowed Shower (<= 2 items), Towel, Swimwear, Sleepwear: ALWAYS PASS THROUGH when allowed,
+        //    and BLOCKED when the individual toggle is OFF!
+        let shower_strip = [0x1001];
+        let towel_outfit = [0x1001, 0x1002, 0x1003, GUARD_TOWEL_MR1_HASH, 0x2001, 0x3001, 0x4001];
+        assert_eq!(
+            guard_should_block(GUARD_FLAG_STRICT, false, GUARD_ALLOW_SHOWER, 0x11, 2, &base_cur, Some(&shower_strip)),
+            (false, false)
+        );
+        assert_eq!(
+            guard_should_block(GUARD_FLAG_STRICT, false, GUARD_ALLOW_TOWEL, 0x11, 2, &base_cur, Some(&towel_outfit)),
+            (false, false)
+        );
+        assert_eq!(
+            guard_should_block(GUARD_FLAG_STRICT, false, 0, 0x11, 2, &base_cur, Some(&towel_outfit)),
+            (true, false),
+            "towel blocked when Allow Towel is OFF"
+        );
+        assert_eq!(
+            guard_should_block(GUARD_FLAG_STRICT, false, GUARD_ALLOW_SWIM, GUARD_SWIMWEAR_OUTFIT_HASH, 0, &base_cur, None),
+            (false, false)
+        );
+        assert_eq!(
+            guard_should_block(GUARD_FLAG_STRICT, false, GUARD_ALLOW_SLEEP, GUARD_SLEEPWEAR_01_HASH, 0, &base_cur, None),
+            (false, false)
+        );
+        assert_eq!(
+            guard_should_block(GUARD_FLAG_STRICT, false, 0, GUARD_SLEEPWEAR_01_HASH, 0, &base_cur, None),
+            (true, false)
+        );
+
+        // 5. Forced GTA VI Workout outfit while Auto-Workout is watching -> blocks default gym outfit
+        //    AND signals `is_forced_workout = true` so pre-warmed Workout preset applies cleanly!
+        assert_eq!(
+            guard_should_block(GUARD_FLAG_WORKOUT_WATCH, false, allow_all, GUARD_WORKOUT_OUTFIT_HASH, 0, &base_cur, None),
+            (true, true)
+        );
     }
 }

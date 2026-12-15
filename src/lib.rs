@@ -160,6 +160,8 @@ impl App {
             (false, Some(id)) => {
                 self.watcher.set(None);
                 g.cancel(id);
+                shared::update_apply_guard_player(0, 0, 0, true, &[]);
+                shared::update_apply_guard_companion(0, 0);
             }
             _ => {}
         }
@@ -184,6 +186,10 @@ impl App {
         };
         let lock_runs = lock_on && !(lock_allows_cutscenes && cutscene);
         let layers_runs = layers_on && !cutscene;
+        if !lock_runs {
+            shared::update_apply_guard_player(0, 0, 0, true, &[]);
+            shared::update_apply_guard_companion(0, 0);
+        }
         if !lock_runs && !layers_runs {
             return;
         }
@@ -208,7 +214,7 @@ impl App {
         }
         // The other protagonist: never during a cutscene, whatever "Allow Cutscene Outfits" says.
         if !dressing && lock_on && !cutscene && !self.core.borrow().applying() {
-            lock::tick_other(g, self, model);
+            lock::tick_other(g, self, model, &active_scenes);
         }
     }
 
@@ -260,6 +266,7 @@ impl App {
         let npc_resumes = self.npc.borrow_mut().load_saved(g);
         self.sync_watcher(g);
         npc::ensure_auto_task(g, self);
+        shared::install_apply_guard();
         if lock_resumes {
             let _ = g.notify(&TR.t("root.restored_snapshot"));
         }
@@ -453,6 +460,7 @@ fn register(m: &mut Mod) {
     });
     let unload_app = app.clone();
     m.on_unload(move |g| {
+        shared::deactivate_apply_guard();
         if let Some(id) = unload_app.watcher.take() {
             g.cancel(id);
         }
