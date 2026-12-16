@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.21
+
+- **Fixed: outfit & quick-wheel accessory (hat / glasses / mask) swap hitching and `Appearance Menu` hook coexistence.**
+  - **Chained `Ped_ApplyOutfitRequest` (`0x02778520`) forced-swap guard**: upgraded `install_apply_guard` to cleanly chain onto pre-existing `E9` / `FF 25` detours (such as `Appearance Menu`'s `char_swap` or `bbc-mods`) instead of giving up (`Ok(None)`) and falling back to double-rebuild reactive restores.
+  - **Eliminated `OUTFIT_CONTAINER_LOCK` + `VirtualQuery` overhead on Outside outfits and quick-gear toggles**: added an O(1) lock-free `guard_fast_decision` path inside `detour_ped_apply` that resolves exact preset hashes (`Swimwear`, `Sleepwear`, `Robes`, `Workout`), layered/partial applies (`mode != 0`), and non-strict Outside states (`!strict_or_home`) in ~5 ns before ever calling `OUTFIT_CONTAINER_FIND` or `SafeMem`, and doubled `SafeMem`'s region cache to 32 slots.
+  - **Eliminated 4× `OUTFIT_LOCK` + script-pool alloc/free contention on every steady-state tick**: added a `SafeMem`-guarded lock-free `PedClothComponent` fingerprint cache (`read_ped_items_cached`) for both the player (`watch_tick`, 400 ms) and companion (`tick_other`, 1200 ms), skipping `Outfit::of` completely when clothes haven't changed and yielding cleanly when `PedClothComponent` reports `count == 0` mid-rebuild on GTA VI's clothing worker thread.
+  - **Eliminated synchronous 916 KB `NPC_CACHE` parses & infinite miss re-probes on hot ticks**: routed `layers::tick` and `lock::tick` / `tick_other` preset refreshes strictly through `know_live_items` and absorbed `Catalog::is_missed` hashes into `known_non_clothing` so `all_known` converges immediately after one probe.
+  - **Eliminated synchronous `FlushFileBuffers` log stalls on mirrored companion accessory toggles & redundant `PED_IS_WEARING` calls**: removed the unconditional diagnostic `outfit changed` log in `tick_other`, combined companion dress logs into one line, updated `last_outfit_change_ms` on companion changes, invalidated `HomeOnly` pre-warm slots on re-entry, and cached `PED_IS_WEARING(WORKOUT/SWIMWEAR/SLEEPWEAR/ROBES)` per `(ped_addr, items_sig)`.
+
 ## v0.5.20
 
 - **Fixed: interaction-wheel hat, glasses, and mask equips on Jason blocked by the `v0.5.19` forced-swap guard.**

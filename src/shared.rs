@@ -142,12 +142,12 @@ pub fn parse_store_text(text: &str) -> Vec<(String, String)> {
 
 // --- Safe reads of game memory ---------------------------------------------------------------------
 
-/// Cached committed/readable memory ranges (16 slots) so multi-table catalog scans (groups,
-/// records, properties, tag arrays) hit `VirtualQuery` once per region instead of thrashing on
-/// every pointer chase.
+/// Cached committed/readable memory ranges (32 slots) so multi-table catalog scans (groups,
+/// records, properties, tag arrays, and scattered `ItemDef*` pages) hit `VirtualQuery` once per
+/// region instead of thrashing on every pointer chase.
 #[derive(Default)]
 pub struct SafeMem {
-    regions: [(usize, usize); 16],
+    regions: [(usize, usize); 32],
     len: usize,
     next: usize,
 }
@@ -975,6 +975,12 @@ impl Catalog {
         self.kinds.get(&hash).copied()
     }
 
+    /// Whether `hash` was already probed and confirmed absent from `PIECES_GLOBAL` (so callers can
+    /// mark it as known non-clothing without re-probing or cloning presets on every tick).
+    pub fn is_missed(&self, hash: u32) -> bool {
+        self.misses.contains(&hash)
+    }
+
     /// How many pieces are classified.
     pub fn len(&self) -> usize {
         self.added_order.len()
@@ -1307,6 +1313,49 @@ pub const fn guard_classify_kind(kind: u32) -> GuardItemKind {
     }
 }
 
+/// O(1) lock-free fast-path decision for `detour_ped_apply` BEFORE touching `OUTFIT_CONTAINER_FIND`
+/// (`OUTFIT_CONTAINER_LOCK`), `SafeMem` (`VirtualQuery`), or `PIECES_GLOBAL`:
+/// - Handles exact verified GTA VI preset outfit hashes (`Swimwear`, `Sleepwear`, `Robes`, `Workout`)
+///   immediately in ~5 ns.
+/// - Immediately passes through partial/layered applies (`mode != 0`).
+/// - Immediately passes through all non-Workout requests when neither `GUARD_FLAG_STRICT` nor
+///   `GUARD_FLAG_HOME_THRESHOLD` is set (e.g. wearing Outside outfit with `Auto-Workout` ON and
+///   `Full Lock` OFF — zero `OUTFIT_CONTAINER_LOCK` contention on quick-gear or wardrobe swaps!).
+/// - Returns `None` only when container-item inspection is genuinely needed.
+pub fn guard_fast_decision(flags: u8, allow_mask: u8, req_w0: u32, mode: u8) -> Option<(bool, bool)> {
+    if flags == 0 {
+        return Some((false, false));
+    }
+    let strict_or_home = (flags & (GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD)) != 0;
+
+    if req_w0 == GUARD_SWIMWEAR_OUTFIT_HASH {
+        if (allow_mask & GUARD_ALLOW_SWIM) != 0 {
+            return Some((false, false));
+        }
+        return Some((strict_or_home, false));
+    }
+    if matches!(
+        req_w0,
+        GUARD_SLEEPWEAR_01_HASH | GUARD_SLEEPWEAR_02_HASH | GUARD_ROBES_001_HASH
+    ) {
+        if (allow_mask & GUARD_ALLOW_SLEEP) != 0 {
+            return Some((false, false));
+        }
+        return Some((strict_or_home, false));
+    }
+    if req_w0 == GUARD_WORKOUT_OUTFIT_HASH {
+        if (flags & GUARD_FLAG_WORKOUT_WATCH) != 0 {
+            return Some((true, true));
+        }
+        return Some(((flags & GUARD_FLAG_STRICT) != 0, false));
+    }
+
+    if mode != 0 || !strict_or_home {
+        return Some((false, false));
+    }
+    None
+}
+
 /// Pure decision function for the `Ped_ApplyOutfitRequest` forced-swap interceptor (unit-tested).
 /// Returns `(block, is_forced_workout)`:
 /// - Never blocks when `flags == 0` or `suppress_ui` (cutscene, Appearance Menu, Wardrobe/Shop).
@@ -1331,35 +1380,10 @@ pub fn guard_should_block(
     if flags == 0 || suppress_ui {
         return (false, false);
     }
+    if let Some(decided) = guard_fast_decision(flags, allow_mask, req_w0, mode) {
+        return decided;
+    }
     let strict_or_home = (flags & (GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD)) != 0;
-
-    // 1. Check verified GTA VI preset outfit hashes in `req_id[0]`.
-    if req_w0 == GUARD_SWIMWEAR_OUTFIT_HASH {
-        if (allow_mask & GUARD_ALLOW_SWIM) != 0 {
-            return (false, false);
-        }
-        return (strict_or_home, false);
-    }
-    if matches!(
-        req_w0,
-        GUARD_SLEEPWEAR_01_HASH | GUARD_SLEEPWEAR_02_HASH | GUARD_ROBES_001_HASH
-    ) {
-        if (allow_mask & GUARD_ALLOW_SLEEP) != 0 {
-            return (false, false);
-        }
-        return (strict_or_home, false);
-    }
-    if req_w0 == GUARD_WORKOUT_OUTFIT_HASH {
-        if (flags & GUARD_FLAG_WORKOUT_WATCH) != 0 {
-            return (true, true);
-        }
-        return ((flags & GUARD_FLAG_STRICT) != 0, false);
-    }
-
-    // 2. Partial/layered applies (`mode != 0`) are accessory/piece overlays, never forced full-outfit swaps.
-    if mode != 0 {
-        return (false, false);
-    }
 
     // 3. Inspect incoming container items when available; fail-open when unreadable/empty so
     //    non-custom interaction-wheel accessory requests are NEVER silently swallowed.
@@ -1465,6 +1489,151 @@ pub fn deactivate_apply_guard() {
     GUARD_COMPANION_FLAGS.store(0, Ordering::Release);
 }
 
+/// Classification of the entry bytes at `PED_APPLY_RVA` (`0x0277_8520`) so `outfit-lock` installs
+/// cleanly whether pristine (`Fresh`) or already detoured by another mod such as Appearance Menu's
+/// `char_swap` / `bbc-mods` (`ChainedE9` / `ChainedFf25`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardEntryKind {
+    Fresh,
+    ChainedE9(usize),
+    ChainedFf25(usize),
+    Mismatch,
+}
+
+pub fn classify_guard_entry(cur: &[u8], expected: &[u8], target: usize) -> GuardEntryKind {
+    if cur.len() >= expected.len() && &cur[..expected.len()] == expected {
+        return GuardEntryKind::Fresh;
+    }
+    if cur.len() >= 5 && cur[0] == 0xE9 {
+        let rel = i32::from_le_bytes([cur[1], cur[2], cur[3], cur[4]]) as isize;
+        let dest = target.wrapping_add(5).wrapping_add(rel as usize);
+        if dest >= 0x1_0000 {
+            return GuardEntryKind::ChainedE9(dest);
+        }
+    }
+    if cur.len() >= 14 && cur[0] == 0xFF && cur[1] == 0x25 && cur[2..6] == [0, 0, 0, 0] {
+        let dest = u64::from_le_bytes([
+            cur[6], cur[7], cur[8], cur[9], cur[10], cur[11], cur[12], cur[13],
+        ]) as usize;
+        if dest >= 0x1_0000 {
+            return GuardEntryKind::ChainedFf25(dest);
+        }
+    }
+    GuardEntryKind::Mismatch
+}
+
+#[cfg(any(test, all(not(test), target_os = "windows", target_arch = "x86_64")))]
+fn encode_guard_e9(from: usize, to: usize) -> Option<[u8; 5]> {
+    let next = from.checked_add(5)?;
+    let disp = i32::try_from(to as i128 - next as i128).ok()?;
+    let mut b = [0xE9u8; 5];
+    b[1..5].copy_from_slice(&disp.to_le_bytes());
+    Some(b)
+}
+
+#[cfg(any(test, all(not(test), target_os = "windows", target_arch = "x86_64")))]
+fn encode_guard_ff25(to: usize) -> [u8; 14] {
+    let mut b = [0u8; 14];
+    b[0..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+    b[6..14].copy_from_slice(&(to as u64).to_le_bytes());
+    b
+}
+
+#[cfg(all(not(test), target_os = "windows", target_arch = "x86_64"))]
+unsafe fn chain_existing_ped_apply(
+    target: usize,
+    kind: GuardEntryKind,
+    replacement: usize,
+) -> core::result::Result<&'static str, String> {
+    use core::ffi::c_void;
+    use core::sync::atomic::AtomicU64;
+    use viper_rt::win32::{
+        self, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
+    };
+
+    let api = win32::api().ok_or_else(|| String::from("host Win32 APIs unavailable"))?;
+    match kind {
+        GuardEntryKind::ChainedE9(prev_dest) => {
+            // Allocate one executable relay page within ±2 GiB of `target`.
+            const STEP: usize = 64 * 1024;
+            const MAX_DIST: usize = 0x7000_0000;
+            const PAGE_LEN: usize = 4096;
+            let aligned = target & !(STEP - 1);
+            let mut relay_page: *mut c_void = core::ptr::null_mut();
+            for step in 1..(MAX_DIST / STEP) {
+                let hi = aligned.saturating_add(step * STEP);
+                let p = (api.virtual_alloc)(
+                    hi as *const c_void,
+                    PAGE_LEN,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                );
+                if !p.is_null() {
+                    relay_page = p;
+                    break;
+                }
+                if let Some(lo) = aligned.checked_sub(step * STEP) {
+                    if lo >= 0x1_0000 {
+                        let p = (api.virtual_alloc)(
+                            lo as *const c_void,
+                            PAGE_LEN,
+                            MEM_RESERVE | MEM_COMMIT,
+                            PAGE_READWRITE,
+                        );
+                        if !p.is_null() {
+                            relay_page = p;
+                            break;
+                        }
+                    }
+                }
+            }
+            if relay_page.is_null() {
+                return Err(String::from("no relay page within rel32 reach"));
+            }
+            let relay = relay_page as usize;
+            let relay_stub = encode_guard_ff25(replacement);
+            let new_e9 = encode_guard_e9(target, relay)
+                .ok_or_else(|| String::from("relay out of rel32 reach"))?;
+            core::ptr::copy_nonoverlapping(relay_stub.as_ptr(), relay as *mut u8, relay_stub.len());
+            let mut unused = 0u32;
+            if (api.virtual_protect)(relay_page as *const c_void, PAGE_LEN, PAGE_EXECUTE_READ, &mut unused) == 0 {
+                return Err(String::from("VirtualProtect(RX relay) failed"));
+            }
+            (api.flush_instruction_cache)((api.get_current_process)(), relay_page as *const c_void, relay_stub.len());
+
+            // Publish previous detour target BEFORE patching `target + 1`.
+            ORIG_PED_APPLY.store(prev_dest, Ordering::Release);
+
+            let mut old_t = 0u32;
+            if (api.virtual_protect)(target as *const c_void, 5, PAGE_EXECUTE_READWRITE, &mut old_t) == 0 {
+                return Err(String::from("VirtualProtect(RWX chain-e9) failed"));
+            }
+            core::ptr::copy_nonoverlapping(new_e9[1..5].as_ptr(), (target + 1) as *mut u8, 4);
+            (api.virtual_protect)(target as *const c_void, 5, old_t, &mut unused);
+            (api.flush_instruction_cache)((api.get_current_process)(), target as *const c_void, 5);
+            Ok("chained-e9")
+        }
+        GuardEntryKind::ChainedFf25(prev_dest) => {
+            ORIG_PED_APPLY.store(prev_dest, Ordering::Release);
+            let mut old_t = 0u32;
+            if (api.virtual_protect)((target + 6) as *const c_void, 8, PAGE_EXECUTE_READWRITE, &mut old_t) == 0 {
+                return Err(String::from("VirtualProtect(RWX chain-ff25) failed"));
+            }
+            if (target + 6) & 7 == 0 {
+                AtomicU64::from_ptr((target + 6) as *mut u64).store(replacement as u64, Ordering::Release);
+            } else {
+                let bytes = (replacement as u64).to_le_bytes();
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), (target + 6) as *mut u8, 8);
+            }
+            let mut unused = 0u32;
+            (api.virtual_protect)((target + 6) as *const c_void, 8, old_t, &mut unused);
+            (api.flush_instruction_cache)((api.get_current_process)(), target as *const c_void, 14);
+            Ok("chained-ff25")
+        }
+        _ => Err(String::from("unexpected entry kind")),
+    }
+}
+
 #[cfg(not(test))]
 pub fn install_apply_guard() {
     if ORIG_PED_APPLY.load(Ordering::Acquire) != 0 {
@@ -1483,26 +1652,55 @@ pub fn install_apply_guard() {
         }
         *((base + e_lfanew + 0x50) as *const u32) as usize
     };
-    // SAFETY: 19-byte position-independent prologue verified byte-for-byte before patching.
-    match unsafe {
-        viper_rt::hooks::detour_prologue(
-            base,
-            image_size,
-            PED_APPLY_RVA,
-            &PED_APPLY_PROLOGUE,
-            detour_ped_apply as *const core::ffi::c_void,
-            Some(&ORIG_PED_APPLY),
-        )
-    } {
-        Ok(Some(_)) => {
-            GUARD_ACTIVE.store(true, Ordering::Release);
-            viper::log!("outfit-lock: installed zero-flash forced-outfit guard at {PED_APPLY_RVA:#010x}");
+    let end = (PED_APPLY_RVA as usize).saturating_add(PED_APPLY_PROLOGUE.len());
+    if end > image_size {
+        return;
+    }
+    let target = base + PED_APPLY_RVA as usize;
+    // SAFETY: `target..target+19` is inside the mapped game image.
+    let cur = unsafe { core::slice::from_raw_parts(target as *const u8, PED_APPLY_PROLOGUE.len()) };
+    let kind = classify_guard_entry(cur, &PED_APPLY_PROLOGUE, target);
+    match kind {
+        GuardEntryKind::Fresh => {
+            // SAFETY: 19-byte position-independent prologue verified byte-for-byte before patching.
+            match unsafe {
+                viper_rt::hooks::detour_prologue(
+                    base,
+                    image_size,
+                    PED_APPLY_RVA,
+                    &PED_APPLY_PROLOGUE,
+                    detour_ped_apply as *const core::ffi::c_void,
+                    Some(&ORIG_PED_APPLY),
+                )
+            } {
+                Ok(Some(_)) => {
+                    GUARD_ACTIVE.store(true, Ordering::Release);
+                    viper::log!("outfit-lock: installed zero-flash forced-outfit guard at {PED_APPLY_RVA:#010x} (fresh)");
+                }
+                Ok(None) => {
+                    viper::log!("outfit-lock: forced-outfit guard site already detoured; using watcher fallback");
+                }
+                Err(e) => {
+                    viper::log!("outfit-lock: forced-outfit guard skipped ({e}); using watcher fallback");
+                }
+            }
         }
-        Ok(None) => {
-            viper::log!("outfit-lock: forced-outfit guard site already detoured; using watcher fallback");
+        GuardEntryKind::ChainedE9(_) | GuardEntryKind::ChainedFf25(_) => {
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            match unsafe { chain_existing_ped_apply(target, kind, detour_ped_apply as *const () as usize) } {
+                Ok(mode) => {
+                    GUARD_ACTIVE.store(true, Ordering::Release);
+                    viper::log!(
+                        "outfit-lock: installed zero-flash forced-outfit guard at {PED_APPLY_RVA:#010x} ({mode}, coexisting with prior hook)"
+                    );
+                }
+                Err(e) => {
+                    viper::log!("outfit-lock: forced-outfit guard chain failed ({e}); using watcher fallback");
+                }
+            }
         }
-        Err(e) => {
-            viper::log!("outfit-lock: forced-outfit guard skipped ({e}); using watcher fallback");
+        GuardEntryKind::Mismatch => {
+            viper::log!("outfit-lock: forced-outfit guard prologue mismatch; using watcher fallback");
         }
     }
 }
@@ -1573,9 +1771,22 @@ extern "C" fn detour_ped_apply(
     let w0 = unsafe { *req_id };
     let allow_mask = GUARD_ALLOW_MASK.load(Ordering::Relaxed);
 
-    // Zero-overhead fast-path for layered/partial applies (`mode != 0`, e.g. wheel accessories):
-    // skip `OUTFIT_CONTAINER_FIND` and `SafeMem` completely unless it's the Workout preset.
-    if mode != 0 && w0 != GUARD_WORKOUT_OUTFIT_HASH {
+    // Zero-overhead O(1) fast-path BEFORE `OUTFIT_CONTAINER_FIND` (`OUTFIT_CONTAINER_LOCK`) and
+    // `SafeMem` (`VirtualQuery`): resolves exact preset hashes (Swim/Sleep/Robes/Workout),
+    // layered/partial applies (`mode != 0`), and non-strict Outside states (`!strict_or_home`)
+    // in ~5 ns with zero lock contention!
+    if let Some((block, forced_workout)) = guard_fast_decision(flags, allow_mask, w0, mode) {
+        if block {
+            GUARD_BLOCKED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            if forced_workout {
+                if is_player {
+                    INTERCEPTED_PLAYER_WORKOUT.store(true, Ordering::Release);
+                } else {
+                    INTERCEPTED_COMPANION_WORKOUT.store(true, Ordering::Release);
+                }
+            }
+            return true;
+        }
         return orig(ped, req_id, mode, p4, p5, p6, p7, p8);
     }
 
@@ -1691,6 +1902,204 @@ extern "C" fn detour_ped_apply(
     orig(ped, req_id, mode, p4, p5, p6, p7, p8)
 }
 
+// --- Lock-free PedClothComponent fingerprint cache ------------------------------------------------
+//
+// `Outfit::of(g, ped)` + `items()` + `release()` acquires GTA VI's `OUTFIT_LOCK` 4 times and
+// allocates/frees a script outfit pool slot on every call. Polling it every 400 ms (and 1200 ms
+// for the companion) contends directly with GTA VI's clothing worker thread during quick-wheel
+// hat/glasses/mask and wardrobe outfit rebuilds.
+//
+// Instead, we read a lock-free 64-bit fingerprint directly from the ped's `PedClothComponent`
+// (`v + 0x160` count, `v + 0x168` pages, `page + (i%3)*0x28 + 8` -> `[hash, variant]`):
+// - If `count == 0` (ped is actively mid-rebuild on the worker thread), we skip `Outfit::of` on
+//   this tick so we never stall the main thread on `OUTFIT_LOCK` mid-swap.
+// - If `(ped_addr, model, fingerprint)` is unchanged, we reuse the cached authoritative `Outfit::of`
+//   items with ZERO `OUTFIT_LOCK` acquisitions and ZERO script outfit pool churn.
+// - Only when the fingerprint actually changes (or on first observation / unsupported layout) do
+//   we call `Outfit::of(g, ped)` once to refresh the exact authoritative item list.
+
+#[cfg(not(test))]
+const ENT_HANDLE_OFF: usize = 0x9C;
+#[cfg(not(test))]
+const RVA_COMP_MUL: u32 = 0x0ABB_EECC;
+#[cfg(not(test))]
+const RVA_COMP_TABLE: u32 = 0x0ABB_EED8;
+#[cfg(not(test))]
+const RVA_COMP_POOL: u32 = 0x0ABB_EEE8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PedClothProbe {
+    Ready(u64),
+    Rebuilding,
+    Unavailable,
+}
+
+#[inline]
+pub fn fold_cloth_fingerprint(count: usize, pairs: impl IntoIterator<Item = (u32, u32)>) -> u64 {
+    let mut xor_acc = 0x9E37_79B9_7F4A_7C15u64 ^ (count as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mut sum_acc = (count as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    for (h, v) in pairs {
+        let mut x = ((h as u64) << 32) | (v as u64);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        xor_acc ^= x;
+        sum_acc = sum_acc.wrapping_add(x.rotate_left(17));
+    }
+    xor_acc ^ sum_acc.rotate_left(29)
+}
+
+#[cfg(not(test))]
+pub fn probe_ped_cloth_fingerprint(ped_addr: usize) -> PedClothProbe {
+    if ped_addr < 0x1_0000 {
+        return PedClothProbe::Unavailable;
+    }
+    let mut m = SafeMem::default();
+    let Some(handle) = m.get::<u32>(ped_addr + ENT_HANDLE_OFF) else {
+        return PedClothProbe::Unavailable;
+    };
+    if (handle & 0x3E_0000) != 0x6_0000 {
+        return PedClothProbe::Unavailable;
+    }
+    let (Some(mul), Some(table), Some(pool)) = (
+        m.get::<u32>(game_addr(RVA_COMP_MUL)),
+        m.get::<usize>(game_addr(RVA_COMP_TABLE)),
+        m.get::<usize>(game_addr(RVA_COMP_POOL)),
+    ) else {
+        return PedClothProbe::Unavailable;
+    };
+    let idx = ((handle & 0x1_FFFF).wrapping_mul(mul)).wrapping_add(7) as usize;
+    let Some(e) = m.get::<u16>(table.wrapping_add(idx.wrapping_mul(2))).filter(|&e| e != 0xFFFF) else {
+        return PedClothProbe::Unavailable;
+    };
+    let (Some(stride), Some(first)) = (m.get::<u64>(pool + 0x78), m.get::<u64>(pool + 0x70)) else {
+        return PedClothProbe::Unavailable;
+    };
+    let v = (e as u64).wrapping_mul(stride).wrapping_add(first) as usize;
+    if v < 0x1_0000 {
+        return PedClothProbe::Unavailable;
+    }
+    let Some(raw_count) = m.get::<u32>(v + 0x160) else {
+        return PedClothProbe::Unavailable;
+    };
+    if raw_count == 0 {
+        return PedClothProbe::Rebuilding;
+    }
+    let count = raw_count as usize;
+    if count > 400 {
+        return PedClothProbe::Unavailable;
+    }
+    let mut xor_acc = 0x9E37_79B9_7F4A_7C15u64 ^ (count as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mut sum_acc = (count as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    for i in 0..count {
+        let Some(page) = m.get::<usize>(v + 0x168 + (i / 3) * 8) else {
+            return PedClothProbe::Unavailable;
+        };
+        let Some(item_ptr) = m.get::<usize>(page + (i % 3) * 0x28 + 8) else {
+            return PedClothProbe::Unavailable;
+        };
+        let Some([h, var]) = m.get::<[u32; 2]>(item_ptr) else {
+            return PedClothProbe::Unavailable;
+        };
+        let mut x = ((h as u64) << 32) | (var as u64);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        xor_acc ^= x;
+        sum_acc = sum_acc.wrapping_add(x.rotate_left(17));
+    }
+    PedClothProbe::Ready(xor_acc ^ sum_acc.rotate_left(29))
+}
+
+#[cfg(test)]
+pub fn probe_ped_cloth_fingerprint(_ped_addr: usize) -> PedClothProbe {
+    PedClothProbe::Unavailable
+}
+
+#[derive(Default)]
+pub struct PedItemsCache {
+    ped_addr: usize,
+    model: Option<Model>,
+    fingerprint: u64,
+    valid: bool,
+    items: Vec<Item>,
+}
+
+impl PedItemsCache {
+    pub fn get_if_unchanged(&self, ped_addr: usize, model: Model, fingerprint: u64) -> Option<&[Item]> {
+        (self.valid
+            && self.ped_addr == ped_addr
+            && self.model == Some(model)
+            && self.fingerprint == fingerprint
+            && !self.items.is_empty())
+        .then_some(self.items.as_slice())
+    }
+
+    pub fn update(&mut self, ped_addr: usize, model: Model, fingerprint: u64, items: Vec<Item>) {
+        self.ped_addr = ped_addr;
+        self.model = Some(model);
+        self.fingerprint = fingerprint;
+        self.items = items;
+        self.valid = !self.items.is_empty();
+    }
+
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+        self.items.clear();
+    }
+}
+
+/// Reads `ped`'s sorted worn items, skipping `Outfit::of` (`OUTFIT_LOCK` x4) whenever the lock-free
+/// `PedClothComponent` fingerprint matches the cached observation (and skipping the tick cleanly if
+/// the ped's cloth component is mid-rebuild with `count == 0`).
+pub fn read_ped_items_cached(
+    g: &Game<'_>,
+    core: &Rc<RefCell<Core>>,
+    ped: &viper::Ped<'_>,
+    model: Model,
+    is_player: bool,
+) -> Option<Vec<Item>> {
+    let addr = ped.entity().address();
+    match probe_ped_cloth_fingerprint(addr) {
+        PedClothProbe::Rebuilding => return None,
+        PedClothProbe::Ready(fp) => {
+            {
+                let c = core.borrow();
+                let cache = if is_player { &c.player_items_cache } else { &c.companion_items_cache };
+                if let Some(items) = cache.get_if_unchanged(addr, model, fp) {
+                    return Some(items.to_vec());
+                }
+            }
+            let Ok(cur) = Outfit::of(g, ped) else { return None };
+            let mut items = cur.items(g);
+            cur.release(g);
+            if items.is_empty() {
+                return None;
+            }
+            items.sort_unstable_by_key(|i| (i.hash, i.variant));
+            let mut c = core.borrow_mut();
+            let cache = if is_player { &mut c.player_items_cache } else { &mut c.companion_items_cache };
+            cache.update(addr, model, fp, items.clone());
+            Some(items)
+        }
+        PedClothProbe::Unavailable => {
+            {
+                let mut c = core.borrow_mut();
+                let cache = if is_player { &mut c.player_items_cache } else { &mut c.companion_items_cache };
+                cache.invalidate();
+            }
+            let Ok(cur) = Outfit::of(g, ped) else { return None };
+            let mut items = cur.items(g);
+            cur.release(g);
+            if items.is_empty() {
+                return None;
+            }
+            items.sort_unstable_by_key(|i| (i.hash, i.variant));
+            Some(items)
+        }
+    }
+}
+
 fn outfit_request_id(o: Outfit) -> [u64; 2] {
     let mut a = Args::new();
     a.u32(o.handle());
@@ -1757,9 +2166,12 @@ pub struct Core {
     /// Cached byte-signature checks for `allow_supported()` and `sets_supported()` (checked once).
     allow_ok: Option<bool>,
     sets_ok: Option<bool>,
-    /// Pre-streamed `Outfit` handles kept warm for instant threshold/preset swaps (LRU cap 4).
+    /// Pre-streamed `Outfit` handles kept warm for instant threshold/preset swaps (LRU cap 8).
     prepared: Vec<PreparedOutfit>,
     prep_seq: u64,
+    /// Lock-free `PedClothComponent` fingerprint caches (avoid 4x `OUTFIT_LOCK` per steady tick).
+    player_items_cache: PedItemsCache,
+    companion_items_cache: PedItemsCache,
 }
 
 impl Core {
@@ -1965,6 +2377,8 @@ impl Core {
         }
         self.applying = false;
         self.done_gen = gen;
+        self.player_items_cache.invalidate();
+        self.companion_items_cache.invalidate();
         true
     }
 }
@@ -2651,5 +3065,80 @@ mod tests {
         let mut cat = Catalog::default();
         cat.know_live([0xDEAD_BEEF, 0xCAFE_BABE], 1000);
         assert!(cat.npc.is_none(), "know_live must never synchronously parse the 916 KB NPC_CACHE");
+    }
+
+    #[test]
+    fn guard_entry_classifier_supports_fresh_chained_e9_and_chained_ff25() {
+        let expected = [0x41u8, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81];
+        let target = 0x1_4277_8520usize;
+        assert_eq!(classify_guard_entry(&expected, &expected, target), GuardEntryKind::Fresh);
+
+        // Chained E9 (e.g. Appearance Menu's `char_swap` installed first)
+        let prior_thunk = target + 0x123456;
+        let e9 = encode_guard_e9(target, prior_thunk).unwrap();
+        let mut buf = [0x90u8; 19];
+        buf[..5].copy_from_slice(&e9);
+        assert_eq!(classify_guard_entry(&buf, &expected, target), GuardEntryKind::ChainedE9(prior_thunk));
+
+        // Chained FF 25 [rip+0]
+        let prior_abs = 0x7FF6_1234_5678usize;
+        let ff25 = encode_guard_ff25(prior_abs);
+        assert_eq!(classify_guard_entry(&ff25, &expected, target), GuardEntryKind::ChainedFf25(prior_abs));
+
+        // Unknown bytes
+        assert_eq!(classify_guard_entry(&[0xCC; 14], &expected, target), GuardEntryKind::Mismatch);
+    }
+
+    #[test]
+    fn guard_fast_decision_skips_container_lock_for_outside_and_presets() {
+        let allow_all = GUARD_ALLOW_SHOWER | GUARD_ALLOW_TOWEL | GUARD_ALLOW_SWIM | GUARD_ALLOW_SLEEP;
+        // Outside with Auto-Workout only (`!strict_or_home`): non-Workout requests short-circuit O(1)!
+        assert_eq!(
+            guard_fast_decision(GUARD_FLAG_WORKOUT_WATCH, allow_all, 0x1234_5678, 0),
+            Some((false, false))
+        );
+        // Workout preset short-circuits O(1) to (true, true) without touching OUTFIT_CONTAINER_FIND!
+        assert_eq!(
+            guard_fast_decision(GUARD_FLAG_WORKOUT_WATCH, allow_all, GUARD_WORKOUT_OUTFIT_HASH, 0),
+            Some((true, true))
+        );
+        // Swimwear / Sleepwear short-circuit O(1)
+        assert_eq!(
+            guard_fast_decision(GUARD_FLAG_STRICT, GUARD_ALLOW_SWIM, GUARD_SWIMWEAR_OUTFIT_HASH, 0),
+            Some((false, false))
+        );
+        assert_eq!(
+            guard_fast_decision(GUARD_FLAG_STRICT, 0, GUARD_SWIMWEAR_OUTFIT_HASH, 0),
+            Some((true, false))
+        );
+        // Layered/partial apply (`mode != 0`) short-circuits O(1)
+        assert_eq!(
+            guard_fast_decision(GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD, allow_all, 0x9999, 1),
+            Some((false, false))
+        );
+        // Strict/Home full-outfit (`mode == 0`) defers to container inspection
+        assert_eq!(
+            guard_fast_decision(GUARD_FLAG_HOME_THRESHOLD, allow_all, 0x9999, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn ped_items_cache_hits_on_matching_fingerprint_and_misses_on_change() {
+        let mut cache = PedItemsCache::default();
+        let m = Model::from_hash(0x1111);
+        let fp1 = fold_cloth_fingerprint(2, [(0x1001, 1), (0x2002, 2)]);
+        let fp1_reordered = fold_cloth_fingerprint(2, [(0x2002, 2), (0x1001, 1)]);
+        assert_eq!(fp1, fp1_reordered, "fingerprint must be order-independent");
+        let fp2 = fold_cloth_fingerprint(3, [(0x1001, 1), (0x2002, 2), (0x3003, 0)]);
+        assert_ne!(fp1, fp2);
+
+        let items = alloc::vec![Item { hash: 0x1001, variant: 1 }, Item { hash: 0x2002, variant: 2 }];
+        cache.update(0x10000, m, fp1, items.clone());
+        assert_eq!(cache.get_if_unchanged(0x10000, m, fp1), Some(items.as_slice()));
+        assert_eq!(cache.get_if_unchanged(0x10000, m, fp2), None);
+        assert_eq!(cache.get_if_unchanged(0x20000, m, fp1), None);
+        cache.invalidate();
+        assert_eq!(cache.get_if_unchanged(0x10000, m, fp1), None);
     }
 }

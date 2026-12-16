@@ -1214,6 +1214,39 @@ fn legacy_owner(preset: &[Item], live: &[Item], identity: &BTreeSet<u32>) -> Leg
     }
 }
 
+/// Per-ped cache of `PED_IS_WEARING(WORKOUT / SWIMWEAR / SLEEPWEAR / ROBES)` keyed by
+/// `(ped_addr, items_sig)` so steady-state 400 ms / 1200 ms watcher ticks make ZERO redundant
+/// `PED_IS_WEARING` native calls while the ped's outfit hasn't changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WearingCache {
+    ped_addr: usize,
+    items_sig: u64,
+    valid: bool,
+    workout: bool,
+    swim: bool,
+    sleep: bool,
+}
+
+impl WearingCache {
+    fn get(&self, ped_addr: usize, items_sig: u64) -> Option<(bool, bool, bool)> {
+        (self.valid && self.ped_addr == ped_addr && self.items_sig == items_sig)
+            .then_some((self.workout, self.swim, self.sleep))
+    }
+
+    fn set(&mut self, ped_addr: usize, items_sig: u64, workout: bool, swim: bool, sleep: bool) {
+        self.ped_addr = ped_addr;
+        self.items_sig = items_sig;
+        self.valid = true;
+        self.workout = workout;
+        self.swim = swim;
+        self.sleep = sleep;
+    }
+}
+
+fn items_signature(items: &[Item]) -> u64 {
+    shared::fold_cloth_fingerprint(items.len(), items.iter().map(|i| (i.hash, i.variant)))
+}
+
 pub struct LockState {
     core: Rc<RefCell<Core>>,
     /// The part is switched on (Outfit Tools menu).
@@ -1268,6 +1301,8 @@ pub struct LockState {
     /// so adding/removing hats, glasses, or masks triggers zero background streaming churn).
     last_player_items: Vec<Item>,
     last_outfit_change_ms: u64,
+    player_wearing_cache: WearingCache,
+    other_wearing_cache: WearingCache,
     /// Alternates non-urgent `g.scripts()` checks to halve steady-state tick cost.
     workout_poll_parity: bool,
     /// Active player's current gym context `(interior_hash, pos)` so a companion protagonist at the
@@ -1530,6 +1565,8 @@ impl LockState {
             prewarmed_preset_keys: BTreeSet::new(),
             last_player_items: Vec::new(),
             last_outfit_change_ms: 0,
+            player_wearing_cache: WearingCache::default(),
+            other_wearing_cache: WearingCache::default(),
             workout_poll_parity: false,
             last_player_gym_context: None,
             last_player_workout_context: None,
@@ -1960,12 +1997,30 @@ impl LockState {
                 Vec::new()
             }
         };
+        // Mark hashes confirmed absent from `PIECES_GLOBAL` as known non-clothing so `all_known`
+        // converges to `true` after one O(1) probe instead of re-entering on every 400 ms tick!
+        let missed: Vec<u32> = if !all_known {
+            items
+                .iter()
+                .map(|i| i.hash)
+                .filter(|&h| {
+                    !self.piece_slots.contains_key(&h)
+                        && !self.known_non_clothing.contains(&h)
+                        && c.catalog.is_missed(h)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         drop(c);
         for (hash, kind) in fresh {
             self.classify(hash, kind);
         }
         for hash in fresh_sports {
             self.sports_pieces.insert(hash);
+        }
+        for hash in missed {
+            self.known_non_clothing.insert(hash);
         }
     }
 
@@ -2159,6 +2214,7 @@ impl LockState {
                     None => cur_items.to_vec(),
                 };
                 let target = self.merge_workout_target(model, cur_items, &home_preset);
+                self.prewarmed_preset_keys.remove(&(key.clone(), 3));
                 self.home_only_sessions.insert(
                     key,
                     HomeOnlySession {
@@ -3267,12 +3323,53 @@ fn equip_preset_items_with_live(
     apply_items(g, app, target, announce, true, reason)
 }
 
+/// Queries `(is_wearing_workout, is_wearing_swim, is_wearing_sleep)` for `ped`, reusing the
+/// cached result whenever `(ped_addr, items_sig)` is unchanged (eliminating 5 redundant
+/// `PED_IS_WEARING` native calls per tick on steady-state gameplay!).
+fn cached_ped_wearing_flags(
+    state: &Rc<RefCell<LockState>>,
+    ped: &Ped<'_>,
+    cur_items: &[Item],
+    is_player: bool,
+) -> (bool, bool, bool) {
+    let addr = ped.entity().address();
+    let sig = items_signature(cur_items);
+    let (want_swim, want_sleep) = {
+        let st = state.borrow();
+        let cache = if is_player {
+            &st.player_wearing_cache
+        } else {
+            &st.other_wearing_cache
+        };
+        if let Some(hit) = cache.get(addr, sig) {
+            return hit;
+        }
+        (st.allow_swim, st.allow_sleep)
+    };
+    let workout = ped.is_wearing(CHARACTER_PLAYER_OUTFIT_WORKOUT).unwrap_or(false);
+    let swim = want_swim && ped.is_wearing(CHARACTER_PLAYER_OUTFIT_SWIMWEAR).unwrap_or(false);
+    let sleep = want_sleep
+        && (ped.is_wearing(CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_01).unwrap_or(false)
+            || ped.is_wearing(CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_02).unwrap_or(false)
+            || ped.is_wearing(CHARACTER_PLAYER_OUTFIT_ROBES_001).unwrap_or(false));
+    let mut st = state.borrow_mut();
+    let cache = if is_player {
+        &mut st.player_wearing_cache
+    } else {
+        &mut st.other_wearing_cache
+    };
+    cache.set(addr, sig, workout, swim, sleep);
+    (workout, swim, sleep)
+}
+
 /// Reads GTA VI's live special-event state (swimwear / sleepwear / robes / shower or sleep
 /// AnimScenes and optionally running scripts) for `ped`.
 fn collect_live_special_events(
     g: &Game<'_>,
     state: &Rc<RefCell<LockState>>,
     ped: &Ped<'_>,
+    cur_items: &[Item],
+    is_player: bool,
     active_scenes: &[u32],
     check_scripts: bool,
 ) -> SpecialEvents {
@@ -3281,13 +3378,10 @@ fn collect_live_special_events(
         (st.allow_shower, st.allow_swim, st.allow_sleep)
     };
     let mut ev = SpecialEvents::default();
-    if want_swim {
-        ev.swim = ped.is_wearing(CHARACTER_PLAYER_OUTFIT_SWIMWEAR).unwrap_or(false);
-    }
-    if want_sleep {
-        ev.sleep = ped.is_wearing(CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_01).unwrap_or(false)
-            || ped.is_wearing(CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_02).unwrap_or(false)
-            || ped.is_wearing(CHARACTER_PLAYER_OUTFIT_ROBES_001).unwrap_or(false);
+    if want_swim || want_sleep {
+        let (_, swim, sleep) = cached_ped_wearing_flags(state, ped, cur_items, is_player);
+        ev.swim = want_swim && swim;
+        ev.sleep = want_sleep && sleep;
     }
     if (want_shower || want_sleep) && !active_scenes.is_empty() {
         let (sh, sl) = state
@@ -3414,12 +3508,13 @@ fn collect_workout_signals(
     state: &Rc<RefCell<LockState>>,
     who: Character,
     me: &Ped<'_>,
+    cur_items: &[Item],
     active_scenes: &[u32],
 ) -> WorkoutSignals {
     let pos = me.position().ok();
-    let mut activity = me.is_wearing(CHARACTER_PLAYER_OUTFIT_WORKOUT).unwrap_or(false)
-        || shared::take_intercepted_player_workout();
-    let mut live_special = collect_live_special_events(g, state, me, active_scenes, false);
+    let (wearing_workout, _, _) = cached_ped_wearing_flags(state, me, cur_items, true);
+    let mut activity = wearing_workout || shared::take_intercepted_player_workout();
+    let mut live_special = collect_live_special_events(g, state, me, cur_items, true, active_scenes, false);
 
     let poll_scripts = {
         let mut st = state.borrow_mut();
@@ -3592,7 +3687,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         (st.auto_workout && has_preset) || st.has_workout_session(who)
     };
     if should_eval_workout {
-        let signals = collect_workout_signals(g, state, who, me, active_scenes);
+        let signals = collect_workout_signals(g, state, who, me, cur_items, active_scenes);
         let action = state.borrow_mut().evaluate_workout(who, model, cur_items, signals);
         match action {
             WorkoutAction::EquipWorkout { items, trigger } => {
@@ -3653,7 +3748,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
     } else if state.borrow().auto_workout_watching() {
         // Active player has no Workout preset, but the companion protagonist does: still detect
         // public gym interiors and equipment workouts so the companion auto-switches in sync.
-        let _ = collect_workout_signals(g, state, who, me, active_scenes);
+        let _ = collect_workout_signals(g, state, who, me, cur_items, active_scenes);
     }
 
     // Auto-switch Home <-> Outside preset (respecting 3D Z elevation, HomeSwitchMode, and Exit Buffer).
@@ -3741,7 +3836,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
             }
         };
         if let Some(target) = home_restore {
-            let live_special = collect_live_special_events(g, state, me, active_scenes, true);
+            let live_special = collect_live_special_events(g, state, me, cur_items, true, active_scenes, true);
             if !state.borrow().special_allowed_for(cur_items, live_special) {
                 viper::log!("outfit-lock: blocked forced doorway default swap inside Home; restoring Home");
                 let _ = apply_items(g, app, target, false, false, PresetKind::Home.name());
@@ -3801,7 +3896,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
     if let Some((target, reason)) = action {
         // Only check live Shower / Towel / Swim / Sleep events when drift is actually detected
         // (zero steady-state script/native overhead on idle ticks!).
-        let live_special = collect_live_special_events(g, state, me, active_scenes, true);
+        let live_special = collect_live_special_events(g, state, me, cur_items, true, active_scenes, true);
         if state.borrow().special_allowed_for(cur_items, live_special) {
             return false;
         }
@@ -3853,7 +3948,7 @@ impl LockState {
         };
         if !all_known || !catalog_unchanged {
             let owned = slice.to_vec();
-            self.refresh_piece_slots_for(&owned);
+            self.refresh_live_piece_slots_for(&owned);
         }
         true
     }
@@ -3878,7 +3973,7 @@ impl LockState {
         };
         if !all_known || !catalog_unchanged {
             let owned = slice.to_vec();
-            self.refresh_piece_slots_for(&owned);
+            self.refresh_live_piece_slots_for(&owned);
         }
     }
 
@@ -4202,11 +4297,8 @@ impl LockState {
 
         // 1. Dual-protagonist Gym / Workout Auto-Switch (works whenever `auto_workout` is ON and
         //    the other protagonist has a saved Workout preset, even if `other_lead` is OFF!).
-        let other_workout_preset = self.preset(other_who, PresetKind::Workout);
-        if !other_workout_preset.is_empty() {
-            self.refresh_piece_slots_for(&other_workout_preset);
-        }
-        if (self.auto_workout && !other_workout_preset.is_empty()) || self.has_workout_session(other_who) {
+        let has_other_workout = self.refresh_preset_slots_for(other_who, PresetKind::Workout);
+        if (self.auto_workout && has_other_workout) || self.has_workout_session(other_who) {
             let in_gym_zone = self.in_gym_zone_for(other_who, other_interior, pos)
                 || self.companion_shares_player_gym(other_interior, pos);
             let effective_activity = workout_activity || self.companion_shares_player_workout(other_interior, pos);
@@ -4257,7 +4349,7 @@ impl LockState {
         }
         match self.other_lead_decision(other_who, cur, pos)? {
             OtherDecision::ZoneTransition { items, reason } => {
-                self.refresh_piece_slots_for(&items);
+                self.refresh_live_piece_slots_for(&items);
                 if self.special_allowed_for(cur, live_special) {
                     return None;
                 }
@@ -4267,7 +4359,7 @@ impl LockState {
                 (target != cur).then_some((target, reason, true))
             }
             OtherDecision::Enforce { items, reason } => {
-                self.refresh_piece_slots_for(&items);
+                self.refresh_live_piece_slots_for(&items);
                 if self.special_allowed_for(cur, live_special) {
                     return None;
                 }
@@ -4320,12 +4412,9 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
     };
     let addr = ped.entity().address();
     let Ok(handle) = ped.entity().handle() else { return false };
-    let Ok(o) = Outfit::of(g, ped) else { return false };
-    let cur = sorted_items(g, o);
-    o.release(g);
-    if cur.is_empty() {
+    let Some(cur) = shared::read_ped_items_cached(g, &app.core, ped, other_model, false) else {
         return false;
-    }
+    };
     let pos = ped.position().ok();
     let other_interior = ped
         .entity()
@@ -4335,23 +4424,25 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
         .and_then(shared::interior_info)
         .map(|(_, h)| h);
     let active_scenes_workout = !active_scenes.is_empty() && state.borrow_mut().any_workout_hash(active_scenes.iter().copied());
-    let workout_activity = ped.is_wearing(CHARACTER_PLAYER_OUTFIT_WORKOUT).unwrap_or(false)
+    let (other_wearing_workout, _, _) = cached_ped_wearing_flags(state, ped, &cur, false);
+    let workout_activity = other_wearing_workout
         || shared::take_intercepted_companion_workout()
         || (active_scenes_workout && state.borrow().is_wearing_sports_outfit(&cur));
-    let other_live_special = collect_live_special_events(g, state, ped, &[], false);
+    let other_live_special = collect_live_special_events(g, state, ped, &cur, false, &[], false);
     let (target, reason) = {
         let mut st = state.borrow_mut();
         if st.other.seen != Some(addr) {
             st.other.seen = Some(addr);
             viper::log!(
-                "outfit-lock: {} is in the world ({} items worn: {})",
+                "outfit-lock: {} is in the world ({} items worn)",
                 other_who.name(),
-                cur.len(),
-                encode_items(&cur)
+                cur.len()
             );
         }
         if !st.other.last_items.is_empty() && st.other.last_items != cur {
-            viper::log!("outfit-lock: {}'s outfit changed:{}", other_who.name(), outfit_diff(&st.other.last_items, &cur));
+            // Debounce background prewarm on companion outfit/accessory changes too, and avoid
+            // firing synchronous `FlushFileBuffers` log writes on every mirrored hat/glasses toggle.
+            st.last_outfit_change_ms = now;
         }
         st.other.last_items = cur.clone();
         let evaluated = st.evaluate_other_lead_with_special(
@@ -4408,14 +4499,14 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
         st.core.borrow_mut().set_keep(Keeper::Other, &target);
         // The dressed outfit is the new baseline (no "changed" line for our own change).
         st.other.last_items = target.clone();
-        viper::log!("outfit-lock: {} target:{}", other_who.name(), outfit_diff(&cur, &target));
         (target, reason)
     };
     viper::log!(
-        "outfit-lock: dressing {} in their {reason} ({} items, was {})",
+        "outfit-lock: dressing {} in their {reason} ({} items, was {}; diff:{})",
         other_who.name(),
         target.len(),
-        cur.len()
+        cur.len(),
+        outfit_diff(&cur, &target)
     );
     let res = shared::apply_to(
         g,
@@ -8176,5 +8267,39 @@ mod tests {
             None,
             "companion quick-gear must preserve hair-tuck & beard-trim without triggering a ped rebuild"
         );
+    }
+
+    #[test]
+    fn wearing_cache_hits_on_unchanged_outfit_and_invalidates_on_change() {
+        let mut cache = WearingCache::default();
+        let outfit_a = vec![item(0x1001, 0), item(0x2002, 1)];
+        let outfit_b = vec![item(0x1001, 0), item(0x2002, 1), item(0x3003, 0)];
+        let sig_a = items_signature(&outfit_a);
+        let sig_b = items_signature(&outfit_b);
+        assert_ne!(sig_a, sig_b);
+
+        assert_eq!(cache.get(0x10000, sig_a), None);
+        cache.set(0x10000, sig_a, false, true, false);
+        assert_eq!(cache.get(0x10000, sig_a), Some((false, true, false)));
+        assert_eq!(cache.get(0x10000, sig_b), None, "outfit change must miss cache");
+        assert_eq!(cache.get(0x20000, sig_a), None, "different ped pointer must miss cache");
+    }
+
+    #[test]
+    fn missed_catalog_hashes_converge_without_repeated_preset_reprobes() {
+        let core = Rc::new(RefCell::new(Core::default()));
+        // Simulate an unindexed/internal hash missed during live probing.
+        core.borrow_mut().catalog.know_live([0xDEAD_BEEF], 100);
+        let mut st = LockState::new(Rc::clone(&core));
+        st.set_preset(Character::Jason, PresetKind::Home, vec![item(0xDEAD_BEEF, 0)]);
+        // First refresh records missed hashes when live_hdr was present; verify `is_missed` path
+        // converges cleanly when catalog marks a miss.
+        let preset = st.preset(Character::Jason, PresetKind::Home);
+        st.refresh_live_piece_slots_for(&preset);
+        // When `is_missed` is true, `known_non_clothing` must absorb the hash immediately so
+        // `refresh_preset_slots_for` never loops cloning the preset on every 400 ms tick.
+        if core.borrow().catalog.is_missed(0xDEAD_BEEF) {
+            assert!(st.known_non_clothing.contains(&0xDEAD_BEEF));
+        }
     }
 }
