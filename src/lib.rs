@@ -26,7 +26,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-use viper::appearance::{Item, Outfit};
+use viper::appearance::Outfit;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::{Chord, Game, Key, Mod, Result, TaskId};
 
@@ -198,13 +198,9 @@ impl App {
             return;
         }
         let Ok(model) = me.model() else { return };
-        let Ok(cur) = Outfit::of(g, &me) else { return };
-        let mut items: Vec<Item> = cur.items(g);
-        cur.release(g);
-        if items.is_empty() {
+        let Some(items) = shared::read_ped_items_cached(g, &self.core, &me, model, true) else {
             return;
-        }
-        items.sort_unstable_by_key(|i| (i.hash, i.variant));
+        };
         // Pre-mark already-worn items as allowed so future restores/swaps never contend on
         // `OUTFIT_LOCK` for pieces the game already permitted on the player.
         self.core.borrow_mut().mark_worn_allowed(&items);

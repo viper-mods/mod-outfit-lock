@@ -603,8 +603,10 @@ impl LayerState {
         );
     }
 
-    /// Classifies `items` through the shared catalog and brings the layer map up to date.
-    /// Zero-allocation fast-path when every item is already known and the catalog hasn't grown.
+    /// Classifies `items` through the shared catalog (O(1) live `PIECES_GLOBAL` probes only; never
+    /// parses the 916 KB `NPC_CACHE` synchronously on the game thread) and brings the layer map up
+    /// to date. Zero-allocation fast-path when every item is already known or missed and the
+    /// catalog hasn't grown.
     fn refresh_piece_kinds_for(&mut self, items: &[Item]) {
         let all_known = items
             .iter()
@@ -618,13 +620,28 @@ impl LayerState {
         let core = Rc::clone(&self.core);
         let mut c = core.borrow_mut();
         if !all_known {
-            c.know_items(items);
+            c.know_live_items(items);
         }
-        if c.catalog.len() == self.classified {
-            return;
-        }
-        let fresh: Vec<(u32, u32)> = c.catalog.entries_since(self.classified).to_vec();
-        self.classified = c.catalog.len();
+        let fresh: Vec<(u32, u32)> = if c.catalog.len() != self.classified {
+            let slice = c.catalog.entries_since(self.classified).to_vec();
+            self.classified = c.catalog.len();
+            slice
+        } else {
+            Vec::new()
+        };
+        let missed: Vec<u32> = if !all_known {
+            items
+                .iter()
+                .map(|i| i.hash)
+                .filter(|&h| {
+                    !self.piece_kinds.contains_key(&h)
+                        && !self.known_non_clothing.contains(&h)
+                        && c.catalog.is_missed(h)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         drop(c);
         for (hash, kind) in fresh {
             if self.piece_kinds.contains_key(&hash) || self.known_non_clothing.contains(&hash) {
@@ -638,6 +655,9 @@ impl LayerState {
                     self.known_non_clothing.insert(hash);
                 }
             }
+        }
+        for hash in missed {
+            self.known_non_clothing.insert(hash);
         }
     }
 
