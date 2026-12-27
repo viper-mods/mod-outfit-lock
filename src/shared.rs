@@ -1191,6 +1191,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering}
 pub const GUARD_FLAG_STRICT: u8 = 1 << 0;
 pub const GUARD_FLAG_HOME_THRESHOLD: u8 = 1 << 1;
 pub const GUARD_FLAG_WORKOUT_WATCH: u8 = 1 << 2;
+pub const GUARD_FLAG_SLEEP_WATCH: u8 = 1 << 3;
 
 /// Allowed special-event bits (`GUARD_ALLOW_MASK`).
 pub const GUARD_ALLOW_SHOWER: u8 = 1 << 0;
@@ -1240,7 +1241,17 @@ static GUARD_PLAYER_CUR_SEQ: AtomicUsize = AtomicUsize::new(0);
 static GUARD_PLAYER_CUR_HASHES: [AtomicU32; GUARD_MAX_CUR_HASHES] = [const { AtomicU32::new(0) }; GUARD_MAX_CUR_HASHES];
 static INTERCEPTED_PLAYER_WORKOUT: AtomicBool = AtomicBool::new(false);
 static INTERCEPTED_COMPANION_WORKOUT: AtomicBool = AtomicBool::new(false);
+static INTERCEPTED_PLAYER_SLEEP: AtomicBool = AtomicBool::new(false);
+static INTERCEPTED_COMPANION_SLEEP: AtomicBool = AtomicBool::new(false);
 static GUARD_BLOCKED_TOTAL: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+const fn is_guard_sleep_hash(req_w0: u32) -> bool {
+    matches!(
+        req_w0,
+        GUARD_SLEEPWEAR_01_HASH | GUARD_SLEEPWEAR_02_HASH | GUARD_ROBES_001_HASH
+    )
+}
 
 /// Coarse slot category resolved lock-free inside `detour_ped_apply` so the frame-0 forced-swap
 /// guard tells genuine multi-slot default-outfit swaps (Shirt + Pants + Shoes) apart from Jason's
@@ -1334,10 +1345,10 @@ pub fn guard_fast_decision(flags: u8, allow_mask: u8, req_w0: u32, mode: u8) -> 
         }
         return Some((strict_or_home, false));
     }
-    if matches!(
-        req_w0,
-        GUARD_SLEEPWEAR_01_HASH | GUARD_SLEEPWEAR_02_HASH | GUARD_ROBES_001_HASH
-    ) {
+    if is_guard_sleep_hash(req_w0) {
+        if (flags & GUARD_FLAG_SLEEP_WATCH) != 0 {
+            return Some((true, false));
+        }
         if (allow_mask & GUARD_ALLOW_SLEEP) != 0 {
             return Some((false, false));
         }
@@ -1474,6 +1485,14 @@ pub fn take_intercepted_player_workout() -> bool {
 
 pub fn take_intercepted_companion_workout() -> bool {
     INTERCEPTED_COMPANION_WORKOUT.swap(false, Ordering::AcqRel)
+}
+
+pub fn take_intercepted_player_sleep() -> bool {
+    INTERCEPTED_PLAYER_SLEEP.swap(false, Ordering::AcqRel)
+}
+
+pub fn take_intercepted_companion_sleep() -> bool {
+    INTERCEPTED_COMPANION_SLEEP.swap(false, Ordering::AcqRel)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1783,6 +1802,12 @@ extern "C" fn detour_ped_apply(
                     INTERCEPTED_PLAYER_WORKOUT.store(true, Ordering::Release);
                 } else {
                     INTERCEPTED_COMPANION_WORKOUT.store(true, Ordering::Release);
+                }
+            } else if (flags & GUARD_FLAG_SLEEP_WATCH) != 0 && is_guard_sleep_hash(w0) {
+                if is_player {
+                    INTERCEPTED_PLAYER_SLEEP.store(true, Ordering::Release);
+                } else {
+                    INTERCEPTED_COMPANION_SLEEP.store(true, Ordering::Release);
                 }
             }
             return true;
@@ -3114,6 +3139,19 @@ mod tests {
         // Layered/partial apply (`mode != 0`) short-circuits O(1)
         assert_eq!(
             guard_fast_decision(GUARD_FLAG_STRICT | GUARD_FLAG_HOME_THRESHOLD, allow_all, 0x9999, 1),
+            Some((false, false))
+        );
+        // Forced sleepwear blocked at frame 0 when Auto-Switch Sleepwear is watching (even if Allow Sleep is ON).
+        assert_eq!(
+            guard_fast_decision(GUARD_FLAG_SLEEP_WATCH, allow_all, GUARD_SLEEPWEAR_01_HASH, 0),
+            Some((true, false))
+        );
+        assert_eq!(
+            guard_fast_decision(GUARD_FLAG_SLEEP_WATCH, allow_all, GUARD_ROBES_001_HASH, 0),
+            Some((true, false))
+        );
+        assert_eq!(
+            guard_fast_decision(GUARD_FLAG_SLEEP_WATCH, allow_all, 0x1234_5678, 0),
             Some((false, false))
         );
         // Strict/Home full-outfit (`mode == 0`) defers to container inspection

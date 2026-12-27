@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.22-beta.1
+
+- **New: Per-protagonist Sleepwear Preset & Auto-Switch Sleepwear (`F7 > Outfit Lock > Contextual Presets` + Launcher UI).**
+  - Added **Save Current Outfit as: Sleepwear** and **Equip & Lock: Sleepwear Outfit** for each protagonist (Jason & Lucia each keep their own saved Sleepwear preset, supporting Appearance Menu, Modmee, and native wardrobe outfits — both clothed and unclothed).
+  - Added **Auto-Switch Sleepwear Outfit** toggle (ON by default whenever a Sleepwear preset is saved; also configurable in the VIper Launcher Settings UI `viper_outfit_lock.ui.html`). Automatically intercepts GTA VI's default sleepwear/robe outfit swaps (`CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_01`, `SLEEPWEAR_02`, `ROBES_001`) at frame 0 via `Ped_ApplyOutfitRequest` (`GUARD_FLAG_SLEEP_WATCH`) and watches active sleep scenes/scripts (`AWARD_ACTION_SLEEP_001`, `sleep`, `go_to_bed`, `bed_rest`), pre-warming your Sleepwear preset for instant swaps and restoring your Home / Outside / Locked / previous outfit when done (works for both protagonists!).
+  - **Appearance Menu Anti-Reset Anchor Fallback for Unclothed Outfits**: extended `Keep Anchor Accessory (Anti-Outfit-Reset)` (`ensure_anchor_accessory`) with Appearance Menu's 5 `bbc-mods`-safe fallback anchor hashes (`0xBD78_0BCC`, `0x3C0C_BB33`, `0x82F4_0164` for Jason; `0x71FA_0D78`, `0x2416_B112` for Lucia) so unclothed Sleepwear (and unclothed Home/Workout/Outside) presets never trigger RAGE9's 0-item default-outfit reset even when no live or remembered jewelry/piercing is worn.
+
 ## v0.5.21
 
 - **Fixed: outfit & quick-wheel accessory (hat / glasses / mask) swap hitching and `Appearance Menu` hook coexistence.**

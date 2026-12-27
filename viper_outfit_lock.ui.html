@@ -185,7 +185,7 @@
   </div>
 
   <div class="card">
-    <div class="section-title">Home &amp; Gym Zone Switching</div>
+    <div class="section-title">Home, Gym &amp; Sleep Switching</div>
     <div class="grid" style="margin-bottom: 12px;">
       <div class="field">
         <label for="home_z_tolerance">Home Elevation (Z) Bounds</label>
@@ -233,6 +233,13 @@
           <span>Equip saved Workout preset on gym equipment and inside gyms, then restore afterward.</span>
         </div>
         <label class="switch"><input type="checkbox" id="auto_workout" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Auto-Switch Sleepwear Outfit</strong>
+          <span>Equip saved per-character Sleepwear preset when sleeping (supports clothed &amp; unclothed outfits), then restore afterward.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="auto_sleepwear" checked /><span class="track"><span class="thumb"></span></span></label>
       </div>
       <div class="toggle-row">
         <div class="toggle-copy">
@@ -325,6 +332,7 @@
       : "both";
     $("home_exit_buffer").checked = boolOr(mod.home_exit_buffer, true);
     $("auto_workout").checked = boolOr(mod.auto_workout, true);
+    $("auto_sleepwear").checked = boolOr(mod.auto_sleepwear, true);
     $("workout_mode").value = ["equipment_and_gyms", "equipment_only"].includes(String(mod.workout_mode || ""))
       ? String(mod.workout_mode)
       : "equipment_and_gyms";
@@ -348,6 +356,7 @@
         home_switch_mode: $("home_switch_mode").value,
         home_exit_buffer: $("home_exit_buffer").checked,
         auto_workout: $("auto_workout").checked,
+        auto_sleepwear: $("auto_sleepwear").checked,
         workout_mode: $("workout_mode").value,
         keep_anchor_accessory: $("keep_anchor_accessory").checked,
       },
@@ -357,7 +366,7 @@
   [
     "allow_shower", "allow_towel", "allow_swim", "allow_sleep",
     "home_z_tolerance", "home_switch_mode", "home_exit_buffer",
-    "auto_workout", "workout_mode", "keep_anchor_accessory"
+    "auto_workout", "auto_sleepwear", "workout_mode", "keep_anchor_accessory"
   ].forEach((id) => $(id).addEventListener("change", updatePreview));
   ["key_menu", "key_npc_menu", "key_layers_menu"].forEach((id) => $(id).addEventListener("input", updatePreview));
 
@@ -386,6 +395,7 @@
         home_switch_mode: "both",
         home_exit_buffer: true,
         auto_workout: true,
+        auto_sleepwear: true,
         workout_mode: "equipment_and_gyms",
         keep_anchor_accessory: true,
       },
