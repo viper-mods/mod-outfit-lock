@@ -12,9 +12,9 @@ use core::cell::RefCell;
 
 use viper::appearance::{Item as OutfitItem, Outfit};
 use viper::menu::{Event, Menu, Page, Row};
-use viper::{Game, Ped, Result, TaskId};
+use viper::{Game, Model, Ped, Result, TaskId};
 
-use crate::shared::{Catalog, Core};
+use crate::shared::{self, Catalog, Core};
 use crate::{switched, App, TR};
 
 pub const MAIN: u32 = 30;
@@ -368,6 +368,79 @@ enum StripOutcome {
     Modified,
 }
 
+/// Computes which item hashes to remove from `items` and whether to add an Appearance Menu
+/// `bbc-mods`-safe fallback anchor for Jason/Lucia so stripping all clothing slots never triggers
+/// RAGE9's 0-item default-outfit reset. Pure function (unit-tested).
+fn plan_npc_strip(
+    model: Option<Model>,
+    items: &[OutfitItem],
+    slots: &[Option<Slot>],
+    slot_mask: u16,
+    keep_one_accessory: bool,
+) -> (Vec<u32>, Option<OutfitItem>) {
+    let mut total_clothing = 0usize;
+    let mut to_remove: Vec<(u32, Slot)> = Vec::new();
+    for (item, &slot) in items.iter().zip(slots) {
+        // Only remove pieces explicitly classified as clothing (including Slot::Other, which
+        // strictly requires the game's body flag to be off). Unclassified / body / skin meshes
+        // are never stripped so characters never turn invisible.
+        if let Some(slot) = slot {
+            if slot != Slot::Hair {
+                total_clothing += 1;
+            }
+            if slot_mask & slot.bit() != 0 {
+                to_remove.push((item.hash, slot));
+            }
+        }
+    }
+
+    if to_remove.is_empty() {
+        return (Vec::new(), None);
+    }
+
+    // Anti-fallback: GTA VI resets a ped (especially Lucia/Jason) to default minimum clothes
+    // (blue jeans + black tank top) if 0 non-body clothing items remain in the outfit.
+    let mut add_anchor: Option<OutfitItem> = None;
+    let removing_clothing = to_remove.iter().filter(|(_, s)| *s != Slot::Hair).count();
+    let has_kept_fallback_anchor = items
+        .iter()
+        .any(|i| shared::is_fallback_anchor(i.hash) && !to_remove.iter().any(|&(h, _)| h == i.hash));
+
+    if keep_one_accessory && total_clothing > 0 && removing_clothing >= total_clothing && !has_kept_fallback_anchor {
+        // 1. Prefer sparing an already-worn Appearance Menu fallback anchor or tiny accessory.
+        if let Some(idx) = to_remove
+            .iter()
+            .position(|&(h, _)| shared::is_fallback_anchor(h))
+            .or_else(|| to_remove.iter().position(|(_, s)| *s == Slot::Accessories))
+        {
+            to_remove.remove(idx);
+        } else if let Some(anchor) = model.and_then(|m| shared::fallback_anchor_for_model(m, items)) {
+            // 2. For Jason / Lucia with no accessory to spare: strip all selected clothing cleanly
+            //    and inject Appearance Menu's bbc-mods-safe fallback anchor instead of leaving a
+            //    shoe, shirt, or pants behind!
+            add_anchor = Some(anchor);
+        } else {
+            // 3. Regular NPCs: spare 1 smallest piece to prevent default-outfit fallback.
+            let spare_idx = to_remove
+                .iter()
+                .position(|(_, s)| *s == Slot::Face)
+                .or_else(|| to_remove.iter().position(|(_, s)| *s == Slot::Head))
+                .or_else(|| to_remove.iter().position(|(_, s)| *s == Slot::Footwear))
+                .or_else(|| to_remove.iter().rposition(|(_, s)| *s != Slot::Hair));
+            if let Some(idx) = spare_idx {
+                to_remove.remove(idx);
+            }
+        }
+    }
+
+    // Also never empty the entire outfit (unless we're adding a fallback anchor).
+    if add_anchor.is_none() && to_remove.len() >= items.len() {
+        to_remove.truncate(items.len() - 1);
+    }
+
+    (to_remove.into_iter().map(|(h, _)| h).collect(), add_anchor)
+}
+
 /// Removes every item matching `slot_mask` from `ped`.
 /// Never empties the outfit completely (the game resets an empty outfit back to defaults).
 fn strip_ped(
@@ -390,49 +463,9 @@ fn strip_ped(
     }
 
     let slots = classify(core, &items);
-    let mut total_clothing = 0usize;
-    let mut to_remove: Vec<(u32, Slot)> = Vec::new();
-    for (item, slot) in items.iter().zip(slots) {
-        // Only remove pieces explicitly classified as clothing (including Slot::Other, which
-        // strictly requires the game's body flag to be off). Unclassified / body / skin meshes
-        // are never stripped so characters never turn invisible.
-        if let Some(slot) = slot {
-            if slot != Slot::Hair {
-                total_clothing += 1;
-            }
-            if slot_mask & slot.bit() != 0 {
-                to_remove.push((item.hash, slot));
-            }
-        }
-    }
-
-    if to_remove.is_empty() {
-        outfit.release(g);
-        return Ok(StripOutcome::NoMatch);
-    }
-
-    // Anti-fallback: GTA VI resets a ped (especially Lucia/Jason) to default minimum clothes
-    // (blue jeans + black tank top) if 0 non-body clothing items remain in the outfit.
-    // Spare 1 smallest piece (preferring Accessories like a necklace/ring/watch) to prevent that.
-    let removing_clothing = to_remove.iter().filter(|(_, s)| *s != Slot::Hair).count();
-    if keep_one_accessory && total_clothing > 0 && removing_clothing >= total_clothing {
-        let spare_idx = to_remove
-            .iter()
-            .position(|(_, s)| *s == Slot::Accessories)
-            .or_else(|| to_remove.iter().position(|(_, s)| *s == Slot::Face))
-            .or_else(|| to_remove.iter().position(|(_, s)| *s == Slot::Head))
-            .or_else(|| to_remove.iter().position(|(_, s)| *s == Slot::Footwear))
-            .or_else(|| to_remove.iter().rposition(|(_, s)| *s != Slot::Hair));
-        if let Some(idx) = spare_idx {
-            to_remove.remove(idx);
-        }
-    }
-
-    // Also never empty the entire outfit.
-    if to_remove.len() >= items.len() {
-        to_remove.truncate(items.len() - 1);
-    }
-    if to_remove.is_empty() {
+    let model = ped.model().ok();
+    let (to_remove, add_anchor) = plan_npc_strip(model, &items, &slots, slot_mask, keep_one_accessory);
+    if to_remove.is_empty() && add_anchor.is_none() {
         outfit.release(g);
         return Ok(StripOutcome::NoMatch);
     }
@@ -447,14 +480,19 @@ fn strip_ped(
         originals.insert(key, items);
     }
 
-    let mut removed = 0usize;
-    for (hash, _) in to_remove {
+    let mut changed = 0usize;
+    for hash in to_remove {
         if outfit.remove(g, hash).is_ok() {
-            removed += 1;
+            changed += 1;
+        }
+    }
+    if let Some(anchor) = add_anchor {
+        if outfit.add(g, anchor).is_ok() {
+            changed += 1;
         }
     }
 
-    let ok = if removed > 0 {
+    let ok = if changed > 0 {
         outfit.apply(g, ped, |_g, _res| Ok(())).is_ok()
     } else {
         false
@@ -779,4 +817,56 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn item(hash: u32) -> OutfitItem {
+        OutfitItem { hash, variant: 0 }
+    }
+
+    #[test]
+    fn plan_npc_strip_uses_appearance_menu_fallback_anchors_for_jason_and_lucia() {
+        let body = item(0x9001);
+        let shirt = item(0x2001);
+        let pants = item(0x3001);
+        let shoes = item(0x5001);
+        let items = vec![body, shirt, pants, shoes];
+        let slots = vec![None, Some(Slot::Torso), Some(Slot::Legs), Some(Slot::Footwear)];
+        let all_mask = Slot::Torso.bit() | Slot::Legs.bit() | Slot::Footwear.bit();
+
+        // 1. Lucia with no accessory worn: strips ALL 3 clothing pieces and adds 0x71FA_0D78!
+        let (remove_l, add_l) = plan_npc_strip(Some(shared::LEAD_WOMAN), &items, &slots, all_mask, true);
+        assert_eq!(remove_l, vec![shirt.hash, pants.hash, shoes.hash]);
+        assert_eq!(add_l, Some(item(shared::FALLBACK_ANCHORS_LUCIA[0])));
+
+        // 2. Jason with no accessory worn: strips ALL 3 clothing pieces and adds 0xBD78_0BCC!
+        let (remove_j, add_j) = plan_npc_strip(Some(shared::LEAD_MAN), &items, &slots, all_mask, true);
+        assert_eq!(remove_j, vec![shirt.hash, pants.hash, shoes.hash]);
+        assert_eq!(add_j, Some(item(shared::FALLBACK_ANCHORS_JASON[0])));
+
+        // 3. Lucia already wearing Appearance Menu's 0x2416_B112 anchor: preserves it, adds nothing extra!
+        let anchor_l2 = item(shared::FALLBACK_ANCHORS_LUCIA[1]);
+        let items_with_anchor = vec![body, shirt, pants, anchor_l2];
+        let slots_with_anchor = vec![None, Some(Slot::Torso), Some(Slot::Legs), Some(Slot::Accessories)];
+        let mask_with_acc = all_mask | Slot::Accessories.bit();
+        let (remove_la, add_la) = plan_npc_strip(
+            Some(shared::LEAD_WOMAN),
+            &items_with_anchor,
+            &slots_with_anchor,
+            mask_with_acc,
+            true,
+        );
+        assert_eq!(remove_la, vec![shirt.hash, pants.hash]);
+        assert_eq!(add_la, None);
+
+        // 4. Regular NPC (non-protagonist): keeps sparing 1 smallest piece (shoes) and adds no protagonist anchor.
+        let npc_model = Model::from_hash(0x1234_5678_9ABC_DEF0);
+        let (remove_npc, add_npc) = plan_npc_strip(Some(npc_model), &items, &slots, all_mask, true);
+        assert_eq!(remove_npc, vec![shirt.hash, pants.hash]);
+        assert_eq!(add_npc, None);
+    }
 }

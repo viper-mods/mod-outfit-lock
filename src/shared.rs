@@ -1187,6 +1187,60 @@ fn allow_items_batched(items: &[Item]) -> usize {
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
+/// Jason's and Lucia's player models (the same ones Appearance Menu and Modmee use).
+pub const LEAD_MAN: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
+pub const LEAD_WOMAN: Model = Model::from_hash(0x6B13_B6B4_3F95_9856);
+
+/// Appearance Menu's `bbc-mods`-safe fallback anchor accessory hashes (Jason / Lucia) so
+/// unclothed outfits (0 clothing items across any Outfit Tools category: Home, Workout, Outside,
+/// Sleepwear, Locked Outfit, Outfit Layers, or NPC Slot Unequip) never trigger RAGE9's 0-item
+/// default-outfit reset even when the ped has no live or remembered jewelry/piercing.
+pub const FALLBACK_ANCHORS_JASON: [u32; 3] = [0xBD78_0BCC, 0x3C0C_BB33, 0x82F4_0164];
+pub const FALLBACK_ANCHORS_LUCIA: [u32; 2] = [0x71FA_0D78, 0x2416_B112];
+
+/// True if `hash` is one of Appearance Menu's 5 `bbc-mods`-safe fallback anchor accessories.
+#[inline]
+pub const fn is_fallback_anchor(hash: u32) -> bool {
+    matches!(
+        hash,
+        0xBD78_0BCC | 0x3C0C_BB33 | 0x82F4_0164 | 0x71FA_0D78 | 0x2416_B112
+    )
+}
+
+/// Returns the matching Appearance Menu fallback anchor already worn in `cur_items` (if any),
+/// preserving its exact hash & variant.
+pub fn live_fallback_anchor_for_model(model: Model, cur_items: &[Item]) -> Option<Item> {
+    let candidates: &[u32] = if model == LEAD_MAN {
+        &FALLBACK_ANCHORS_JASON
+    } else if model == LEAD_WOMAN {
+        &FALLBACK_ANCHORS_LUCIA
+    } else {
+        return None;
+    };
+    cur_items.iter().copied().find(|i| candidates.contains(&i.hash))
+}
+
+/// Returns Appearance Menu's `bbc-mods`-safe fallback anchor for Jason or Lucia (preferring any
+/// of the character's fallback anchors already worn in `cur_items`, else the primary anchor).
+pub fn fallback_anchor_for_model(model: Model, cur_items: &[Item]) -> Option<Item> {
+    if let Some(existing) = live_fallback_anchor_for_model(model, cur_items) {
+        return Some(existing);
+    }
+    if model == LEAD_MAN {
+        Some(Item {
+            hash: FALLBACK_ANCHORS_JASON[0],
+            variant: 0,
+        })
+    } else if model == LEAD_WOMAN {
+        Some(Item {
+            hash: FALLBACK_ANCHORS_LUCIA[0],
+            variant: 0,
+        })
+    } else {
+        None
+    }
+}
+
 /// Guard mode flags stored per guarded ped (`GUARD_PLAYER_FLAGS` / `GUARD_COMPANION_FLAGS`).
 pub const GUARD_FLAG_STRICT: u8 = 1 << 0;
 pub const GUARD_FLAG_HOME_THRESHOLD: u8 = 1 << 1;

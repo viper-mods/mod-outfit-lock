@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.22-beta.2
+
+- **Unified Appearance Menu `bbc-mods`-safe anti-reset anchor fallback across EVERY Outfit Tools category & module**:
+  - Shared single source of truth (`shared::FALLBACK_ANCHORS_JASON` / `shared::FALLBACK_ANCHORS_LUCIA`) across **Outfit Lock** (Home, Workout, Outside, Sleepwear, Home Only, Full Lock, Slot Locks, Restore Now, Other Protagonist), **Outfit Layers** (`Browse & Layer Piece` layer removal), and **NPC Slot Unequip** (`Keep 1 Tiny Accessory (Anti-Fallback)` on `Include Player` / companion Jason & Lucia).
+  - Fixed `ensure_anchor_accessory` priority so Jason/Lucia's Appearance Menu fallback anchor (`0xBD78_0BCC` / `0x71FA_0D78`, or an already-worn Appearance Menu anchor) is always preferred over bulky priority-6 items (gloves, sunglasses, neckwear) and also fires when the ped started unclothed (`piece_slots` empty while `known_non_clothing` is populated).
+  - Updated **NPC Slot Unequip** so stripping all clothing on Jason or Lucia cleanly strips all selected slots and injects Appearance Menu's fallback anchor instead of leaving a shoe, shirt, or pants behind (and never strips an already-worn Appearance Menu fallback anchor).
+  - Updated **Outfit Layers** (`Browse & Layer Piece`) so removing your last clothing layer keeps/injects Appearance Menu's fallback anchor when `Keep Anchor Accessory` is ON.
+
 ## v0.5.22-beta.1
 
 - **New: Per-protagonist Sleepwear Preset & Auto-Switch Sleepwear (`F7 > Outfit Lock > Contextual Presets` + Launcher UI).**

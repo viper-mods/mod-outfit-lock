@@ -1017,9 +1017,9 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, e: Event) -> Result<()> {
         Event::Selected { page: BROWSE_ITEMS, row } => {
             let picked = app.layers.borrow().browse_items.get(row).cloned();
             if let Some(piece) = picked {
-                let (_, cur_items) = capture_player_outfit(g)?;
+                let (model, cur_items) = capture_player_outfit(g)?;
                 let already_worn = cur_items.iter().any(|i| i.hash == piece.hash);
-                let (next_items, msg) = if already_worn {
+                let (mut next_items, msg) = if already_worn {
                     (remove_item_hash(&cur_items, piece.hash), TR.f("layers.removed", &[("piece", &piece.label)]))
                 } else {
                     (
@@ -1033,6 +1033,13 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, e: Event) -> Result<()> {
                         TR.f("layers.layered", &[("piece", &piece.label)]),
                     )
                 };
+                if already_worn {
+                    let mut lock_st = app.lock.borrow_mut();
+                    if lock_st.keep_anchor_enabled() {
+                        lock_st.refresh_live_piece_slots_for(&cur_items);
+                        lock_st.ensure_anchor_accessory(model, &cur_items, &mut next_items);
+                    }
+                }
                 app.layers.borrow_mut().undo.push(cur_items);
                 apply_items(g, app, next_items, Some(msg))?;
                 let rows = browse_item_rows(g, &app.layers.borrow());

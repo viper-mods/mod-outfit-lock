@@ -745,34 +745,6 @@ const fn is_identity_kind(kind: u32) -> bool {
     matches!(kind, 0x378A_D10C | 0x3817_131D | 0x4492_5BFD)
 }
 
-/// Appearance Menu's `bbc-mods`-safe fallback anchor accessory hashes (Jason / Lucia) so
-/// unclothed outfits (0 clothing items, e.g. unclothed Sleepwear / Home presets) never trigger
-/// RAGE9's 0-item default-outfit reset even when the ped has no live or remembered jewelry.
-const FALLBACK_ANCHORS_JASON: [u32; 3] = [0xBD78_0BCC, 0x3C0C_BB33, 0x82F4_0164];
-const FALLBACK_ANCHORS_LUCIA: [u32; 2] = [0x71FA_0D78, 0x2416_B112];
-
-const fn is_fallback_anchor(hash: u32) -> bool {
-    matches!(
-        hash,
-        0xBD78_0BCC | 0x3C0C_BB33 | 0x82F4_0164 | 0x71FA_0D78 | 0x2416_B112
-    )
-}
-
-fn fallback_anchor_for(who: Character, cur_items: &[Item]) -> Option<Item> {
-    let candidates: &[u32] = match who {
-        Character::Jason => &FALLBACK_ANCHORS_JASON,
-        Character::Lucia => &FALLBACK_ANCHORS_LUCIA,
-        Character::Other(_) => return None,
-    };
-    if let Some(&existing) = cur_items.iter().find(|i| candidates.contains(&i.hash)) {
-        return Some(existing);
-    }
-    Some(Item {
-        hash: candidates[0],
-        variant: 0,
-    })
-}
-
 /// Priority for picking 1 tiny unobtrusive anchor accessory to keep on a ped when an outfit has
 /// 0 clothing items (preventing GTA VI from forcing a default outfit switch to jeans + tank top).
 /// Lower values are preferred; `0..=5` are tiny jewelry/piercing pieces eligible for cross-outfit
@@ -1198,8 +1170,8 @@ impl PresetKind {
 }
 
 /// Jason's and Lucia's player models (the same ones the Appearance Menu uses).
-const LEAD_MAN: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
-const LEAD_WOMAN: Model = Model::from_hash(0x6B13_B6B4_3F95_9856);
+const LEAD_MAN: Model = shared::LEAD_MAN;
+const LEAD_WOMAN: Model = shared::LEAD_WOMAN;
 const PRESET_PREFIX: &str = "outfit_lock.preset.";
 
 /// Whose presets are shown and equipped: each protagonist has their own, and any other player
@@ -2093,7 +2065,7 @@ impl LockState {
     /// Live-ped fast path (`watch_tick` / `tick_other`): probes `PIECES_GLOBAL` only without ever
     /// parsing the 916 KB `NPC_CACHE` synchronously on the game thread when a new hat, glasses,
     /// mask, or hair-tuck piece appears on the player.
-    fn refresh_live_piece_slots_for(&mut self, items: &[Item]) {
+    pub(crate) fn refresh_live_piece_slots_for(&mut self, items: &[Item]) {
         self.refresh_piece_slots_inner(items, true);
     }
 
@@ -2507,13 +2479,17 @@ impl LockState {
         merged
     }
 
-    /// True if `items` contains at least 1 wearable clothing, piercing/earring, or fallback anchor
-    /// piece that prevents GTA VI's 0-clothing default-outfit fallback (body/hair/skin/genitals do not count).
+    pub fn keep_anchor_enabled(&self) -> bool {
+        self.keep_anchor_accessory
+    }
+
+    /// True if `items` contains at least 1 wearable clothing, piercing/earring, or Appearance Menu
+    /// fallback anchor piece that prevents GTA VI's 0-clothing default-outfit fallback.
     fn has_anti_reset_item(&self, items: &[Item]) -> bool {
         items.iter().any(|i| {
             is_clothing_item(&self.piece_slots, i.hash)
                 || self.piercing_pieces.contains(&i.hash)
-                || is_fallback_anchor(i.hash)
+                || shared::is_fallback_anchor(i.hash)
         })
     }
 
@@ -2539,14 +2515,26 @@ impl LockState {
     /// Ensures `target` holds at least 1 wearable accessory when `keep_anchor_accessory` is ON and
     /// `target` would otherwise have 0 clothing/piercing items (preventing GTA VI from forcing a
     /// default outfit switch to blue jeans + black tank top). Complete no-op whenever `target`
-    /// already wears any clothing item or piercing/earring.
-    fn ensure_anchor_accessory(&self, model: Model, cur_items: &[Item], target: &mut Vec<Item>) {
-        if !self.keep_anchor_accessory || self.piece_slots.is_empty() || self.has_anti_reset_item(target) {
+    /// already wears any clothing item, piercing/earring, or Appearance Menu fallback anchor.
+    ///
+    /// Priority order:
+    /// 1. Any Appearance Menu `bbc-mods`-safe anchor already worn in `cur_items`
+    /// 2. Live tiny jewelry/piercing (`priority <= 5`)
+    /// 3. Remembered tiny jewelry/piercing for `model` (`priority <= 5`)
+    /// 4. Tiny jewelry/piercing from `who`'s saved presets / lead locks (`priority <= 5`)
+    /// 5. Appearance Menu's `bbc-mods`-safe fallback anchor for Jason/Lucia (preferred over bulky
+    ///    priority-6 items like gloves/sunglasses/neckwear!)
+    /// 6. Priority-6 accessory in `cur_items` (only for non-protagonist models)
+    pub fn ensure_anchor_accessory(&self, model: Model, cur_items: &[Item], target: &mut Vec<Item>) {
+        if !self.keep_anchor_accessory
+            || (self.piece_slots.is_empty() && self.known_non_clothing.is_empty())
+            || self.has_anti_reset_item(target)
+        {
             return;
         }
         let who = Character::of(model);
-        let anchor = self
-            .best_anchor_in(cur_items, 5)
+        let anchor = shared::live_fallback_anchor_for_model(model, cur_items)
+            .or_else(|| self.best_anchor_in(cur_items, 5))
             .or_else(|| self.last_anchor_by_model.get(&model.hash()).copied())
             .or_else(|| {
                 let key = who.key();
@@ -2569,8 +2557,8 @@ impl LockState {
                 }
                 best.map(|(_, i)| i)
             })
-            .or_else(|| self.best_anchor_in(cur_items, 6))
-            .or_else(|| fallback_anchor_for(who, cur_items));
+            .or_else(|| shared::fallback_anchor_for_model(model, cur_items))
+            .or_else(|| self.best_anchor_in(cur_items, 6));
         if let Some(item) = anchor {
             if !target.contains(&item) {
                 target.push(item);
@@ -5990,7 +5978,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                         }
                         target
                     } else {
-                        locked_items
+                        let mut target = locked_items;
+                        if let Some(m) = model {
+                            app.lock.borrow().ensure_anchor_accessory(m, &[], &mut target);
+                        }
+                        target
                     };
                     let changed = !cur_items.is_empty() && cur_items != target;
                     apply_items(g, app, target, true, changed, "outfit")?;
@@ -8914,7 +8906,7 @@ mod tests {
         let (planned_lucia, changed_lucia) =
             plan_preset_equip(&mut st, LEAD_WOMAN, &cur_dressed, lucia_sleep_unclothed.clone());
         assert!(changed_lucia);
-        let lucia_anchor = item(FALLBACK_ANCHORS_LUCIA[0], 0);
+        let lucia_anchor = item(shared::FALLBACK_ANCHORS_LUCIA[0], 0);
         assert!(
             planned_lucia.contains(&lucia_anchor),
             "unclothed Lucia Sleepwear must include Appearance Menu fallback anchor 0x71FA_0D78"
@@ -8933,9 +8925,9 @@ mod tests {
         jason_sleep_unclothed.sort_unstable_by_key(|i| (i.hash, i.variant));
         let (planned_jason_bare, _) =
             plan_preset_equip(&mut st, LEAD_MAN, &cur_dressed, jason_sleep_unclothed.clone());
-        assert!(planned_jason_bare.contains(&item(FALLBACK_ANCHORS_JASON[0], 0)));
+        assert!(planned_jason_bare.contains(&item(shared::FALLBACK_ANCHORS_JASON[0], 0)));
 
-        let mut jason_with_alt_anchor = vec![body, hair, item(FALLBACK_ANCHORS_JASON[1], 0)];
+        let mut jason_with_alt_anchor = vec![body, hair, item(shared::FALLBACK_ANCHORS_JASON[1], 0)];
         jason_with_alt_anchor.sort_unstable_by_key(|i| (i.hash, i.variant));
         let (planned_jason_alt, changed_alt) =
             plan_preset_equip(&mut st, LEAD_MAN, &jason_with_alt_anchor, jason_sleep_unclothed);
@@ -9080,7 +9072,92 @@ mod tests {
             .expect("companion Lucia must auto-switch into her Sleepwear preset");
         assert_eq!(lucia_reason, "Sleepwear");
         assert!(intentional);
-        assert!(lucia_target.contains(&item(FALLBACK_ANCHORS_LUCIA[0], 0)));
+        assert!(lucia_target.contains(&item(shared::FALLBACK_ANCHORS_LUCIA[0], 0)));
         assert!(!lucia_target.contains(&shirt) && !lucia_target.contains(&pants));
+    }
+
+    #[test]
+    fn all_presets_use_appearance_menu_fallback_anchors_over_bulky_prio6_and_on_empty_piece_slots() {
+        // 1. Even when the catalog has ONLY non-clothing items (piece_slots is empty, e.g.
+        //    player loaded unclothed from Appearance Menu / Modmee), ensure_anchor_accessory MUST
+        //    still inject Jason's / Lucia's bbc-mods-safe fallback anchor!
+        let mut core = Core::default();
+        let body = item(0x9001, 0);
+        let hair = item(0x8001, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (body.hash, 0x0000_0001), // body (non-clothing -> known_non_clothing only!)
+        ]);
+        let mut st = LockState::new(Rc::new(RefCell::new(core)));
+        st.refresh_piece_slots_for(&[body]);
+        assert!(st.piece_slots.is_empty(), "piece_slots empty when only body observed");
+        assert!(!st.known_non_clothing.is_empty());
+
+        let mut bare_jason = vec![body];
+        st.ensure_anchor_accessory(LEAD_MAN, &[body], &mut bare_jason);
+        assert!(
+            bare_jason.contains(&item(shared::FALLBACK_ANCHORS_JASON[0], 0)),
+            "must inject Jason fallback anchor 0xBD78_0BCC even when piece_slots is empty"
+        );
+        let mut bare_lucia = vec![body];
+        st.ensure_anchor_accessory(LEAD_WOMAN, &[body], &mut bare_lucia);
+        assert!(
+            bare_lucia.contains(&item(shared::FALLBACK_ANCHORS_LUCIA[0], 0)),
+            "must inject Lucia fallback anchor 0x71FA_0D78 even when piece_slots is empty"
+        );
+
+        // 2. Across EVERY preset category (Home, Workout, Outside, Sleepwear), when the ped wears
+        //    bulky prio-6 accessories (gloves/shades) and no prio<=5 jewelry, switching to an
+        //    unclothed preset MUST pick Appearance Menu's fallback anchor instead of leaving
+        //    gloves or sunglasses on the unclothed protagonist!
+        let mut core2 = Core::default();
+        let shirt = item(0x2001, 0);
+        let pants = item(0x3001, 0);
+        let shades = item(0x6010, 0);
+        let gloves = item(0x6011, 0);
+        core2.catalog = crate::shared::Catalog::with_kinds(&[
+            (body.hash, 0x0000_0001),
+            (hair.hash, 0x864B_03AE),
+            (shirt.hash, 0xB717_4333),
+            (pants.hash, 0x1D4C_528A),
+            (shades.hash, 0xD49A_5421), // prio 6 (bulky eyewear)
+            (gloves.hash, 0xEABE_0032), // prio 6 (bulky gloves)
+        ]);
+        let mut st2 = LockState::new(Rc::new(RefCell::new(core2)));
+        st2.refresh_piece_slots_for(&[body, hair, shirt, pants, shades, gloves]);
+        let mut cur_with_shades = vec![body, hair, shirt, pants, shades, gloves];
+        cur_with_shades.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut unclothed_preset = vec![body, hair];
+        unclothed_preset.sort_unstable_by_key(|i| (i.hash, i.variant));
+
+        for kind in PresetKind::ALL {
+            st2.set_preset(Character::Jason, kind, unclothed_preset.clone());
+            st2.set_preset(Character::Lucia, kind, unclothed_preset.clone());
+
+            let p_j = st2.preset(Character::Jason, kind);
+            let (planned_j, _) = plan_preset_equip(&mut st2, LEAD_MAN, &cur_with_shades, p_j);
+            assert!(
+                planned_j.contains(&item(shared::FALLBACK_ANCHORS_JASON[0], 0)),
+                "Jason {:?} preset must use fallback anchor 0xBD78_0BCC",
+                kind
+            );
+            assert!(
+                !planned_j.contains(&shades) && !planned_j.contains(&gloves),
+                "Jason {:?} preset must not leave sunglasses/gloves on unclothed outfit",
+                kind
+            );
+
+            let p_l = st2.preset(Character::Lucia, kind);
+            let (planned_l, _) = plan_preset_equip(&mut st2, LEAD_WOMAN, &cur_with_shades, p_l);
+            assert!(
+                planned_l.contains(&item(shared::FALLBACK_ANCHORS_LUCIA[0], 0)),
+                "Lucia {:?} preset must use fallback anchor 0x71FA_0D78",
+                kind
+            );
+            assert!(
+                !planned_l.contains(&shades) && !planned_l.contains(&gloves),
+                "Lucia {:?} preset must not leave sunglasses/gloves on unclothed outfit",
+                kind
+            );
+        }
     }
 }
