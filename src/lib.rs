@@ -161,7 +161,7 @@ impl App {
                 self.watcher.set(None);
                 g.cancel(id);
                 shared::update_apply_guard_player(0, 0, 0, true, &[]);
-                shared::update_apply_guard_companion(0, 0);
+                shared::update_apply_guard_companion(0, 0, &[]);
             }
             _ => {}
         }
@@ -188,7 +188,7 @@ impl App {
         let layers_runs = layers_on && !cutscene;
         if !lock_runs {
             shared::update_apply_guard_player(0, 0, 0, true, &[]);
-            shared::update_apply_guard_companion(0, 0);
+            shared::update_apply_guard_companion(0, 0, &[]);
         }
         if !lock_runs && !layers_runs {
             return;

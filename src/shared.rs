@@ -1293,6 +1293,9 @@ static GUARD_COMPANION_FLAGS: AtomicU8 = AtomicU8::new(0);
 static GUARD_PLAYER_CUR_LEN: AtomicUsize = AtomicUsize::new(0);
 static GUARD_PLAYER_CUR_SEQ: AtomicUsize = AtomicUsize::new(0);
 static GUARD_PLAYER_CUR_HASHES: [AtomicU32; GUARD_MAX_CUR_HASHES] = [const { AtomicU32::new(0) }; GUARD_MAX_CUR_HASHES];
+static GUARD_COMPANION_CUR_LEN: AtomicUsize = AtomicUsize::new(0);
+static GUARD_COMPANION_CUR_SEQ: AtomicUsize = AtomicUsize::new(0);
+static GUARD_COMPANION_CUR_HASHES: [AtomicU32; GUARD_MAX_CUR_HASHES] = [const { AtomicU32::new(0) }; GUARD_MAX_CUR_HASHES];
 static INTERCEPTED_PLAYER_WORKOUT: AtomicBool = AtomicBool::new(false);
 static INTERCEPTED_COMPANION_WORKOUT: AtomicBool = AtomicBool::new(false);
 static INTERCEPTED_PLAYER_SLEEP: AtomicBool = AtomicBool::new(false);
@@ -1316,6 +1319,7 @@ pub enum GuardItemKind {
     CoreShirt,
     CorePants,
     CoreShoes,
+    CoreUnderwear,
     QuickGear,
     Other,
 }
@@ -1362,6 +1366,13 @@ pub const fn guard_classify_kind(kind: u32) -> GuardItemKind {
         0xD7C6_BADD // shoes
         | 0x777E_C6EF // boots
         => GuardItemKind::CoreShoes,
+
+        // Underwear / Lingerie / Bras (used to detect GTA VI's morning sleepwear attire:
+        // underwear or underwear + shirt with no pants and no shoes)
+        0x768B_C00A // undies
+        | 0xA997_270C // bras
+        | 0xB26E_035D // lingerie
+        => GuardItemKind::CoreUnderwear,
 
         // Interaction-wheel Quick Gear (hats, bandanas, shades, specs, masks, wraps)
         0x9925_C067 // hats
@@ -1415,10 +1426,43 @@ pub fn guard_fast_decision(flags: u8, allow_mask: u8, req_w0: u32, mode: u8) -> 
         return Some(((flags & GUARD_FLAG_STRICT) != 0, false));
     }
 
-    if mode != 0 || !strict_or_home {
+    if mode != 0 || (!strict_or_home && (flags & GUARD_FLAG_SLEEP_WATCH) == 0) {
         return Some((false, false));
     }
     None
+}
+
+/// True if `inc` looks like GTA VI's default morning/sleep attire: wears underwear/bra/lingerie
+/// (and optionally a shirt/top) with NO pants and NO shoes, and adds at least one new underwear or
+/// shirt piece while stripping pants/shoes (or replacing a non-underwear outfit).
+pub fn is_guard_morning_attire(cur_hashes: &[u32], inc: &[(u32, GuardItemKind)]) -> bool {
+    let mut has_underwear = false;
+    let mut has_pants = false;
+    let mut has_shoes = false;
+    let mut added_underwear_or_shirt = false;
+    for &(h, kind) in inc {
+        if h == 0 {
+            continue;
+        }
+        let is_new = !cur_hashes.contains(&h);
+        match kind {
+            GuardItemKind::CoreUnderwear => {
+                has_underwear = true;
+                if is_new {
+                    added_underwear_or_shirt = true;
+                }
+            }
+            GuardItemKind::CoreShirt => {
+                if is_new {
+                    added_underwear_or_shirt = true;
+                }
+            }
+            GuardItemKind::CorePants => has_pants = true,
+            GuardItemKind::CoreShoes => has_shoes = true,
+            GuardItemKind::QuickGear | GuardItemKind::Other => {}
+        }
+    }
+    has_underwear && !has_pants && !has_shoes && added_underwear_or_shirt
 }
 
 /// Pure decision function for the `Ped_ApplyOutfitRequest` forced-swap interceptor (unit-tested).
@@ -1456,6 +1500,13 @@ pub fn guard_should_block(
         return (false, false);
     };
 
+    // Morning attire (underwear or underwear + shirt, no pants, no shoes) when Auto-Switch
+    // Sleepwear is watching: block at frame 0 BEFORE the `inc.len() <= 2` shower-strip check so
+    // a 1-2 piece morning underwear/shirt swap is never mistaken for a shower strip!
+    if !cur_hashes.is_empty() && (flags & GUARD_FLAG_SLEEP_WATCH) != 0 && is_guard_morning_attire(cur_hashes, inc) {
+        return (true, false);
+    }
+
     // Allowed Shower strip (`<= 2` items).
     if inc.len() <= 2 && (allow_mask & GUARD_ALLOW_SHOWER) != 0 {
         return (false, false);
@@ -1487,7 +1538,7 @@ pub fn guard_should_block(
             GuardItemKind::CoreShirt => added_core_slots |= 1 << 0,
             GuardItemKind::CorePants => added_core_slots |= 1 << 1,
             GuardItemKind::CoreShoes => added_core_slots |= 1 << 2,
-            GuardItemKind::QuickGear | GuardItemKind::Other => {}
+            GuardItemKind::CoreUnderwear | GuardItemKind::QuickGear | GuardItemKind::Other => {}
         }
     }
 
@@ -1528,9 +1579,21 @@ fn update_apply_guard_player_items(cur_items: &[Item]) {
     GUARD_PLAYER_CUR_SEQ.store(seq.wrapping_add(2), Ordering::Release);
 }
 
-pub fn update_apply_guard_companion(companion_addr: usize, flags: u8) {
+pub fn update_apply_guard_companion(companion_addr: usize, flags: u8, cur_items: &[Item]) {
     GUARD_COMPANION_ADDR.store(companion_addr, Ordering::Relaxed);
     GUARD_COMPANION_FLAGS.store(flags, Ordering::Relaxed);
+    update_apply_guard_companion_items(cur_items);
+}
+
+fn update_apply_guard_companion_items(cur_items: &[Item]) {
+    let seq = GUARD_COMPANION_CUR_SEQ.load(Ordering::Relaxed);
+    GUARD_COMPANION_CUR_SEQ.store(seq.wrapping_add(1), Ordering::Release);
+    let n = cur_items.len().min(GUARD_MAX_CUR_HASHES);
+    for (slot, item) in GUARD_COMPANION_CUR_HASHES.iter().zip(cur_items.iter()).take(n) {
+        slot.store(item.hash, Ordering::Relaxed);
+    }
+    GUARD_COMPANION_CUR_LEN.store(n, Ordering::Relaxed);
+    GUARD_COMPANION_CUR_SEQ.store(seq.wrapping_add(2), Ordering::Release);
 }
 
 pub fn take_intercepted_player_workout() -> bool {
@@ -1802,6 +1865,26 @@ fn snapshot_player_cur_hashes(buf: &mut [u32; GUARD_MAX_CUR_HASHES]) -> usize {
 }
 
 #[cfg(not(test))]
+fn snapshot_companion_cur_hashes(buf: &mut [u32; GUARD_MAX_CUR_HASHES]) -> usize {
+    for _ in 0..4 {
+        let s1 = GUARD_COMPANION_CUR_SEQ.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            continue;
+        }
+        let n = GUARD_COMPANION_CUR_LEN.load(Ordering::Relaxed).min(GUARD_MAX_CUR_HASHES);
+        for (dst, src) in buf.iter_mut().zip(GUARD_COMPANION_CUR_HASHES.iter()).take(n) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
+        let s2 = GUARD_COMPANION_CUR_SEQ.load(Ordering::Acquire);
+        if s1 == s2 {
+            return n;
+        }
+    }
+    0
+}
+
+#[cfg(not(test))]
 extern "C" fn detour_ped_apply(
     ped: usize,
     req_id: *const u32,
@@ -1873,7 +1956,7 @@ extern "C" fn detour_ped_apply(
     let cur_n = if is_player {
         snapshot_player_cur_hashes(&mut cur_buf)
     } else {
-        0
+        snapshot_companion_cur_hashes(&mut cur_buf)
     };
     let cur_slice = &cur_buf[..cur_n];
 
@@ -1933,18 +2016,19 @@ extern "C" fn detour_ped_apply(
                 }
             }
         }
-        // Only probe `PIECES_GLOBAL` for newly added items when >= 2 new hashes appear (0–1 new
-        // items can never be a 2-core-clothing-slot forced swap; zero extra VirtualQuery overhead!).
+        // Probe `PIECES_GLOBAL` when >= 2 new hashes appear (multi-slot forced default swap) OR
+        // when `GUARD_FLAG_SLEEP_WATCH` is active and >= 1 new hash appears (morning underwear swap).
         if let Some(n) = inc_len {
             let added_count = inc_buf[..n]
                 .iter()
                 .filter(|&&(h, _)| h != 0 && !cur_slice.contains(&h))
                 .count();
-            if added_count >= 2 {
+            let sleep_watch = (flags & GUARD_FLAG_SLEEP_WATCH) != 0;
+            if added_count >= 2 || (sleep_watch && added_count >= 1) {
                 if let Some(hdr) = read_pieces_header(&mut m) {
                     for slot in &mut inc_buf[..n] {
                         let h = slot.0;
-                        if h == 0 || cur_slice.contains(&h) {
+                        if h == 0 || (!sleep_watch && cur_slice.contains(&h)) {
                             continue;
                         }
                         if let Some(rec) = probe_piece_record(&mut m, hdr, h) {
@@ -1973,6 +2057,14 @@ extern "C" fn detour_ped_apply(
                 INTERCEPTED_PLAYER_WORKOUT.store(true, Ordering::Release);
             } else {
                 INTERCEPTED_COMPANION_WORKOUT.store(true, Ordering::Release);
+            }
+        } else if (flags & GUARD_FLAG_SLEEP_WATCH) != 0
+            && inc_len.is_some_and(|n| is_guard_morning_attire(cur_slice, &inc_buf[..n]))
+        {
+            if is_player {
+                INTERCEPTED_PLAYER_SLEEP.store(true, Ordering::Release);
+            } else {
+                INTERCEPTED_COMPANION_SLEEP.store(true, Ordering::Release);
             }
         }
         return true;
@@ -2610,8 +2702,12 @@ fn apply_prepared(
     };
     if outfit_request_is_loaded(req_id) {
         let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request_id(req_id, ped_handle);
-        if applied && ped.is_none() {
-            update_apply_guard_player_items(&accepted);
+        if applied {
+            if ped.is_none() {
+                update_apply_guard_player_items(&accepted);
+            } else {
+                update_apply_guard_companion_items(&accepted);
+            }
         }
         let res = if applied { Ok(accepted) } else { Err(Error::EntityGone) };
         finish(g, core, gen, done, res);
@@ -3206,7 +3302,24 @@ mod tests {
         );
         assert_eq!(
             guard_fast_decision(GUARD_FLAG_SLEEP_WATCH, allow_all, 0x1234_5678, 0),
-            Some((false, false))
+            None,
+            "GUARD_FLAG_SLEEP_WATCH with mode=0 falls through to check morning underwear swaps"
+        );
+        let morning_undies = [(0x5555, GuardItemKind::CoreUnderwear), (0x6666, GuardItemKind::CoreShirt)];
+        assert_eq!(
+            guard_should_block(GUARD_FLAG_SLEEP_WATCH, false, allow_all, 0x1234_5678, 0, &[0x1111], Some(&morning_undies)),
+            (true, false),
+            "GUARD_FLAG_SLEEP_WATCH must block morning underwear+shirt swap at frame 0"
+        );
+        let normal_clothes = [
+            (0x5555, GuardItemKind::CoreUnderwear),
+            (0x6666, GuardItemKind::CoreShirt),
+            (0x7777, GuardItemKind::CorePants),
+        ];
+        assert_eq!(
+            guard_should_block(GUARD_FLAG_SLEEP_WATCH, false, allow_all, 0x1234_5678, 0, &[0x1111], Some(&normal_clothes)),
+            (false, false),
+            "GUARD_FLAG_SLEEP_WATCH alone must not block normal clothed outfits with pants"
         );
         // Strict/Home full-outfit (`mode == 0`) defers to container inspection
         assert_eq!(

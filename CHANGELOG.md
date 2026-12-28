@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.22-beta.3
+
+- **Fixed: Sleepwear preset not switching / not kept into the next morning (GTA VI dressing Jason/Lucia in default morning underwear or underwear + shirt).**
+  - **Engine-guaranteed sleep time-skip & morning attire detection**: detects GTA VI's 2–16 hour safehouse bed clock jump (`g.clock()` while staying within 25 m), broadened sleep/bed/wake-up AnimScene/script matching (`in_bed`, `get_in_bed`, `get_out_of_bed`, `lie_in_bed`, `safehouse_bed`, `bed_sleep`, `bed_wake`, `wake_up`, `wakeup`, `pajama`, `nightwear`), and intercepts GTA VI's default morning underwear / underwear + shirt attire (no pants, no shoes) at **frame 0** inside `Ped_ApplyOutfitRequest` (`GuardItemKind::CoreUnderwear`).
+  - **Keep Sleepwear into the next morning**: active Sleepwear sessions now stay worn and enforced *through* wake-up and into the next morning instead of stripping off 2.4 s after the sleep animation ends — exiting cleanly when leaving Home (or walking > 25 m away when no Homes are saved), starting a Workout, or manually changing/equipping another outfit.
+- **Fixed: switching protagonists at Home with a naked Home preset resetting the other protagonist to the default outfit.**
+  - **Companion frame-0 seqlock snapshot (`GUARD_COMPANION_CUR_*`)**: `detour_ped_apply` previously passed an empty `cur_hashes` slice for the companion protagonist, causing frame-0 default-outfit blocking to always pass through on the companion. The companion now has its own lock-free seqlock item snapshot and arms `GUARD_FLAG_STRICT` for naked/minimal Home presets!
+  - **Immediate protagonist-switch handoff & 10 s post-switch enforcement window**: `sync_character` now clears stale `other_in_home` and `OtherWatch` scan/backoff state on protagonist switches so the newly-backgrounded protagonist is protected on the very next tick, and `other_lead_decision` immediately restores a naked Home companion if GTA VI's switch script resets them to default clothes (even when `Full Lock` is OFF).
+
 ## v0.5.22-beta.2
 
 - **Unified Appearance Menu `bbc-mods`-safe anti-reset anchor fallback across EVERY Outfit Tools category & module**:

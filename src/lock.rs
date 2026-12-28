@@ -195,14 +195,16 @@ const OTHER_WORKOUT_EXIT_TICKS: u8 = 2;
 const WORKOUT_SWAP_GRACE_TICKS: u8 = 6;
 /// Walking this far from where a `GameGymSwap` started exits the workout session (with hysteresis).
 const WORKOUT_SWAP_WALK_DIST: f32 = 8.0;
-/// Consecutive ticks with no sleep signal before restoring the previous outfit (~2.4 s).
-const SLEEP_EXIT_TICKS: u8 = 6;
-/// Companion cadence for exiting a sleep session (~2.4 s at 1200 ms scan).
-const OTHER_SLEEP_EXIT_TICKS: u8 = 2;
-/// Minimum ticks before a non-sleepwear swap ends a `GameSleepSwap`-triggered session (~2.4 s).
-const SLEEP_SWAP_GRACE_TICKS: u8 = 6;
-/// Walking this far from where a `GameSleepSwap` started exits the sleep session.
-const SLEEP_SWAP_WALK_DIST: f32 = 8.0;
+/// Walking this far from where a `GameSleepSwap` / bed started exits Sleepwear when no Homes are saved.
+const SLEEP_LEAVE_DIST: f32 = 25.0;
+/// In-game clock jump range (2 to 16 hours in minutes) treated as a safehouse bed sleep time-skip.
+const SLEEP_TIME_SKIP_MIN_MINS: u32 = 120;
+const SLEEP_TIME_SKIP_MAX_MINS: u32 = 960;
+/// Maximum player displacement (metres) during a sleep time-skip.
+const SLEEP_TIME_SKIP_MAX_MOVE: f32 = 25.0;
+/// Post-protagonist-switch enforcement window (ms) so delayed GTA VI switch-script default-outfit
+/// resets on the newly-backgrounded protagonist at Home are immediately overridden.
+const OTHER_SWITCH_GRACE_MS: u64 = 10_000;
 /// Non-PresetKind slot tags for `prewarmed_preset_keys` (kept disjoint from `PresetKind as u8`).
 const PREWARM_TAG_HOME_ONLY_RESTORE: u8 = 10;
 const PREWARM_TAG_WORKOUT_RESTORE: u8 = 11;
@@ -357,10 +359,31 @@ impl SpecialEvents {
 fn special_activity_kind_from_name(name: &str) -> (bool, bool) {
     let lower = name.to_ascii_lowercase();
     let is_shower = lower.contains("shower") && !lower.contains("towel");
-    let is_sleep = (lower.contains("sleep") || lower.contains("go_to_bed") || lower.contains("bed_rest"))
+    let is_sleep = (lower.contains("sleep")
+        || lower.contains("go_to_bed")
+        || lower.contains("bed_rest")
+        || lower.contains("in_bed")
+        || lower.contains("get_in_bed")
+        || lower.contains("get_out_of_bed")
+        || lower.contains("lie_in_bed")
+        || lower.contains("safehouse_bed")
+        || lower.contains("bed_sleep")
+        || lower.contains("bed_wake")
+        || lower.contains("wake_up")
+        || lower.contains("wakeup")
+        || lower.contains("pajama")
+        || lower.contains("pyjama")
+        || lower.contains("nightwear"))
         && !lower.contains("sleeper")
-        && !lower.contains("ambient");
+        && !lower.contains("ambient")
+        && !lower.contains("bedside")
+        && !lower.contains("bedroom");
     (is_shower, is_sleep)
+}
+
+/// Forward wrap-around delta in minutes between two 24-hour clock readings (`0..1440`).
+const fn clock_forward_delta_minutes(prev: u32, cur: u32) -> u32 {
+    (cur + 1440 - prev) % 1440
 }
 
 /// Dynamic matcher for native GTA VI Wardrobe, Clothing Shop, Barber, or Tattoo script/AnimScene
@@ -512,6 +535,7 @@ enum WorkoutAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SleepTrigger {
     Activity,
+    TimeSkip,
     GameSleepSwap,
 }
 
@@ -519,6 +543,7 @@ impl SleepTrigger {
     const fn name(self) -> &'static str {
         match self {
             SleepTrigger::Activity => "sleep activity",
+            SleepTrigger::TimeSkip => "sleep time-skip",
             SleepTrigger::GameSleepSwap => "game sleepwear swap",
         }
     }
@@ -527,7 +552,9 @@ impl SleepTrigger {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct SleepSignals {
     activity: bool,
+    time_skip: bool,
     wearing_game_sleepwear: bool,
+    morning_attire_swap: bool,
     pos: Option<Vec3>,
     live_special: SpecialEvents,
 }
@@ -535,16 +562,12 @@ struct SleepSignals {
 #[derive(Clone, Debug, PartialEq)]
 struct SleepSession {
     trigger: SleepTrigger,
-    /// The saved Sleepwear preset items being protected for this session.
+    /// The saved Sleepwear preset items being protected for this session (kept into the next morning!).
     active_items: Vec<Item>,
-    /// What to put back on when sleeping finishes (unless Auto-Home/Outside picks a zone preset).
+    /// What to put back on when leaving Home / walking away from the safehouse.
     restore_items: Vec<Item>,
-    /// Where the sleep swap started (used for `GameSleepSwap` walk-away exit).
+    /// Where the sleep session started (used to exit when no Homes are saved and player walks away).
     start_pos: Option<Vec3>,
-    /// Consecutive ticks without an active sleep signal (exit hysteresis).
-    absent_ticks: u8,
-    /// Total ticks elapsed in this sleep session.
-    age_ticks: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1459,8 +1482,13 @@ pub struct LockState {
     workout_sessions: BTreeMap<String, WorkoutSession>,
     /// Per-protagonist gym-zone re-entry suppression after a manual outfit action.
     workout_suppressed_gym: BTreeMap<String, bool>,
-    /// Per-protagonist active automatic sleep session (survives character switching).
+    /// Per-protagonist active automatic sleep session (survives character switching & stays into morning!).
     sleep_sessions: BTreeMap<String, SleepSession>,
+    /// Last observed in-game clock (`hour * 60 + minute`) and player position for sleep time-skip detection.
+    last_clock_minutes: Option<u32>,
+    last_clock_pos: Option<Vec3>,
+    /// Post-protagonist-switch grace deadline (ms) for immediate companion Home/naked enforcement.
+    other_switch_grace_until: u64,
     /// Generation counter for coalescing deferred automatic threshold store saves.
     deferred_save_gen: u64,
     cooldown: u8,
@@ -1690,6 +1718,9 @@ impl LockState {
             workout_sessions: BTreeMap::new(),
             workout_suppressed_gym: BTreeMap::new(),
             sleep_sessions: BTreeMap::new(),
+            last_clock_minutes: None,
+            last_clock_pos: None,
+            other_switch_grace_until: 0,
             deferred_save_gen: 0,
             cooldown: 0,
             other_lead: false,
@@ -2680,21 +2711,79 @@ impl LockState {
         self.sleep_sessions.contains_key(&who.key())
     }
 
-    /// Evaluates one tick of the automatic Sleepwear preset state machine for `who` (active player cadence).
-    fn evaluate_sleep(&mut self, who: Character, model: Model, cur_items: &[Item], signals: SleepSignals) -> SleepAction {
-        self.evaluate_sleep_with_cadence(who, model, cur_items, signals, SLEEP_EXIT_TICKS)
+    /// True if `items` is a naked/minimal outfit (`<= 1` non-anchor wearable clothing item).
+    fn is_minimal_outfit(&self, items: &[Item]) -> bool {
+        (!self.piece_slots.is_empty() || !self.known_non_clothing.is_empty())
+            && items
+                .iter()
+                .filter(|i| is_clothing_item(&self.piece_slots, i.hash) && !shared::is_fallback_anchor(i.hash))
+                .count()
+                <= 1
     }
 
-    /// Evaluates one tick of the per-protagonist automatic Sleepwear state machine with configurable
-    /// exit debounce tick count (active player at 400 ms and companion at 1200 ms).
-    fn evaluate_sleep_with_cadence(
-        &mut self,
-        who: Character,
-        model: Model,
-        cur_items: &[Item],
-        signals: SleepSignals,
-        exit_ticks: u8,
-    ) -> SleepAction {
+    /// True if `items` matches GTA VI's default morning/sleep attire: wears underwear/bra/lingerie
+    /// (and optionally a shirt/top) with NO pants/bottoms and NO shoes (and not towel/swimwear).
+    fn is_wearing_morning_attire(&self, items: &[Item]) -> bool {
+        if self.piece_slots.is_empty() {
+            return false;
+        }
+        if items
+            .iter()
+            .any(|i| self.towel_pieces.contains(&i.hash) || self.swim_pieces.contains(&i.hash))
+        {
+            return false;
+        }
+        let has_underwear = items.iter().any(|i| self.piece_slots.get(&i.hash) == Some(&Slot::Underwear));
+        let has_pants = items.iter().any(|i| self.piece_slots.get(&i.hash) == Some(&Slot::Pants));
+        let has_shoes = items.iter().any(|i| self.piece_slots.get(&i.hash) == Some(&Slot::Shoes));
+        has_underwear && !has_pants && !has_shoes
+    }
+
+    /// Detects a transition into GTA VI's default morning attire (underwear or underwear + shirt,
+    /// stripping pants/shoes or replacing an unclothed/different outfit) that doesn't already match
+    /// the player's saved Sleepwear preset.
+    fn is_game_sleep_outfit_swap(&self, prev: &[Item], cur: &[Item], sleepwear_preset: &[Item]) -> bool {
+        if cur.is_empty() || prev == cur || self.piece_slots.is_empty() {
+            return false;
+        }
+        if !self.is_wearing_morning_attire(cur) {
+            return false;
+        }
+        if cur == sleepwear_preset || diff_clothing_only(cur, sleepwear_preset, &self.piece_slots).is_none() {
+            return false;
+        }
+        if !prev.is_empty() && self.is_wearing_morning_attire(prev) {
+            return false;
+        }
+        true
+    }
+
+    /// Detects a safehouse bed sleep time-skip (in-game clock jumped forward 2–16 hours while the
+    /// player moved `<= 25 m`). Updates `last_clock_minutes` / `last_clock_pos` in place.
+    fn detect_sleep_time_skip(&mut self, clock_minutes: u32, pos: Option<Vec3>) -> bool {
+        let skipped = match self.last_clock_minutes {
+            Some(prev_min) => {
+                let delta = clock_forward_delta_minutes(prev_min, clock_minutes);
+                let stayed_near = match (self.last_clock_pos, pos) {
+                    (Some(a), Some(b)) => a.distance(b) <= SLEEP_TIME_SKIP_MAX_MOVE,
+                    _ => true,
+                };
+                stayed_near && (SLEEP_TIME_SKIP_MIN_MINS..=SLEEP_TIME_SKIP_MAX_MINS).contains(&delta)
+            }
+            None => false,
+        };
+        self.last_clock_minutes = Some(clock_minutes);
+        if pos.is_some() {
+            self.last_clock_pos = pos;
+        }
+        skipped
+    }
+
+    /// Evaluates one tick of the automatic Sleepwear preset state machine for `who`.
+    /// Keeps the saved Sleepwear preset into the next morning (blocking GTA VI's default morning
+    /// underwear / underwear+shirt attire) until the player leaves Home (or walks > 25 m away when
+    /// no Homes are saved), starts a Workout, or manually changes/equips another outfit.
+    fn evaluate_sleep(&mut self, who: Character, model: Model, cur_items: &[Item], signals: SleepSignals) -> SleepAction {
         let key = who.key();
         let sleepwear_preset = self.preset(who, PresetKind::Sleepwear);
         if !self.auto_sleepwear || sleepwear_preset.is_empty() {
@@ -2711,74 +2800,72 @@ impl LockState {
         let other_special = self.special_allowed_for(cur_items, non_sleep_special);
 
         if let Some(mut session) = self.sleep_sessions.remove(&key) {
-            session.age_ticks = session.age_ticks.saturating_add(1);
             if signals.activity {
                 session.trigger = SleepTrigger::Activity;
-                session.absent_ticks = 0;
+            }
+            if session.start_pos.is_none() {
+                session.start_pos = signals.pos;
             }
 
-            let mut still_active = signals.activity;
-            let mut immediate_exit = false;
-
-            if !still_active && session.trigger == SleepTrigger::GameSleepSwap {
-                let target_now = self.merge_workout_target(model, cur_items, &session.active_items);
-                let drifted = !other_special && target_now != cur_items;
-                if drifted && session.age_ticks >= SLEEP_SWAP_GRACE_TICKS && !signals.wearing_game_sleepwear {
-                    immediate_exit = true;
-                } else {
-                    let walked_away = match (session.start_pos, signals.pos) {
-                        (Some(a), Some(b)) => a.distance(b) > SLEEP_SWAP_WALK_DIST,
-                        _ => false,
-                    };
-                    if !walked_away {
-                        still_active = true;
-                    }
-                }
-            }
-
-            if !immediate_exit && still_active {
-                session.absent_ticks = 0;
-                let action = if !other_special {
-                    let target = self.merge_workout_target(model, cur_items, &session.active_items);
-                    if target != cur_items {
-                        SleepAction::EnforceSleepwear { items: target }
+            // Exit morning Sleepwear cleanly when leaving Home (if Auto-Home/Outside is active
+            // with saved Homes) OR when walking > 25 m away from the bed (when no Homes are saved).
+            let left_safehouse = if !signals.activity {
+                if self.auto_home_outside && !self.homes.is_empty() {
+                    if let Some(p) = signals.pos {
+                        let margin = self.home_exit_margin();
+                        let z_tol = self.home_z_tolerance;
+                        let z_margin = self.home_z_exit_margin();
+                        self.homes.iter().all(|h| h.left_3d(p, margin, z_tol, z_margin))
                     } else {
-                        SleepAction::None
+                        false
+                    }
+                } else if self.homes.is_empty() {
+                    match (session.start_pos, signals.pos) {
+                        (Some(a), Some(b)) => a.distance(b) > SLEEP_LEAVE_DIST,
+                        _ => false,
                     }
                 } else {
-                    SleepAction::None
-                };
-                self.sleep_sessions.insert(key, session);
-                return action;
-            }
+                    false
+                }
+            } else {
+                false
+            };
 
-            if !immediate_exit {
-                session.absent_ticks = session.absent_ticks.saturating_add(1);
-                if session.absent_ticks < exit_ticks {
-                    self.sleep_sessions.insert(key, session);
+            if left_safehouse {
+                let dummy_workout = WorkoutSession {
+                    trigger: WorkoutTrigger::Activity,
+                    active_items: session.active_items,
+                    restore_items: session.restore_items,
+                    start_pos: session.start_pos,
+                    absent_ticks: 0,
+                    age_ticks: 0,
+                };
+                let (restore_target, reason, update_home_zone) =
+                    self.build_workout_restore(who, model, cur_items, &dummy_workout, signals.pos);
+                if other_special {
                     return SleepAction::None;
                 }
+                return SleepAction::Restore {
+                    items: restore_target,
+                    reason,
+                    update_home_zone,
+                };
             }
 
-            // Sleep ended for `who`: restore Home / Outside / Locked / pre-sleep outfit.
-            let dummy_workout = WorkoutSession {
-                trigger: WorkoutTrigger::Activity,
-                active_items: session.active_items,
-                restore_items: session.restore_items,
-                start_pos: session.start_pos,
-                absent_ticks: session.absent_ticks,
-                age_ticks: session.age_ticks,
+            // Still sleeping or woke up inside the safehouse: KEEP & ENFORCE Sleepwear into the
+            // next morning (so GTA VI's default morning underwear/shirt can NEVER overwrite it!).
+            let action = if !other_special {
+                let target = self.merge_workout_target(model, cur_items, &session.active_items);
+                if target != cur_items {
+                    SleepAction::EnforceSleepwear { items: target }
+                } else {
+                    SleepAction::None
+                }
+            } else {
+                SleepAction::None
             };
-            let (restore_target, reason, update_home_zone) =
-                self.build_workout_restore(who, model, cur_items, &dummy_workout, signals.pos);
-            if other_special {
-                return SleepAction::None;
-            }
-            return SleepAction::Restore {
-                items: restore_target,
-                reason,
-                update_home_zone,
-            };
+            self.sleep_sessions.insert(key, session);
+            return action;
         }
 
         if other_special {
@@ -2790,9 +2877,12 @@ impl LockState {
             || (!self.piece_slots.is_empty()
                 && diff_clothing_only(cur_items, &sleepwear_target, &self.piece_slots).is_none());
 
+        let inside_home = signals.pos.is_some_and(|p| self.home_at(p).is_some()) || self.in_home_zone == Some(true);
         let trigger = if signals.activity {
             Some(SleepTrigger::Activity)
-        } else if signals.wearing_game_sleepwear && !already_wearing_preset {
+        } else if signals.time_skip && (inside_home || signals.wearing_game_sleepwear || signals.morning_attire_swap) {
+            Some(SleepTrigger::TimeSkip)
+        } else if (signals.wearing_game_sleepwear || signals.morning_attire_swap) && !already_wearing_preset {
             Some(SleepTrigger::GameSleepSwap)
         } else {
             None
@@ -2822,8 +2912,6 @@ impl LockState {
                 active_items: sleepwear_preset,
                 restore_items,
                 start_pos: signals.pos,
-                absent_ticks: 0,
-                age_ticks: 0,
             },
         );
         SleepAction::EquipSleepwear {
@@ -3189,13 +3277,7 @@ impl LockState {
             && self.in_home_zone == Some(true)
             && self.home_switch_mode != HomeSwitchMode::OutsideOnly
             && has_home_preset;
-        let minimal_outfit = self.keep_anchor_accessory
-            && !self.piece_slots.is_empty()
-            && cur_items
-                .iter()
-                .filter(|i| is_clothing_item(&self.piece_slots, i.hash))
-                .count()
-                <= 1;
+        let minimal_outfit = self.keep_anchor_accessory && self.is_minimal_outfit(cur_items);
         if self.full_lock || self.has_workout_session(who) || self.has_sleep_session(who) || minimal_outfit {
             flags |= shared::GUARD_FLAG_STRICT;
         }
@@ -3211,20 +3293,29 @@ impl LockState {
         flags
     }
 
-    fn companion_guard_flags(&self, other_who: Character) -> u8 {
+    fn companion_guard_flags(&self, other_who: Character, cur_items: &[Item]) -> u8 {
         if !self.enabled {
             return 0;
         }
         let mut flags = 0u8;
-        if self.has_workout_session(other_who) || self.has_sleep_session(other_who) || (self.other_lead && self.full_lock) {
-            flags |= shared::GUARD_FLAG_STRICT;
-        }
-        if self.other_lead
+        let home_preset = self.preset(other_who, PresetKind::Home);
+        let in_home_protected = self.other_lead
             && self.auto_home_outside
             && self.other_in_home.get(&other_who.key()) == Some(&true)
             && self.home_switch_mode != HomeSwitchMode::OutsideOnly
-            && !self.preset(other_who, PresetKind::Home).is_empty()
+            && !home_preset.is_empty();
+        let in_switch_grace = self.core.borrow().now < self.other_switch_grace_until;
+        let minimal_companion = self.keep_anchor_accessory
+            && self.other_lead
+            && (self.is_minimal_outfit(cur_items) || (in_home_protected && self.is_minimal_outfit(&home_preset)));
+        if self.has_workout_session(other_who)
+            || self.has_sleep_session(other_who)
+            || (self.other_lead && (self.full_lock || in_switch_grace))
+            || minimal_companion
         {
+            flags |= shared::GUARD_FLAG_STRICT;
+        }
+        if in_home_protected {
             flags |= shared::GUARD_FLAG_HOME_THRESHOLD;
         }
         if self.auto_workout && !self.preset(other_who, PresetKind::Workout).is_empty() {
@@ -3527,10 +3618,16 @@ fn sync_character(g: &Game<'_>, state: &Rc<RefCell<LockState>>, live: Option<(Mo
     let who = Character::of(model);
     let mut st = state.borrow_mut();
     if st.character != Some(who) {
-        if st.character.is_some() {
-            // Switched character: Home/Outside zone re-evaluates for the new character, while
-            // per-protagonist Workout sessions and body/genital hair memory stay intact!
+        if let Some(old_who) = st.character {
+            // Switched protagonist: re-evaluate Home/Outside zone for the new active protagonist,
+            // AND reset companion tracking/backoff for the newly-backgrounded protagonist (`old_who`)
+            // + arm a 10 s post-switch enforcement window so GTA VI's switch script cannot reset a
+            // naked Home companion back to default clothes!
             st.in_home_zone = None;
+            st.other_in_home.remove(&old_who.key());
+            st.other = OtherWatch::default();
+            let now = st.core.borrow().now;
+            st.other_switch_grace_until = now.saturating_add(OTHER_SWITCH_GRACE_MS);
         }
         st.character = Some(who);
     }
@@ -3941,22 +4038,33 @@ fn collect_workout_signals(
 }
 
 /// Reads GTA VI's live sleep signals for the player:
-/// - `shared::take_intercepted_player_sleep()` (frame-0 `Ped_ApplyOutfitRequest(SLEEPWEAR/ROBES)`)
-/// - Active sleep AnimScenes (`AWARD_ACTION_SLEEP_001`, `sleep`, `go_to_bed`, `bed_rest`)
-/// - Active sleep scripts (`g.scripts()`, checked every other tick or during an active session)
-/// - `me.is_wearing(SLEEPWEAR_01 | SLEEPWEAR_02 | ROBES_001)` (cached by outfit fingerprint)
+/// - `shared::take_intercepted_player_sleep()` (frame-0 `Ped_ApplyOutfitRequest(SLEEPWEAR/ROBES/morning undies)`)
+/// - Active sleep / bed / wake-up AnimScenes & scripts (`AWARD_ACTION_SLEEP_001`, `sleep`, `bed`, `wake_up`, ...)
+/// - Engine-guaranteed safehouse time-of-day skip (`g.clock()` jumping 2–16 hours while near bed)
+/// - `me.is_wearing(SLEEPWEAR_01 | SLEEPWEAR_02 | ROBES_001)` & default morning attire swap detection
 fn collect_sleep_signals(
     g: &Game<'_>,
     state: &Rc<RefCell<LockState>>,
     who: Character,
     me: &Ped<'_>,
+    prev_items: &[Item],
     cur_items: &[Item],
     active_scenes: &[u32],
 ) -> SleepSignals {
     let pos = me.position().ok();
+    let (h, m) = g.clock();
+    let clock_mins = (h % 24) * 60 + (m % 60);
     let (_, _, wearing_game_sleepwear) = cached_ped_wearing_flags(state, me, cur_items, true);
     let mut activity = shared::take_intercepted_player_sleep();
     let mut live_special = collect_live_special_events(g, state, me, cur_items, true, active_scenes, false);
+
+    let (time_skip, morning_attire_swap) = {
+        let mut st = state.borrow_mut();
+        let ts = st.detect_sleep_time_skip(clock_mins, pos);
+        let preset = st.preset(who, PresetKind::Sleepwear);
+        let ms = st.is_game_sleep_outfit_swap(prev_items, cur_items, &preset);
+        (ts, ms)
+    };
 
     if !active_scenes.is_empty() {
         let (sh, sl) = state
@@ -3981,7 +4089,9 @@ fn collect_sleep_signals(
 
     SleepSignals {
         activity,
+        time_skip,
         wearing_game_sleepwear,
+        morning_attire_swap,
         pos,
         live_special,
     }
@@ -4060,8 +4170,12 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         let action = state.borrow_mut().evaluate_workout(who, model, cur_items, signals);
         match action {
             WorkoutAction::EquipWorkout { items, trigger } => {
-                if matches!(trigger, WorkoutTrigger::Activity | WorkoutTrigger::GameGymSwap) {
-                    state.borrow_mut().last_player_workout_context = Some((signals.interior_hash, signals.pos));
+                {
+                    let mut st = state.borrow_mut();
+                    st.cancel_sleep_session_for(who);
+                    if matches!(trigger, WorkoutTrigger::Activity | WorkoutTrigger::GameGymSwap) {
+                        st.last_player_workout_context = Some((signals.interior_hash, signals.pos));
+                    }
                 }
                 sync_player_apply_guard(state, me_addr, who, suppress_ui, cur_items);
                 viper::log!("outfit-lock: auto-switch -> {} Workout ({})", who.name(), trigger.name());
@@ -4130,7 +4244,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         (st.auto_sleepwear && has_preset) || st.has_sleep_session(who)
     };
     if should_eval_sleep {
-        let signals = collect_sleep_signals(g, state, who, me, cur_items, active_scenes);
+        let signals = collect_sleep_signals(g, state, who, me, &prev_player_items, cur_items, active_scenes);
         let action = state.borrow_mut().evaluate_sleep(who, model, cur_items, signals);
         match action {
             SleepAction::EquipSleepwear { items, trigger } => {
@@ -4552,6 +4666,7 @@ impl LockState {
                     prev_home
                 };
                 let transitioned = now_home.is_some() && now_home != prev_home;
+                let in_switch_grace = self.core.borrow().now < self.other_switch_grace_until;
                 if let Some(h) = now_home {
                     self.other_in_home.insert(key.clone(), h);
                 }
@@ -4559,6 +4674,10 @@ impl LockState {
                     (HomeSwitchMode::Both, Some(home)) => {
                         let kind = if home { PresetKind::Home } else { PresetKind::Outside };
                         let preset = self.preset(who, kind);
+                        let naked_home_reset = home
+                            && !preset.is_empty()
+                            && self.is_minimal_outfit(&preset)
+                            && !self.is_minimal_outfit(cur);
                         let chosen = if !preset.is_empty() {
                             Some((preset, kind.name()))
                         } else {
@@ -4568,7 +4687,9 @@ impl LockState {
                                 .map(|i| (i.clone(), "locked outfit"))
                         };
                         match chosen {
-                            Some((items, reason)) if transitioned => Some(OtherDecision::ZoneTransition { items, reason }),
+                            Some((items, reason)) if transitioned || (home && (in_switch_grace || naked_home_reset)) => {
+                                Some(OtherDecision::ZoneTransition { items, reason })
+                            }
                             Some((items, reason)) if has_lock => Some(OtherDecision::Enforce { items, reason }),
                             _ => None,
                         }
@@ -4578,6 +4699,7 @@ impl LockState {
                         if items.is_empty() {
                             return None;
                         }
+                        let naked_home_reset = self.is_minimal_outfit(&items) && !self.is_minimal_outfit(cur);
                         let entered = !self.home_only_sessions.contains_key(&key);
                         if entered {
                             let pre = if !cur.is_empty() {
@@ -4593,7 +4715,7 @@ impl LockState {
                                 },
                             );
                         }
-                        if entered || transitioned {
+                        if entered || transitioned || in_switch_grace || naked_home_reset {
                             Some(OtherDecision::ZoneTransition {
                                 items,
                                 reason: PresetKind::Home.name(),
@@ -4803,19 +4925,18 @@ impl LockState {
         //     the other protagonist has a saved Sleepwear preset, even if `other_lead` is OFF!).
         let has_other_sleepwear = self.refresh_preset_slots_for(other_who, PresetKind::Sleepwear);
         if (self.auto_sleepwear && has_other_sleepwear) || self.has_sleep_session(other_who) {
+            let sleep_preset = self.preset(other_who, PresetKind::Sleepwear);
+            let prev_other = self.other.last_items.clone();
+            let morning_attire_swap = self.is_game_sleep_outfit_swap(&prev_other, cur, &sleep_preset);
             let sleep_signals = SleepSignals {
                 activity: sleep_activity,
+                time_skip: false,
                 wearing_game_sleepwear: live_special.sleep,
+                morning_attire_swap,
                 pos,
                 live_special,
             };
-            match self.evaluate_sleep_with_cadence(
-                other_who,
-                other_model,
-                cur,
-                sleep_signals,
-                OTHER_SLEEP_EXIT_TICKS,
-            ) {
+            match self.evaluate_sleep(other_who, other_model, cur, sleep_signals) {
                 SleepAction::EquipSleepwear { items, .. } => {
                     return (items != cur).then_some((items, PresetKind::Sleepwear.name(), true));
                 }
@@ -4883,7 +5004,7 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
         match other_lead_of(Character::of(player_model)) {
             Some(o) => o,
             None => {
-                shared::update_apply_guard_companion(0, 0);
+                shared::update_apply_guard_companion(0, 0, &[]);
                 return false;
             }
         }
@@ -4899,7 +5020,7 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
     let ped = match found.as_slice() {
         [p] => p,
         _ => {
-            shared::update_apply_guard_companion(0, 0);
+            shared::update_apply_guard_companion(0, 0, &[]);
             let mut st = state.borrow_mut();
             if st.other.seen.take().is_some() {
                 viper::log!("outfit-lock: {} left the world ({} peds of that model)", other_who.name(), found.len());
@@ -4954,7 +5075,7 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
             sleep_activity,
             other_live_special,
         );
-        shared::update_apply_guard_companion(addr, st.companion_guard_flags(other_who));
+        shared::update_apply_guard_companion(addr, st.companion_guard_flags(other_who, &cur), &cur);
         let Some((target, reason, intentional)) = evaluated else {
             // Pre-warm the companion's Workout preset while idle so Equipment-only / Gym switches
             // dress the off-character instantaneously too.
@@ -8985,7 +9106,7 @@ mod tests {
             0
         );
         assert_ne!(
-            st.companion_guard_flags(Character::Lucia) & shared::GUARD_FLAG_SLEEP_WATCH,
+            st.companion_guard_flags(Character::Lucia, &jason_street) & shared::GUARD_FLAG_SLEEP_WATCH,
             0
         );
 
@@ -8997,7 +9118,9 @@ mod tests {
             &jason_street,
             SleepSignals {
                 activity: true,
+                time_skip: false,
                 wearing_game_sleepwear: false,
+                morning_attire_swap: false,
                 pos: Some(bed_pos),
                 live_special: SpecialEvents {
                     sleep: true,
@@ -9019,43 +9142,102 @@ mod tests {
             "active sleep session must arm strict guard against default-outfit resets"
         );
 
-        // 2. While sleeping, if GTA VI forces street clothes back on, EnforceSleepwear restores Sleepwear.
-        let enforce = st.evaluate_sleep(
-            Character::Jason,
-            LEAD_MAN,
-            &jason_street,
-            SleepSignals {
-                activity: true,
-                wearing_game_sleepwear: false,
-                pos: Some(bed_pos),
-                live_special: SpecialEvents::default(),
-            },
-        );
-        assert_eq!(enforce, SleepAction::EnforceSleepwear { items: jason_sleep.clone() });
-
-        // 3. Sleep activity ends -> after SLEEP_EXIT_TICKS hysteresis, restores pre-sleep outfit!
-        let mut restored = None;
-        for _ in 0..=(SLEEP_EXIT_TICKS + 1) {
-            let step = st.evaluate_sleep(
+        // 2. Next morning after waking up (`activity = false`), if GTA VI forces default morning
+        //    attire (or street clothes) back on while still at bed/home, Sleepwear is KEPT & ENFORCED!
+        for _ in 0..10 {
+            let enforce = st.evaluate_sleep(
                 Character::Jason,
                 LEAD_MAN,
-                &jason_sleep,
+                &jason_street,
                 SleepSignals {
                     activity: false,
+                    time_skip: false,
                     wearing_game_sleepwear: false,
+                    morning_attire_swap: false,
                     pos: Some(bed_pos),
                     live_special: SpecialEvents::default(),
                 },
             );
-            if let SleepAction::Restore { items, reason, .. } = step {
-                restored = Some((items, reason));
-                break;
-            }
+            assert_eq!(
+                enforce,
+                SleepAction::EnforceSleepwear { items: jason_sleep.clone() },
+                "Sleepwear must stay kept & enforced into the next morning while in the safehouse"
+            );
+            assert!(st.has_sleep_session(Character::Jason));
         }
-        assert_eq!(restored, Some((jason_street.clone(), "previous outfit")));
+
+        // 3. Walking > 25 m away from the safehouse (when no Homes are saved) exits Sleepwear and
+        //    restores the pre-sleep outfit!
+        let far_pos = Vec3::new(50.0, 20.0, 5.0);
+        let restored = st.evaluate_sleep(
+            Character::Jason,
+            LEAD_MAN,
+            &jason_sleep,
+            SleepSignals {
+                activity: false,
+                time_skip: false,
+                wearing_game_sleepwear: false,
+                morning_attire_swap: false,
+                pos: Some(far_pos),
+                live_special: SpecialEvents::default(),
+            },
+        );
+        assert_eq!(
+            restored,
+            SleepAction::Restore {
+                items: jason_street.clone(),
+                reason: "previous outfit",
+                update_home_zone: None,
+            }
+        );
         assert!(!st.has_sleep_session(Character::Jason));
 
-        // 4. Dual-protagonist: companion Lucia swaps into her unclothed Sleepwear (with fallback anchor)
+        // 4. Time-of-day skip (23:00 -> 06:00 = 420 min jump at Home) + morning underwear swap
+        //    triggers Sleepwear even if no sleep AnimScene was seen (e.g. during sleep fade/cutscene)!
+        st.homes.push(Home::new(bed_pos));
+        st.auto_home_outside = true;
+        st.in_home_zone = Some(true);
+        assert!(!st.detect_sleep_time_skip(23 * 60, Some(bed_pos)));
+        assert!(st.detect_sleep_time_skip(6 * 60, Some(bed_pos)), "7-hour clock jump at bed must trigger time_skip");
+        let ts_act = st.evaluate_sleep(
+            Character::Jason,
+            LEAD_MAN,
+            &jason_street,
+            SleepSignals {
+                activity: false,
+                time_skip: true,
+                wearing_game_sleepwear: false,
+                morning_attire_swap: false,
+                pos: Some(bed_pos),
+                live_special: SpecialEvents::default(),
+            },
+        );
+        assert_eq!(
+            ts_act,
+            SleepAction::EquipSleepwear {
+                items: jason_sleep.clone(),
+                trigger: SleepTrigger::TimeSkip,
+            }
+        );
+        // Leaving Home exits morning Sleepwear cleanly!
+        let outside_pos = Vec3::new(100.0, 20.0, 5.0);
+        let left_act = st.evaluate_sleep(
+            Character::Jason,
+            LEAD_MAN,
+            &jason_sleep,
+            SleepSignals {
+                activity: false,
+                time_skip: false,
+                wearing_game_sleepwear: false,
+                morning_attire_swap: false,
+                pos: Some(outside_pos),
+                live_special: SpecialEvents::default(),
+            },
+        );
+        assert!(matches!(left_act, SleepAction::Restore { .. }));
+        assert!(!st.has_sleep_session(Character::Jason));
+
+        // 5. Dual-protagonist: companion Lucia swaps into her unclothed Sleepwear (with fallback anchor)
         //    when sleep is intercepted, even with `other_lead == false`!
         st.other_lead = false;
         let (lucia_target, lucia_reason, intentional) = st
@@ -9074,6 +9256,67 @@ mod tests {
         assert!(intentional);
         assert!(lucia_target.contains(&item(shared::FALLBACK_ANCHORS_LUCIA[0], 0)));
         assert!(!lucia_target.contains(&shirt) && !lucia_target.contains(&pants));
+    }
+
+    #[test]
+    fn naked_home_preset_other_protagonist_never_resets_to_default_on_switch_at_home() {
+        let mut core = Core::default();
+        let body = item(0x9001, 0);
+        let hair = item(0x8001, 0);
+        let shirt = item(0x2001, 0);
+        let pants = item(0x3001, 0);
+        let shoes = item(0x5001, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (body.hash, 0x0000_0001),
+            (hair.hash, 0x864B_03AE),
+            (shirt.hash, 0xB717_4333),
+            (pants.hash, 0x1D4C_528A),
+            (shoes.hash, 0xD7C6_BADD),
+        ]);
+        let mut st = LockState::new(Rc::new(RefCell::new(core)));
+        st.refresh_piece_slots_for(&[body, hair, shirt, pants, shoes]);
+
+        let home_pos = Vec3::new(10.0, 20.0, 5.0);
+        st.homes.push(Home::new(home_pos));
+        st.auto_home_outside = true;
+        st.other_lead = true;
+        st.full_lock = false; // Even with Full Lock OFF, naked Home preset must hold on companion!
+
+        let mut naked_home = vec![body, hair];
+        naked_home.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut default_clothes = vec![body, hair, shirt, pants, shoes];
+        default_clothes.sort_unstable_by_key(|i| (i.hash, i.variant));
+
+        st.set_preset(Character::Jason, PresetKind::Home, naked_home.clone());
+        st.set_preset(Character::Lucia, PresetKind::Home, naked_home.clone());
+
+        // Simulate Jason already tracked as `in_home = true` before a protagonist switch (so
+        // `transitioned == false`), and GTA VI's switch script resets Jason to default clothes!
+        st.other_in_home.insert(Character::Jason.key(), true);
+        let guard_flags = st.companion_guard_flags(Character::Jason, &naked_home);
+        assert_ne!(
+            guard_flags & shared::GUARD_FLAG_STRICT,
+            0,
+            "naked Home companion must arm GUARD_FLAG_STRICT for frame-0 blocking"
+        );
+        assert_ne!(guard_flags & shared::GUARD_FLAG_HOME_THRESHOLD, 0);
+
+        let restored = st
+            .evaluate_other_lead_full(
+                Character::Jason,
+                LEAD_MAN,
+                &default_clothes,
+                None,
+                Some(home_pos),
+                false,
+                false,
+                SpecialEvents::default(),
+            )
+            .expect("naked Home companion reset to default clothes must be restored immediately");
+        assert_eq!(restored.1, "Home");
+        assert!(restored.2, "must be treated as intentional Home restore (bypasses backoff)");
+        assert!(restored.0.contains(&item(shared::FALLBACK_ANCHORS_JASON[0], 0)));
+        assert!(!restored.0.contains(&shirt) && !restored.0.contains(&pants) && !restored.0.contains(&shoes));
     }
 
     #[test]
