@@ -188,6 +188,9 @@ const HOME_ONLY_PREWARM_SETTLE_MS: u64 = 1_200;
 /// Home (during restore streaming, post-apply cooldown, and doorway/hallway clearance) so GTA VI's
 /// safehouse exit script can NEVER flash the default outfit for 1–2 seconds over the restored outfit.
 const HOME_EXIT_GUARD_MS: u64 = 5_000;
+/// Window (ms) during which a player safehouse sleep time-skip is shared with a companion in the
+/// same safehouse so both protagonists wake up in their Sleepwear presets seamlessly.
+const SLEEP_SHARE_TIME_SKIP_MS: u64 = 12_000;
 /// Delay before flushing manual preset/lock updates to `store.txt` (keeps swap frames
 /// completely free of synchronous `FlushFileBuffers` / `MoveFileExW(WRITE_THROUGH)` stalls).
 const DEFERRED_SAVE_MS: u64 = 2_500;
@@ -370,6 +373,10 @@ fn special_activity_kind_from_name(name: &str) -> (bool, bool) {
         || lower.contains("go_to_bed")
         || lower.contains("bed_rest")
         || lower.contains("in_bed")
+        || lower.contains("on_bed")
+        || lower.contains("bed_sit")
+        || lower.contains("bed_enter")
+        || lower.contains("bed_exit")
         || lower.contains("get_in_bed")
         || lower.contains("get_out_of_bed")
         || lower.contains("lie_in_bed")
@@ -1396,6 +1403,10 @@ pub struct LockState {
     home_exit_restore_target: Option<(Character, Vec<Item>)>,
     /// Per-protagonist post-exit `GUARD_FLAG_HOME_THRESHOLD` deadline (ms) for the companion.
     other_home_exit_guard_until: BTreeMap<String, u64>,
+    /// Tracks whether each companion protagonist was observed in shower/towel state so exiting the
+    /// shower immediately re-applies their Sleepwear / Home / Locked outfit instead of letting
+    /// GTA VI auto-dress them into default nighttime clothing.
+    other_in_shower_or_towel: BTreeMap<String, bool>,
     /// Interiors observed while inside a saved Home (never scanned repeatedly as public gyms).
     home_interiors: BTreeSet<u64>,
     /// Automatically equip the saved Workout preset during workouts and restore after.
@@ -1432,6 +1443,13 @@ pub struct LockState {
     /// protagonist nearby / in the same interior ALSO switches into their Workout preset in
     /// `Equipment Only` mode!
     last_player_workout_context: Option<(Option<u64>, Option<Vec3>)>,
+    /// Active player's current safehouse sleep context `(interior_hash, pos)` so the uncontrolled
+    /// companion protagonist in the same safehouse also switches into their Sleepwear preset when
+    /// going to bed / waking up.
+    last_player_sleep_context: Option<(Option<u64>, Option<Vec3>)>,
+    /// Timestamp (ms) of the most recent safehouse sleep time-skip observed on the player (shared
+    /// with a nearby companion for `SLEEP_SHARE_TIME_SKIP_MS`).
+    last_player_sleep_time_skip_ms: u64,
     /// Session cache of `NAMES_GLOBAL` workout/gym checks for unseen script/AnimScene hashes.
     workout_name_cache: BTreeMap<u32, bool>,
     /// Session cache of `NAMES_GLOBAL` `(is_shower, is_sleep)` checks for unseen script/AnimScene hashes.
@@ -1683,6 +1701,7 @@ impl LockState {
             home_exit_guard_until_ms: 0,
             home_exit_restore_target: None,
             other_home_exit_guard_until: BTreeMap::new(),
+            other_in_shower_or_towel: BTreeMap::new(),
             home_interiors: BTreeSet::new(),
             auto_workout: true,
             workout_mode: WorkoutMode::EquipmentAndGyms,
@@ -1701,6 +1720,8 @@ impl LockState {
             workout_poll_parity: false,
             last_player_gym_context: None,
             last_player_workout_context: None,
+            last_player_sleep_context: None,
+            last_player_sleep_time_skip_ms: 0,
             workout_name_cache: BTreeMap::new(),
             special_name_cache: BTreeMap::new(),
             wardrobe_name_cache: BTreeMap::new(),
@@ -2870,13 +2891,23 @@ impl LockState {
             return SleepAction::None;
         }
 
-        // Non-sleep special events (Shower / Towel / Swim) still pause Sleepwear enforcement so
-        // stepping out of bed straight into the shower works seamlessly.
+        // Non-sleep special events (Shower / Towel / Swim) pause Sleepwear enforcement while already
+        // in a Sleepwear session (so stepping out of bed straight into the shower works seamlessly).
+        // When *entering* sleep via active bed/sleep activity or time-skip (e.g. sitting on the bed
+        // right after coming out of the shower in a towel!), do NOT let `Allow Towel` block the
+        // transition into Sleepwear (only active in-shower or swimming still blocks it).
         let non_sleep_special = SpecialEvents {
             sleep: false,
             ..signals.live_special
         };
         let other_special = self.special_allowed_for(cur_items, non_sleep_special);
+        let entry_special = if signals.activity || signals.time_skip {
+            let mut ev = self.detect_special_events(cur_items, non_sleep_special);
+            ev.towel = false;
+            self.allows_special(ev)
+        } else {
+            other_special
+        };
 
         if let Some(mut session) = self.sleep_sessions.remove(&key) {
             if signals.activity {
@@ -2947,7 +2978,7 @@ impl LockState {
             return action;
         }
 
-        if other_special {
+        if entry_special {
             return SleepAction::None;
         }
 
@@ -3293,6 +3324,77 @@ impl LockState {
                     && (self.home_z_tolerance <= 0.0 || (a.z - b.z).abs() <= self.home_z_tolerance)
             }
             _ => false,
+        }
+    }
+
+    /// True if the companion protagonist is in the same safehouse interior or within
+    /// `SLEEP_LEAVE_DIST` (25 m, respecting 3D Z elevation) of the active player's sleep context.
+    fn companion_shares_player_sleep(&self, other_interior: Option<u64>, other_pos: Option<Vec3>) -> bool {
+        let Some((p_int, p_pos)) = self.last_player_sleep_context else {
+            return false;
+        };
+        if let Some(h) = p_int {
+            if other_interior == Some(h) {
+                return true;
+            }
+        }
+        match (p_pos, other_pos) {
+            (Some(a), Some(b)) => {
+                let xy = Vec3::new(a.x - b.x, a.y - b.y, 0.0).length();
+                xy <= SLEEP_LEAVE_DIST
+                    && (self.home_z_tolerance <= 0.0 || (a.z - b.z).abs() <= self.home_z_tolerance)
+            }
+            _ => false,
+        }
+    }
+
+    fn player_sleep_time_skip_recent(&self) -> bool {
+        self.last_player_sleep_time_skip_ms != 0
+            && self
+                .core
+                .borrow()
+                .now
+                .saturating_sub(self.last_player_sleep_time_skip_ms)
+                <= SLEEP_SHARE_TIME_SKIP_MS
+    }
+
+    fn player_has_active_sleep_session(&self) -> bool {
+        self.character
+            .is_some_and(|who| self.sleep_sessions.contains_key(&who.key()))
+    }
+
+    /// Pure decision for whether a running cutscene is a safehouse sleep / morning wake-up
+    /// cutscene whose `Ped_ApplyOutfitRequest` Sleepwear guard MUST stay armed even when
+    /// `Allow Cutscene Outfits` is ON (so GTA VI never flashes default underwear while waking up).
+    /// Normal story/mission cutscenes far from bed/Home without sleep scenes return `false`.
+    fn should_guard_sleep_cutscene_pure(
+        &mut self,
+        active_scenes: &[u32],
+        player_pos: Option<Vec3>,
+        script_sleep_active: bool,
+    ) -> bool {
+        if !self.enabled || !self.auto_sleepwear_watching() {
+            return false;
+        }
+        if script_sleep_active {
+            return true;
+        }
+        if !active_scenes.is_empty() && self.special_activity_from_hashes(active_scenes.iter().copied()).1 {
+            return true;
+        }
+        if self.sleep_sessions.is_empty() {
+            return false;
+        }
+        match player_pos {
+            None => true,
+            Some(p) => {
+                self.in_home_zone == Some(true)
+                    || self.home_at(p).is_some()
+                    || self.sleep_sessions.values().any(|s| match s.start_pos {
+                        Some(a) => a.distance(p) <= SLEEP_LEAVE_DIST,
+                        None => true,
+                    })
+            }
         }
     }
 
@@ -3712,6 +3814,7 @@ fn sync_character(g: &Game<'_>, state: &Rc<RefCell<LockState>>, live: Option<(Mo
             st.clear_home_exit_guard();
             st.other_in_home.remove(&old_who.key());
             st.other_home_exit_guard_until.remove(&old_who.key());
+            st.other_in_shower_or_towel.remove(&old_who.key());
             st.other = OtherWatch::default();
             let now = st.core.borrow().now;
             st.other_switch_grace_until = now.saturating_add(OTHER_SWITCH_GRACE_MS);
@@ -4148,6 +4251,13 @@ fn collect_sleep_signals(
     active_scenes: &[u32],
 ) -> SleepSignals {
     let pos = me.position().ok();
+    let interior_hash = me
+        .entity()
+        .interior()
+        .ok()
+        .flatten()
+        .and_then(shared::interior_info)
+        .map(|(_, h)| h);
     let (h, m) = g.clock();
     let clock_mins = (h % 24) * 60 + (m % 60);
     let (_, _, wearing_game_sleepwear) = cached_ped_wearing_flags(state, me, cur_items, true);
@@ -4157,6 +4267,10 @@ fn collect_sleep_signals(
     let (time_skip, morning_attire_swap) = {
         let mut st = state.borrow_mut();
         let ts = st.detect_sleep_time_skip(clock_mins, pos);
+        if ts {
+            let now = st.core.borrow().now;
+            st.last_player_sleep_time_skip_ms = now;
+        }
         let preset = st.preset(who, PresetKind::Sleepwear);
         let ms = st.is_game_sleep_outfit_swap(prev_items, cur_items, &preset);
         (ts, ms)
@@ -4183,6 +4297,20 @@ fn collect_sleep_signals(
         activity |= sl;
     }
 
+    {
+        let mut st = state.borrow_mut();
+        let sleep_active_here = activity
+            || time_skip
+            || wearing_game_sleepwear
+            || st.has_sleep_session(who)
+            || st.player_sleep_time_skip_recent();
+        if sleep_active_here {
+            st.last_player_sleep_context = Some((interior_hash, pos));
+        } else {
+            st.last_player_sleep_context = None;
+        }
+    }
+
     SleepSignals {
         activity,
         time_skip,
@@ -4191,6 +4319,128 @@ fn collect_sleep_signals(
         pos,
         live_special,
     }
+}
+
+/// True when a running cutscene is a safehouse sleep / morning wake-up cutscene that should keep
+/// the Sleepwear frame-0 guard & enforcement active even with `Allow Cutscene Outfits` ON.
+pub fn should_guard_sleep_cutscene(g: &Game<'_>, state: &Rc<RefCell<LockState>>, active_scenes: &[u32]) -> bool {
+    let player_pos = g.player().ok().and_then(|me| me.position().ok());
+    let fast_hit = state
+        .borrow_mut()
+        .should_guard_sleep_cutscene_pure(active_scenes, player_pos, false);
+    if fast_hit {
+        return true;
+    }
+    let check_scripts = {
+        let st = state.borrow();
+        st.enabled
+            && st.auto_sleepwear_watching()
+            && (st.in_home_zone == Some(true) || player_pos.is_some_and(|p| st.home_at(p).is_some()))
+    };
+    if !check_scripts {
+        return false;
+    }
+    let scripts = g.scripts();
+    let script_sleep = state
+        .borrow_mut()
+        .special_activity_from_hashes(scripts.into_iter().map(|s| s.name_hash()))
+        .1;
+    state
+        .borrow_mut()
+        .should_guard_sleep_cutscene_pure(active_scenes, player_pos, script_sleep)
+}
+
+/// Minimal cutscene-safe Sleepwear tick: runs ONLY during safehouse bed/morning wake-up cutscenes
+/// when `Allow Cutscene Outfits` paused full `tick()`. Keeps `GUARD_FLAG_SLEEP_WATCH` (+
+/// `GUARD_FLAG_STRICT` during an active sleep session) armed at frame 0 and equips/enforces the
+/// player's Sleepwear preset smoothly without touching story cutscenes or any other lock mode.
+pub fn tick_sleep_cutscene(
+    g: &Game<'_>,
+    app: &App,
+    me: &Ped<'_>,
+    model: Model,
+    cur_items: &[Item],
+    active_scenes: &[u32],
+) -> bool {
+    let state = &app.lock;
+    let me_addr = me.entity().address();
+    let (prev_player_items, wardrobe_open, in_cooldown) = {
+        let mut st = state.borrow_mut();
+        let now_ms = st.core.borrow().now;
+        st.refresh_live_piece_slots_for(cur_items);
+        let prev = st.last_player_items.clone();
+        if st.last_player_items != cur_items {
+            st.last_player_items = cur_items.to_vec();
+            st.last_outfit_change_ms = now_ms;
+        }
+        let wardrobe_open = !active_scenes.is_empty() && st.any_wardrobe_or_shop_hash(active_scenes.iter().copied());
+        let LockState { kept, kept_kinds, .. } = &mut *st;
+        kept.observe(model, cur_items, kept_kinds);
+        st.observe_anchor_accessory(model, cur_items);
+        if st.cooldown > 0 {
+            st.cooldown -= 1;
+            (prev, wardrobe_open, true)
+        } else {
+            (prev, wardrobe_open, false)
+        }
+    };
+    let suppress_ui = wardrobe_open || viper::host::any_menu_blocking();
+    let who = sync_character(g, state, Some((model, cur_items))).unwrap_or_else(|| Character::of(model));
+    // Publish ONLY sleep-relevant guard flags during a wake-up cutscene so story/cutscene swaps
+    // outside sleepwear/morning underwear are never touched while morning underwear IS blocked!
+    let (flags, allow_mask) = {
+        let st = state.borrow();
+        let mut f = 0u8;
+        if st.enabled && st.auto_sleepwear && !st.preset(who, PresetKind::Sleepwear).is_empty() {
+            f |= shared::GUARD_FLAG_SLEEP_WATCH;
+        }
+        if st.enabled && st.has_sleep_session(who) {
+            f |= shared::GUARD_FLAG_STRICT;
+        }
+        (f, st.guard_allow_mask())
+    };
+    shared::update_apply_guard_player(me_addr, flags, allow_mask, suppress_ui, cur_items);
+    if in_cooldown || suppress_ui {
+        return false;
+    }
+
+    let should_eval_sleep = {
+        let mut st = state.borrow_mut();
+        let has_preset = st.refresh_preset_slots_for(who, PresetKind::Sleepwear);
+        (st.auto_sleepwear && has_preset) || st.has_sleep_session(who)
+    };
+    if should_eval_sleep {
+        let signals = collect_sleep_signals(g, state, who, me, &prev_player_items, cur_items, active_scenes);
+        let action = state.borrow_mut().evaluate_sleep(who, model, cur_items, signals);
+        match action {
+            SleepAction::EquipSleepwear { items, trigger } => {
+                state.borrow_mut().clear_home_exit_guard();
+                viper::log!(
+                    "outfit-lock: auto-switch (wake/sleep scene) -> {} Sleepwear ({})",
+                    who.name(),
+                    trigger.name()
+                );
+                if items != cur_items {
+                    let _ = apply_items(g, app, items, false, false, PresetKind::Sleepwear.name());
+                    return true;
+                }
+            }
+            SleepAction::EnforceSleepwear { items } => {
+                viper::log!(
+                    "outfit-lock: enforcing {} Sleepwear preset during wake/sleep cutscene",
+                    who.name()
+                );
+                if items != cur_items {
+                    let _ = apply_items(g, app, items, false, false, PresetKind::Sleepwear.name());
+                    return true;
+                }
+            }
+            SleepAction::Restore { .. } | SleepAction::None => {}
+        }
+    } else if state.borrow().auto_sleepwear_watching() {
+        let _ = collect_sleep_signals(g, state, who, me, &prev_player_items, cur_items, active_scenes);
+    }
+    false
 }
 
 fn sync_player_apply_guard(state: &Rc<RefCell<LockState>>, player_addr: usize, who: Character, suppress_ui: bool, cur_items: &[Item]) {
@@ -4407,13 +4657,18 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                 }
             }
         }
+    } else if state.borrow().auto_sleepwear_watching() {
+        // Active player has no Sleepwear preset, but the companion protagonist does: still detect
+        // safehouse bed scenes & sleep time-skips so the companion auto-switches in sync.
+        let _ = collect_sleep_signals(g, state, who, me, &prev_player_items, cur_items, active_scenes);
     }
 
     // Auto-switch Home <-> Outside preset (respecting 3D Z elevation, HomeSwitchMode, and Exit Buffer).
     let intercepted_doorway = shared::take_intercepted_player_home_doorway();
+    let intercepted_towel_drop = shared::take_intercepted_player_towel_drop();
     if auto_home {
         if let Ok(pos) = me.position() {
-            let mut doorway_swap = intercepted_doorway;
+            let mut doorway_swap = intercepted_doorway || intercepted_towel_drop;
             if !doorway_swap && !suppress_ui {
                 let looks_forced_in_home = {
                     let st = state.borrow();
@@ -4505,12 +4760,12 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
     // Fallback guard when Full Lock is OFF while inside a Home zone OR within the 5 s post-exit
     // transition guard window: if GTA VI's doorway forced-clothing threshold ever bypassed the
     // `0x02778520` detour and replaced a Home or freshly-restored exit outfit with multi-slot
-    // default clothes, restore the pre-warmed target immediately (never touches 1-2 item quick-gear
-    // or Wardrobe edits).
+    // default clothes — OR if GTA VI just tried to drop a shower towel into default underwear
+    // (`intercepted_towel_drop`) — restore the pre-warmed target immediately!
     if !full_lock && !has_slot_locks && auto_home && !suppress_ui {
         let fallback_restore: Option<(Vec<Item>, &'static str)> = {
             let mut st = state.borrow_mut();
-            if st.is_forced_multi_slot_swap(&prev_player_items, cur_items) {
+            if intercepted_towel_drop || st.is_forced_multi_slot_swap(&prev_player_items, cur_items) {
                 if st.in_home_zone == Some(true) && st.home_switch_mode != HomeSwitchMode::OutsideOnly {
                     let preset = st.preset(who, PresetKind::Home);
                     if !preset.is_empty() {
@@ -4533,8 +4788,16 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         };
         if let Some((target, reason)) = fallback_restore {
             let live_special = collect_live_special_events(g, state, me, cur_items, true, active_scenes, true);
-            if !state.borrow().special_allowed_for(cur_items, live_special) {
-                viper::log!("outfit-lock: blocked forced doorway default swap; restoring {reason}");
+            let allowed = {
+                let st = state.borrow();
+                let mut ev = st.detect_special_events(cur_items, live_special);
+                if intercepted_towel_drop {
+                    ev.towel = false;
+                }
+                st.allows_special(ev)
+            };
+            if !allowed {
+                viper::log!("outfit-lock: blocked forced doorway/towel default swap; restoring {reason}");
                 let _ = apply_items(g, app, target, false, false, reason);
                 return true;
             }
@@ -4591,9 +4854,19 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
     };
     if let Some((target, reason)) = action {
         // Only check live Shower / Towel / Swim / Sleep events when drift is actually detected
-        // (zero steady-state script/native overhead on idle ticks!).
+        // (zero steady-state script/native overhead on idle ticks!). When GTA VI just tried to drop
+        // a shower towel into default underwear (`intercepted_towel_drop`), restore the locked
+        // outfit directly over the towel so default underwear never flashes.
         let live_special = collect_live_special_events(g, state, me, cur_items, true, active_scenes, true);
-        if state.borrow().special_allowed_for(cur_items, live_special) {
+        let allowed = {
+            let st = state.borrow();
+            let mut ev = st.detect_special_events(cur_items, live_special);
+            if intercepted_towel_drop {
+                ev.towel = false;
+            }
+            st.allows_special(ev)
+        };
+        if allowed {
             return false;
         }
         viper::log!("outfit-lock: detected {reason} change; restoring");
@@ -4798,12 +5071,13 @@ impl LockState {
     ///   leave them alone (so hats/glasses/masks and native outfits stay untouched).
     /// - In `HomeOnly` mode outside Home and `OutsideOnly` mode inside Home, never falls through
     ///   to stale `lead_locks`.
-    fn other_lead_decision_with_doorway(
+    fn other_lead_decision_with_signals(
         &mut self,
         who: Character,
         cur: &[Item],
         pos: Option<Vec3>,
         doorway_swap: bool,
+        exited_shower_or_towel: bool,
     ) -> Option<OtherDecision> {
         let has_lock = self.full_lock || self.slot_locks.iter().any(|&b| b);
         if self.auto_home_outside && !self.homes.is_empty() {
@@ -4851,7 +5125,11 @@ impl LockState {
                                 .map(|i| (i.clone(), "locked outfit"))
                         };
                         match chosen {
-                            Some((items, reason)) if transitioned || (home && (in_switch_grace || naked_home_reset)) => {
+                            Some((items, reason))
+                                if transitioned
+                                    || exited_shower_or_towel
+                                    || (home && (in_switch_grace || naked_home_reset)) =>
+                            {
                                 Some(OtherDecision::ZoneTransition { items, reason })
                             }
                             Some((items, reason)) if has_lock => Some(OtherDecision::Enforce { items, reason }),
@@ -4879,7 +5157,7 @@ impl LockState {
                                 },
                             );
                         }
-                        if entered || transitioned || in_switch_grace || naked_home_reset {
+                        if entered || transitioned || exited_shower_or_towel || in_switch_grace || naked_home_reset {
                             Some(OtherDecision::ZoneTransition {
                                 items,
                                 reason: PresetKind::Home.name(),
@@ -4909,7 +5187,7 @@ impl LockState {
                         if items.is_empty() {
                             return None;
                         }
-                        if transitioned {
+                        if transitioned || exited_shower_or_towel {
                             Some(OtherDecision::ZoneTransition {
                                 items,
                                 reason: PresetKind::Outside.name(),
@@ -4931,10 +5209,30 @@ impl LockState {
         self.lead_locks
             .get(&who.key())
             .filter(|i| !i.is_empty())
-            .map(|i| OtherDecision::Enforce {
-                items: i.clone(),
-                reason: "locked outfit",
+            .map(|i| {
+                if exited_shower_or_towel {
+                    OtherDecision::ZoneTransition {
+                        items: i.clone(),
+                        reason: "locked outfit",
+                    }
+                } else {
+                    OtherDecision::Enforce {
+                        items: i.clone(),
+                        reason: "locked outfit",
+                    }
+                }
             })
+    }
+
+    #[cfg(test)]
+    fn other_lead_decision_with_doorway(
+        &mut self,
+        who: Character,
+        cur: &[Item],
+        pos: Option<Vec3>,
+        doorway_swap: bool,
+    ) -> Option<OtherDecision> {
+        self.other_lead_decision_with_signals(who, cur, pos, doorway_swap, false)
     }
 
     /// What the other protagonist `who` should wear at `pos` (test helper wrapping
@@ -5008,13 +5306,17 @@ impl LockState {
         workout_activity: bool,
         live_special: SpecialEvents,
     ) -> Option<(Vec<Item>, &'static str, bool)> {
+        let prev = self.other.last_items.clone();
         self.evaluate_other_lead_full(
             other_who,
             other_model,
+            &prev,
             cur,
             other_interior,
             pos,
             workout_activity,
+            false,
+            false,
             false,
             false,
             live_special,
@@ -5023,7 +5325,96 @@ impl LockState {
 
     #[cfg(test)]
     fn other_lead_decision(&mut self, who: Character, cur: &[Item], pos: Option<Vec3>) -> Option<OtherDecision> {
-        self.other_lead_decision_with_doorway(who, cur, pos, false)
+        self.other_lead_decision_with_signals(who, cur, pos, false, false)
+    }
+
+    /// Evaluates ONLY the companion's Sleepwear state machine (shared by `evaluate_other_lead_full`
+    /// and `tick_other_sleep_cutscene`).
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_other_sleep_only(
+        &mut self,
+        other_who: Character,
+        other_model: Model,
+        prev_other: &[Item],
+        cur: &[Item],
+        other_interior: Option<u64>,
+        pos: Option<Vec3>,
+        sleep_activity: bool,
+        active_scenes_sleep: bool,
+        exited_shower_or_towel: bool,
+        live_special: SpecialEvents,
+    ) -> Option<Option<(Vec<Item>, &'static str, bool)>> {
+        let has_other_sleepwear = self.refresh_preset_slots_for(other_who, PresetKind::Sleepwear);
+        if !((self.auto_sleepwear && has_other_sleepwear) || self.has_sleep_session(other_who)) {
+            return None;
+        }
+        let other_key = other_who.key();
+        let sleep_preset = self.preset(other_who, PresetKind::Sleepwear);
+        let shares_sleep = self.companion_shares_player_sleep(other_interior, pos);
+        let other_inside_home =
+            pos.is_some_and(|p| self.home_at(p).is_some()) || self.other_in_home.get(&other_key) == Some(&true);
+        let shared_time_skip = shares_sleep && self.player_sleep_time_skip_recent();
+        let effective_sleep_activity = sleep_activity
+            || (active_scenes_sleep && (other_inside_home || shares_sleep))
+            || (shares_sleep && self.player_has_active_sleep_session());
+
+        let home_preset = self.preset(other_who, PresetKind::Home);
+        let already_matches_home = !home_preset.is_empty()
+            && (cur == home_preset.as_slice()
+                || (!self.piece_slots.is_empty()
+                    && diff_clothing_only(cur, &home_preset, &self.piece_slots).is_none()));
+        let already_matches_sleep = !sleep_preset.is_empty()
+            && (cur == sleep_preset.as_slice()
+                || (!self.piece_slots.is_empty()
+                    && diff_clothing_only(cur, &sleep_preset, &self.piece_slots).is_none()));
+        let wearing_game_morning_at_home = !already_matches_sleep
+            && !already_matches_home
+            && self.is_wearing_morning_attire(cur)
+            && (other_inside_home || shares_sleep || exited_shower_or_towel);
+        let morning_attire_swap =
+            self.is_game_sleep_outfit_swap(prev_other, cur, &sleep_preset) || wearing_game_morning_at_home;
+
+        let sleep_signals = SleepSignals {
+            activity: effective_sleep_activity,
+            time_skip: shared_time_skip,
+            wearing_game_sleepwear: live_special.sleep,
+            morning_attire_swap,
+            pos,
+            live_special,
+        };
+        match self.evaluate_sleep(other_who, other_model, cur, sleep_signals) {
+            SleepAction::EquipSleepwear { items, .. } => {
+                Some((items != cur).then_some((items, PresetKind::Sleepwear.name(), true)))
+            }
+            SleepAction::EnforceSleepwear { items } => {
+                Some((items != cur).then_some((items, PresetKind::Sleepwear.name(), false)))
+            }
+            SleepAction::Restore {
+                items,
+                reason,
+                update_home_zone,
+            } => {
+                if let Some(now_home) = update_home_zone {
+                    let was_home = self.other_in_home.get(&other_key) == Some(&true);
+                    self.other_in_home.insert(other_key.clone(), now_home);
+                    if was_home && !now_home {
+                        let now_ms = self.core.borrow().now;
+                        self.other_home_exit_guard_until
+                            .insert(other_key, now_ms.saturating_add(HOME_EXIT_GUARD_MS));
+                    } else if now_home {
+                        self.other_home_exit_guard_until.remove(&other_key);
+                    }
+                }
+                Some((items != cur).then_some((items, reason, true)))
+            }
+            SleepAction::None => {
+                if self.has_sleep_session(other_who) {
+                    Some(None)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5031,18 +5422,36 @@ impl LockState {
         &mut self,
         other_who: Character,
         other_model: Model,
+        prev_other: &[Item],
         cur: &[Item],
         other_interior: Option<u64>,
         pos: Option<Vec3>,
         workout_activity: bool,
         sleep_activity: bool,
+        active_scenes_sleep: bool,
         doorway_swap: bool,
+        towel_drop_intercepted: bool,
         live_special: SpecialEvents,
     ) -> Option<(Vec<Item>, &'static str, bool)> {
         self.refresh_live_piece_slots_for(cur);
         let LockState { kept, kept_kinds, .. } = self;
         kept.observe(other_model, cur, kept_kinds);
         self.observe_anchor_accessory(other_model, cur);
+
+        let other_key = other_who.key();
+        let cur_special = self.detect_special_events(cur, live_special);
+        let prev_was_shower_or_towel = self.other_in_shower_or_towel.get(&other_key).copied().unwrap_or(false)
+            || (!prev_other.is_empty() && {
+                let ps = self.detect_special_events(prev_other, SpecialEvents::default());
+                ps.shower || ps.towel
+            });
+        let exited_shower_or_towel =
+            towel_drop_intercepted || (prev_was_shower_or_towel && !cur_special.shower && !cur_special.towel);
+        if !towel_drop_intercepted && (cur_special.shower || cur_special.towel) {
+            self.other_in_shower_or_towel.insert(other_key.clone(), true);
+        } else {
+            self.other_in_shower_or_towel.remove(&other_key);
+        }
 
         // 1. Dual-protagonist Gym / Workout Auto-Switch (works whenever `auto_workout` is ON and
         //    the other protagonist has a saved Workout preset, even if `other_lead` is OFF!).
@@ -5094,52 +5503,47 @@ impl LockState {
 
         // 1b. Dual-protagonist Sleepwear Auto-Switch (works whenever `auto_sleepwear` is ON and
         //     the other protagonist has a saved Sleepwear preset, even if `other_lead` is OFF!).
-        let has_other_sleepwear = self.refresh_preset_slots_for(other_who, PresetKind::Sleepwear);
-        if (self.auto_sleepwear && has_other_sleepwear) || self.has_sleep_session(other_who) {
-            let sleep_preset = self.preset(other_who, PresetKind::Sleepwear);
-            let prev_other = self.other.last_items.clone();
-            let morning_attire_swap = self.is_game_sleep_outfit_swap(&prev_other, cur, &sleep_preset);
-            let sleep_signals = SleepSignals {
-                activity: sleep_activity,
-                time_skip: false,
-                wearing_game_sleepwear: live_special.sleep,
-                morning_attire_swap,
-                pos,
-                live_special,
-            };
-            match self.evaluate_sleep(other_who, other_model, cur, sleep_signals) {
-                SleepAction::EquipSleepwear { items, .. } => {
-                    return (items != cur).then_some((items, PresetKind::Sleepwear.name(), true));
-                }
-                SleepAction::EnforceSleepwear { items } => {
-                    return (items != cur).then_some((items, PresetKind::Sleepwear.name(), false));
-                }
-                SleepAction::Restore {
-                    items,
-                    reason,
-                    update_home_zone,
-                } => {
-                    if let Some(now_home) = update_home_zone {
-                        self.other_in_home.insert(other_who.key(), now_home);
-                    }
-                    return (items != cur).then_some((items, reason, true));
-                }
-                SleepAction::None => {
-                    if self.has_sleep_session(other_who) {
-                        return None;
-                    }
-                }
-            }
+        if let Some(res) = self.evaluate_other_sleep_only(
+            other_who,
+            other_model,
+            prev_other,
+            cur,
+            other_interior,
+            pos,
+            sleep_activity,
+            active_scenes_sleep,
+            exited_shower_or_towel,
+            live_special,
+        ) {
+            return res;
         }
 
         // 2. General "Also Apply to the Other Protagonist" (Home/Outside + lead_locks).
         if !self.other_lead {
             return None;
         }
-        match self.other_lead_decision_with_doorway(other_who, cur, pos, doorway_swap)? {
+        let effective_doorway = doorway_swap || towel_drop_intercepted;
+        let special_blocks = |st: &Self| -> bool {
+            let mut ev = st.detect_special_events(cur, live_special);
+            if exited_shower_or_towel {
+                // Stepping out of the shower: GTA VI often auto-dresses the uncontrolled companion
+                // into nighttime/sleepwear clothes; do NOT let `Allow Sleep` or a dropped towel
+                // suppress their Home/Locked outfit!
+                ev.towel = false;
+                ev.sleep = false;
+            }
+            st.allows_special(ev)
+        };
+        match self.other_lead_decision_with_signals(
+            other_who,
+            cur,
+            pos,
+            effective_doorway,
+            exited_shower_or_towel,
+        )? {
             OtherDecision::ZoneTransition { items, reason } => {
                 self.refresh_live_piece_slots_for(&items);
-                if self.special_allowed_for(cur, live_special) {
+                if special_blocks(self) {
                     return None;
                 }
                 let mut target = self.merge_workout_target(other_model, cur, &items);
@@ -5149,7 +5553,7 @@ impl LockState {
             }
             OtherDecision::Enforce { items, reason } => {
                 self.refresh_live_piece_slots_for(&items);
-                if self.special_allowed_for(cur, live_special) {
+                if special_blocks(self) {
                     return None;
                 }
                 let target = self.other_lead_target(other_model, cur, &items)?;
@@ -5159,16 +5563,131 @@ impl LockState {
     }
 }
 
-/// "Also Apply to the Other Protagonist" & Dual-Protagonist Gym Auto-Switch: finds the protagonist
-/// the player isn't playing (one ped of that model in the world) and keeps them in their Workout
-/// preset at gyms (and in their Home/Outside/locked outfit when `other_lead` is on). The caller
-/// checked that nothing is being applied and no cutscene plays. Returns whether it started dressing.
+/// Companion-protagonist Sleepwear tick during safehouse bed / morning wake-up cutscenes: keeps
+/// `GUARD_COMPANION_FLAGS` armed with `GUARD_FLAG_SLEEP_WATCH` (+ `GUARD_FLAG_STRICT` during an
+/// active sleep session) and applies/enforces the companion's Sleepwear preset smoothly through
+/// wake-up without touching unrelated story cutscenes.
+pub fn tick_other_sleep_cutscene(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &[u32]) -> bool {
+    let state = &app.lock;
+    let now = g.now_ms();
+    let (other_who, other_model) = {
+        let mut st = state.borrow_mut();
+        if !st.enabled || (!st.auto_sleepwear_watching() && st.sleep_sessions.is_empty()) {
+            return false;
+        }
+        let urgent = shared::peek_intercepted_companion_event();
+        if !urgent && now.saturating_sub(st.other.last_scan_ms) < OTHER_SCAN_MS {
+            return false;
+        }
+        st.other.last_scan_ms = now;
+        match other_lead_of(Character::of(player_model)) {
+            Some(o) => o,
+            None => return false,
+        }
+    };
+    let me_addr = g.player().map(|p| p.entity().address()).unwrap_or(0);
+    let found: Vec<Ped<'_>> = g
+        .peds()
+        .into_iter()
+        .filter(|p| p.entity().address() != me_addr && p.is_alive() && p.model().ok() == Some(other_model))
+        .collect();
+    let ped = match found.as_slice() {
+        [p] => p,
+        _ => return false,
+    };
+    let addr = ped.entity().address();
+    let Ok(handle) = ped.entity().handle() else { return false };
+    let Some(cur) = shared::read_ped_items_cached(g, &app.core, ped, other_model, false) else {
+        return false;
+    };
+    let pos = ped.position().ok();
+    let other_interior = ped
+        .entity()
+        .interior()
+        .ok()
+        .flatten()
+        .and_then(shared::interior_info)
+        .map(|(_, h)| h);
+    let active_scenes_sleep = !active_scenes.is_empty()
+        && state
+            .borrow_mut()
+            .special_activity_from_hashes(active_scenes.iter().copied())
+            .1;
+    let (_, _, other_wearing_sleep) = cached_ped_wearing_flags(state, ped, &cur, false);
+    let sleep_activity = shared::take_intercepted_companion_sleep();
+    let companion_towel_drop = shared::take_intercepted_companion_towel_drop();
+    let mut other_live_special = collect_live_special_events(g, state, ped, &cur, false, &[], false);
+    other_live_special.sleep |= other_wearing_sleep;
+    let (target, reason) = {
+        let mut st = state.borrow_mut();
+        let prev_other = st.other.last_items.clone();
+        st.other.last_items = cur.clone();
+        st.refresh_live_piece_slots_for(&cur);
+        let LockState { kept, kept_kinds, .. } = &mut *st;
+        kept.observe(other_model, &cur, kept_kinds);
+        st.observe_anchor_accessory(other_model, &cur);
+        let evaluated = st
+            .evaluate_other_sleep_only(
+                other_who,
+                other_model,
+                &prev_other,
+                &cur,
+                other_interior,
+                pos,
+                sleep_activity,
+                active_scenes_sleep,
+                companion_towel_drop,
+                other_live_special,
+            )
+            .flatten();
+        let mut flags = 0u8;
+        if st.enabled && st.auto_sleepwear && !st.preset(other_who, PresetKind::Sleepwear).is_empty() {
+            flags |= shared::GUARD_FLAG_SLEEP_WATCH;
+        }
+        if st.enabled && st.has_sleep_session(other_who) {
+            flags |= shared::GUARD_FLAG_STRICT;
+        }
+        shared::update_apply_guard_companion(addr, flags, &cur);
+        let Some((target, reason, _intentional)) = evaluated else {
+            return false;
+        };
+        st.other.last_apply_ms = Some(now);
+        st.core.borrow_mut().set_keep(Keeper::Other, &target);
+        st.other.last_items = target.clone();
+        (target, reason)
+    };
+    viper::log!(
+        "outfit-lock: dressing {} in their {reason} during wake/sleep cutscene ({} items, was {})",
+        other_who.name(),
+        target.len(),
+        cur.len()
+    );
+    shared::apply_to(
+        g,
+        &app.core,
+        Some(handle),
+        target,
+        alloc::boxed::Box::new(move |_g, res| {
+            if let Err(e) = res {
+                viper::log!("outfit-lock: dressing {} failed: {e:?}", other_who.name());
+            }
+        }),
+    )
+    .is_ok()
+}
+
+/// "Also Apply to the Other Protagonist" & Dual-Protagonist Gym/Sleep Auto-Switch: finds the
+/// protagonist the player isn't playing (one ped of that model in the world) and keeps them in
+/// their Workout/Sleepwear presets (and in their Home/Outside/locked outfit when `other_lead` is
+/// on). The caller checked that nothing is being applied and no cutscene plays. Returns whether it
+/// started dressing.
 pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &[u32]) -> bool {
     let state = &app.lock;
     let now = g.now_ms();
     let (other_who, other_model) = {
         let mut st = state.borrow_mut();
-        if !st.watches_other() || now.saturating_sub(st.other.last_scan_ms) < OTHER_SCAN_MS {
+        let urgent = shared::peek_intercepted_companion_event();
+        if !st.watches_other() || (!urgent && now.saturating_sub(st.other.last_scan_ms) < OTHER_SCAN_MS) {
             return false;
         }
         st.other.last_scan_ms = now;
@@ -5213,12 +5732,18 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
         .and_then(shared::interior_info)
         .map(|(_, h)| h);
     let active_scenes_workout = !active_scenes.is_empty() && state.borrow_mut().any_workout_hash(active_scenes.iter().copied());
+    let active_scenes_sleep = !active_scenes.is_empty()
+        && state
+            .borrow_mut()
+            .special_activity_from_hashes(active_scenes.iter().copied())
+            .1;
     let (other_wearing_workout, _, other_wearing_sleep) = cached_ped_wearing_flags(state, ped, &cur, false);
     let workout_activity = other_wearing_workout
         || shared::take_intercepted_companion_workout()
         || (active_scenes_workout && state.borrow().is_wearing_sports_outfit(&cur));
     let sleep_activity = shared::take_intercepted_companion_sleep();
     let companion_doorway = shared::take_intercepted_companion_home_doorway();
+    let companion_towel_drop = shared::take_intercepted_companion_towel_drop();
     let mut other_live_special = collect_live_special_events(g, state, ped, &cur, false, &[], false);
     other_live_special.sleep |= other_wearing_sleep;
     let (target, reason) = {
@@ -5231,7 +5756,8 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
                 cur.len()
             );
         }
-        if !st.other.last_items.is_empty() && st.other.last_items != cur {
+        let prev_other = st.other.last_items.clone();
+        if !prev_other.is_empty() && prev_other != cur {
             // Debounce background prewarm on companion outfit/accessory changes too, and avoid
             // firing synchronous `FlushFileBuffers` log writes on every mirrored hat/glasses toggle.
             st.last_outfit_change_ms = now;
@@ -5240,36 +5766,46 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
         let evaluated = st.evaluate_other_lead_full(
             other_who,
             other_model,
+            &prev_other,
             &cur,
             other_interior,
             pos,
             workout_activity,
             sleep_activity,
+            active_scenes_sleep,
             companion_doorway,
+            companion_towel_drop,
             other_live_special,
         );
         shared::update_apply_guard_companion(addr, st.companion_guard_flags(other_who, &cur), &cur);
         let Some((target, reason, intentional)) = evaluated else {
-            // Pre-warm the companion's Workout preset while idle so Equipment-only / Gym switches
-            // dress the off-character instantaneously too.
-            if st.auto_workout
-                && now.saturating_sub(st.last_prewarm_ms) >= PREWARM_INTERVAL_MS
+            // Pre-warm the companion's Workout / Sleepwear / Home presets while idle so
+            // Equipment-only, Sleepwear, and post-shower switches apply instantaneously too.
+            if now.saturating_sub(st.last_prewarm_ms) >= PREWARM_INTERVAL_MS
                 && now.saturating_sub(st.last_apply_ms) >= PREWARM_SETTLE_MS
                 && now.saturating_sub(st.last_outfit_change_ms) >= PREWARM_SETTLE_MS
             {
                 let other_key = other_who.key();
                 let prepared_len = st.core.borrow().prepared_len();
-                let preset = st.preset(other_who, PresetKind::Workout);
-                if !preset.is_empty() && st.should_prewarm_slot(&other_key, PresetKind::Workout as u8, prepared_len) {
-                    let candidate = st.merge_workout_target(other_model, &cur, &preset);
-                    if !candidate.is_empty() && candidate != cur && !st.core.borrow().has_prepared(&candidate) {
-                        st.last_prewarm_ms = now;
-                        drop(st);
-                        if shared::prewarm(g, &app.core, candidate) {
-                            state.borrow_mut().mark_prewarmed_slot(&other_key, PresetKind::Workout as u8);
+                let kinds_to_warm: [Option<PresetKind>; 3] = [
+                    st.auto_sleepwear.then_some(PresetKind::Sleepwear),
+                    st.auto_workout.then_some(PresetKind::Workout),
+                    (st.other_lead && st.auto_home_outside).then_some(PresetKind::Home),
+                ];
+                for kind in kinds_to_warm.into_iter().flatten() {
+                    let preset = st.preset(other_who, kind);
+                    if !preset.is_empty() && st.should_prewarm_slot(&other_key, kind as u8, prepared_len) {
+                        let candidate = st.merge_workout_target(other_model, &cur, &preset);
+                        if !candidate.is_empty() && candidate != cur && !st.core.borrow().has_prepared(&candidate) {
+                            st.last_prewarm_ms = now;
+                            drop(st);
+                            if shared::prewarm(g, &app.core, candidate) {
+                                state.borrow_mut().mark_prewarmed_slot(&other_key, kind as u8);
+                            }
+                            break;
+                        } else if !candidate.is_empty() && st.core.borrow().has_prepared(&candidate) {
+                            st.mark_prewarmed_slot(&other_key, kind as u8);
                         }
-                    } else if !candidate.is_empty() && st.core.borrow().has_prepared(&candidate) {
-                        st.mark_prewarmed_slot(&other_key, PresetKind::Workout as u8);
                     }
                 }
             }
@@ -5772,6 +6308,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.other_lead = on;
                 st.other = OtherWatch::default();
                 if !on {
+                    st.other_in_shower_or_towel.clear();
                     st.core.borrow_mut().set_keep(Keeper::Other, &[]);
                 }
                 st.save(g);
@@ -6047,6 +6584,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.home_only_sessions.clear();
                 st.other_in_home.clear();
                 st.other_home_exit_guard_until.clear();
+                st.other_in_shower_or_towel.clear();
                 st.save(g);
                 st.save_setting(g, SETTING_HOME_SWITCH_MODE, st.home_switch_mode.key());
                 st.home_switch_mode
@@ -6306,6 +6844,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.clear_home_exit_guard();
                 st.other_in_home.clear();
                 st.other_home_exit_guard_until.clear();
+                st.other_in_shower_or_towel.clear();
                 st.cancel_all_workout_sessions(true);
                 st.cancel_all_sleep_sessions();
                 st.keep_locked_sets();
@@ -9425,11 +9964,14 @@ mod tests {
             .evaluate_other_lead_full(
                 Character::Lucia,
                 LEAD_WOMAN,
+                &[],
                 &jason_street,
                 None,
                 Some(bed_pos),
                 false,
                 true,
+                false,
+                false,
                 false,
                 SpecialEvents::default(),
             )
@@ -9487,9 +10029,12 @@ mod tests {
             .evaluate_other_lead_full(
                 Character::Jason,
                 LEAD_MAN,
+                &[],
                 &default_clothes,
                 None,
                 Some(home_pos),
+                false,
+                false,
                 false,
                 false,
                 false,
@@ -9834,5 +10379,488 @@ mod tests {
             0,
             "companion post-exit guard must expire cleanly after HOME_EXIT_GUARD_MS"
         );
+    }
+
+    #[test]
+    fn towel_to_bed_sleep_and_towel_to_leave_house_never_flash_default_underwear() {
+        // Verify sitting on bed to sleep scene names are classified as sleep activities.
+        assert_eq!(special_activity_kind_from_name("sit_on_bed_jason"), (false, true));
+        assert_eq!(special_activity_kind_from_name("safehouse_bed_sit"), (false, true));
+        assert_eq!(special_activity_kind_from_name("bed_enter_anim"), (false, true));
+        assert_eq!(special_activity_kind_from_name("bedroom_ambient"), (false, false));
+
+        let mut core = Core::default();
+        let body = item(0x1001, 0);
+        let hair = item(0x1002, 0);
+        let shirt = item(0x2001, 0);
+        let pants = item(0x3001, 0);
+        let shoes = item(0x4001, 0);
+        let sleep_top = item(0x2010, 0);
+        let home_shorts = item(0x3010, 0);
+        let towel = item(GARMENT_TOWELSHOWER_MR1, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (body.hash, 0x0000_0001),
+            (hair.hash, 0x864B_03AE),
+            (shirt.hash, 0xB717_4333),
+            (pants.hash, 0x1D4C_528A),
+            (shoes.hash, 0xD7C6_BADD),
+            (sleep_top.hash, 0x3F50_F104),
+            (home_shorts.hash, 0x9173_11A8),
+            (towel.hash, KIND_TOWEL),
+        ]);
+        core.now = 15_000;
+        let core_rc = Rc::new(RefCell::new(core));
+        let mut st = LockState::new(Rc::clone(&core_rc));
+        st.auto_home_outside = true;
+        st.home_switch_mode = HomeSwitchMode::HomeOnly;
+        st.home_exit_buffer = true;
+        st.allow_towel = true;
+        st.auto_sleepwear = true;
+        st.homes.push(Home {
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            radius: 5.0,
+        });
+
+        let mut street = vec![body, hair, shirt, pants, shoes];
+        street.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut home_outfit = vec![body, hair, home_shorts];
+        home_outfit.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut sleep_outfit = vec![body, hair, sleep_top];
+        sleep_outfit.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut in_towel = vec![body, hair, towel];
+        in_towel.sort_unstable_by_key(|i| (i.hash, i.variant));
+
+        st.refresh_piece_slots_for(&street);
+        st.refresh_piece_slots_for(&home_outfit);
+        st.refresh_piece_slots_for(&sleep_outfit);
+        st.refresh_piece_slots_for(&in_towel);
+        st.set_preset(Character::Jason, PresetKind::Home, home_outfit.clone());
+        st.set_preset(Character::Jason, PresetKind::Sleepwear, sleep_outfit.clone());
+
+        // 1. Enter Home -> equips Home; then player showers and comes out in a towel.
+        st.in_home_zone = Some(false);
+        let _ = st.evaluate_home_switch(Character::Jason, LEAD_MAN, &street, Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(st.in_home_zone, Some(true));
+
+        // 2. Sitting on the bed to sleep while STILL wearing the shower towel (`Allow Towel` ON!):
+        //    active bed/sleep signal MUST transition directly towel -> Sleepwear (not blocked by towel!).
+        let sleep_act = st.evaluate_sleep(
+            Character::Jason,
+            LEAD_MAN,
+            &in_towel,
+            SleepSignals {
+                activity: true,
+                time_skip: false,
+                wearing_game_sleepwear: false,
+                morning_attire_swap: false,
+                pos: Some(Vec3::new(1.0, 0.0, 0.0)),
+                live_special: SpecialEvents {
+                    towel: true,
+                    ..SpecialEvents::default()
+                },
+            },
+        );
+        assert_eq!(
+            sleep_act,
+            SleepAction::EquipSleepwear {
+                items: sleep_outfit.clone(),
+                trigger: SleepTrigger::Activity,
+            },
+            "sitting on bed in a shower towel must switch straight to Sleepwear without flashing default underwear"
+        );
+
+        // 3. Cancel sleep and test leaving the house in a towel (doorway/towel drop in exit buffer):
+        //    immediately restores pre-home street outfit and arms 5 s post-exit guard!
+        st.cancel_sleep_session_for(Character::Jason);
+        let leave_act = st.evaluate_home_switch_with_doorway(
+            Character::Jason,
+            LEAD_MAN,
+            &in_towel,
+            Vec3::new(6.5, 0.0, 0.0),
+            true,
+        );
+        assert_eq!(
+            leave_act,
+            HomeSwitchAction::RestorePreHome { items: street.clone() },
+            "leaving the house from a shower towel must immediately restore the pre-home outfit"
+        );
+        assert_ne!(
+            st.player_guard_flags(Character::Jason, &street) & shared::GUARD_FLAG_HOME_THRESHOLD,
+            0
+        );
+    }
+
+    #[test]
+    fn other_protagonist_exiting_shower_restores_home_or_sleep_instead_of_nighttime_clothes() {
+        let mut core = Core::default();
+        let body = item(0x1001, 0);
+        let hair = item(0x1002, 0);
+        let home_top = item(0x2001, 0);
+        let home_shorts = item(0x3001, 0);
+        let night_undies = item(0x5001, 0);
+        let night_shirt = item(0x2009, 0);
+        let sleep_top = item(0x2011, 0);
+        let towel = item(GARMENT_TOWELSHOWER_FR1, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (body.hash, 0x0000_0001),
+            (hair.hash, 0x864B_03AE),
+            (home_top.hash, 0x3F50_F104),
+            (home_shorts.hash, 0x9173_11A8),
+            (night_undies.hash, 0x768B_C00A),
+            (night_shirt.hash, 0xB717_4333),
+            (sleep_top.hash, 0x3F50_F104),
+            (towel.hash, KIND_TOWEL),
+        ]);
+        let core_rc = Rc::new(RefCell::new(core));
+        let mut st = LockState::new(Rc::clone(&core_rc));
+        st.other_lead = true;
+        st.auto_home_outside = true;
+        st.home_switch_mode = HomeSwitchMode::Both;
+        st.full_lock = false; // Even with Full Lock OFF, post-shower exit must restore Home!
+        st.allow_shower = true;
+        st.allow_towel = true;
+        st.allow_sleep = true;
+        let home_pos = Vec3::new(10.0, 10.0, 5.0);
+        st.homes.push(Home::new(home_pos));
+
+        let mut lucia_home = vec![body, hair, home_top, home_shorts];
+        lucia_home.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut lucia_towel = vec![body, hair, towel];
+        lucia_towel.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut lucia_nighttime = vec![body, hair, night_undies, night_shirt];
+        lucia_nighttime.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut lucia_sleep = vec![body, hair, sleep_top];
+        lucia_sleep.sort_unstable_by_key(|i| (i.hash, i.variant));
+
+        st.refresh_piece_slots_for(&lucia_home);
+        st.refresh_piece_slots_for(&lucia_towel);
+        st.refresh_piece_slots_for(&lucia_nighttime);
+        st.refresh_piece_slots_for(&lucia_sleep);
+        st.set_preset(Character::Lucia, PresetKind::Home, lucia_home.clone());
+        st.other_in_home.insert(Character::Lucia.key(), true);
+
+        // Case A: No Sleepwear preset saved. Lucia is in a shower towel -> allowed (returns None).
+        assert_eq!(
+            st.evaluate_other_lead_full(
+                Character::Lucia,
+                LEAD_WOMAN,
+                &lucia_home,
+                &lucia_towel,
+                None,
+                Some(home_pos),
+                false,
+                false,
+                false,
+                false,
+                false,
+                SpecialEvents {
+                    towel: true,
+                    ..SpecialEvents::default()
+                },
+            ),
+            None,
+            "wearing towel after shower must be allowed"
+        );
+        assert_eq!(st.other_in_shower_or_towel.get(&Character::Lucia.key()), Some(&true));
+
+        // Lucia exits shower and GTA VI auto-dresses her in nighttime clothing (even with
+        // `live_special.sleep = true` and `Allow Sleep = ON`!): MUST restore her Home preset!
+        let post_shower = st
+            .evaluate_other_lead_full(
+                Character::Lucia,
+                LEAD_WOMAN,
+                &lucia_towel,
+                &lucia_nighttime,
+                None,
+                Some(home_pos),
+                false,
+                false,
+                false,
+                false,
+                false,
+                SpecialEvents {
+                    sleep: true,
+                    ..SpecialEvents::default()
+                },
+            )
+            .expect("companion exiting shower into nighttime clothing must restore Home preset");
+        assert_eq!(post_shower.0, lucia_home);
+        assert_eq!(post_shower.1, "Home");
+        assert!(post_shower.2, "post-shower Home restore must be treated as intentional");
+
+        // Case B: Lucia ALSO has a saved Sleepwear preset & `auto_sleepwear = true`.
+        // She showers (towel), then exits shower into GTA VI's nighttime underwear -> gets Sleepwear!
+        st.auto_sleepwear = true;
+        st.set_preset(Character::Lucia, PresetKind::Sleepwear, lucia_sleep.clone());
+        assert_eq!(
+            st.evaluate_other_lead_full(
+                Character::Lucia,
+                LEAD_WOMAN,
+                &lucia_home,
+                &lucia_towel,
+                None,
+                Some(home_pos),
+                false,
+                false,
+                false,
+                false,
+                false,
+                SpecialEvents {
+                    towel: true,
+                    ..SpecialEvents::default()
+                },
+            ),
+            None
+        );
+        let post_shower_sleep = st
+            .evaluate_other_lead_full(
+                Character::Lucia,
+                LEAD_WOMAN,
+                &lucia_towel,
+                &lucia_nighttime,
+                None,
+                Some(home_pos),
+                false,
+                false,
+                false,
+                false,
+                false,
+                SpecialEvents {
+                    sleep: true,
+                    ..SpecialEvents::default()
+                },
+            )
+            .expect("companion exiting shower into nighttime clothing with Sleepwear preset must get Sleepwear");
+        assert_eq!(post_shower_sleep.0, lucia_sleep);
+        assert_eq!(post_shower_sleep.1, "Sleepwear");
+    }
+
+    #[test]
+    fn morning_wakeup_cutscene_keeps_sleepwear_guard_armed_while_story_cutscenes_pause() {
+        let mut st = test_state();
+        st.auto_sleepwear = true;
+        st.allow_cutscenes = true;
+        let bed_pos = Vec3::new(100.0, 200.0, 30.0);
+        let far_mission_pos = Vec3::new(800.0, 900.0, 30.0);
+        st.homes.push(Home::new(bed_pos));
+        let sleep_outfit = vec![item(0x1001, 0), item(0x2010, 0)];
+        st.set_preset(Character::Jason, PresetKind::Sleepwear, sleep_outfit.clone());
+
+        // 1. Story cutscene far away with NO sleep session & NO sleep scene -> MUST NOT override
+        //    `Allow Cutscene Outfits`!
+        assert!(
+            !st.should_guard_sleep_cutscene_pure(&[], Some(far_mission_pos), false),
+            "normal story cutscene must still respect Allow Cutscene Outfits"
+        );
+
+        // 2. Active sleep/wake-up AnimScene hash (AWARD_ACTION_SLEEP_001) or script -> MUST guard!
+        assert!(
+            st.should_guard_sleep_cutscene_pure(&[AWARD_ACTION_SLEEP_001], Some(bed_pos), false),
+            "bed/sleep AnimScene cutscene must keep Sleepwear guard armed"
+        );
+        assert!(
+            st.should_guard_sleep_cutscene_pure(&[], Some(bed_pos), true),
+            "bed/wake-up script cutscene must keep Sleepwear guard armed"
+        );
+
+        // 3. Active Sleepwear session waking up at Home (even without a named AnimScene hash in
+        //    `active_scenes`) -> MUST guard during wake-up cutscene, while a far-away cutscene does not!
+        st.sleep_sessions.insert(
+            Character::Jason.key(),
+            SleepSession {
+                trigger: SleepTrigger::Activity,
+                active_items: sleep_outfit.clone(),
+                restore_items: vec![item(0x1001, 0), item(0x2001, 0)],
+                start_pos: Some(bed_pos),
+            },
+        );
+        assert!(
+            st.should_guard_sleep_cutscene_pure(&[], Some(bed_pos), false),
+            "active sleep session at bed must keep Sleepwear guard armed through morning wake-up cutscene"
+        );
+        assert!(
+            !st.should_guard_sleep_cutscene_pure(&[], Some(far_mission_pos), false),
+            "unrelated cutscene far from Home/bed must still pause even if an old sleep session exists"
+        );
+
+        // 4. Verify frame-0 guard blocks morning underwear during wake-up cutscene!
+        let cur_hashes = [0x1001u32, 0x2010];
+        let morning_undies = [
+            (0x1001u32, shared::GuardItemKind::Other),
+            (0x5001u32, shared::GuardItemKind::CoreUnderwear),
+        ];
+        assert_eq!(
+            shared::guard_should_block(
+                shared::GUARD_FLAG_SLEEP_WATCH | shared::GUARD_FLAG_STRICT,
+                false,
+                st.guard_allow_mask(),
+                0x1234_5678,
+                0,
+                &cur_hashes,
+                Some(&morning_undies)
+            ),
+            (true, false),
+            "default morning underwear must be blocked at frame 0 during wake-up cutscene"
+        );
+    }
+
+    #[test]
+    fn uncontrolled_other_protagonist_sleepwear_applies_on_bed_entry_shared_sleep_and_wakeup() {
+        let mut core = Core::default();
+        let body = item(0x1001, 0);
+        let hair = item(0x1002, 0);
+        let shirt = item(0x2001, 0);
+        let pants = item(0x3001, 0);
+        let shoes = item(0x4001, 0);
+        let undies = item(0x5001, 0);
+        let sleep_top = item(0x2011, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (body.hash, 0x0000_0001),
+            (hair.hash, 0x864B_03AE),
+            (shirt.hash, 0xB717_4333),
+            (pants.hash, 0x1D4C_528A),
+            (shoes.hash, 0xD7C6_BADD),
+            (undies.hash, 0x768B_C00A),
+            (sleep_top.hash, 0x3F50_F104),
+        ]);
+        core.now = 40_000;
+        let core_rc = Rc::new(RefCell::new(core));
+        let mut st = LockState::new(Rc::clone(&core_rc));
+        st.auto_sleepwear = true;
+        st.other_lead = false; // Even with "Also Apply to Other Protagonist" OFF!
+        st.character = Some(Character::Jason);
+        let bed_pos = Vec3::new(50.0, 60.0, 10.0);
+        let far_pos = Vec3::new(500.0, 600.0, 10.0);
+        st.homes.push(Home::new(bed_pos));
+
+        let mut lucia_street = vec![body, hair, shirt, pants, shoes];
+        lucia_street.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut lucia_undies = vec![body, hair, undies];
+        lucia_undies.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut lucia_sleep = vec![body, hair, sleep_top];
+        lucia_sleep.sort_unstable_by_key(|i| (i.hash, i.variant));
+        st.refresh_piece_slots_for(&lucia_street);
+        st.refresh_piece_slots_for(&lucia_undies);
+        st.refresh_piece_slots_for(&lucia_sleep);
+        st.set_preset(Character::Lucia, PresetKind::Sleepwear, lucia_sleep.clone());
+
+        // 1. Companion swaps on her own into GTA VI default morning/night underwear (fixed prev_other!):
+        let res1 = st.evaluate_other_lead_full(
+            Character::Lucia,
+            LEAD_WOMAN,
+            &lucia_street,
+            &lucia_street,
+            None,
+            Some(bed_pos),
+            false,
+            false,
+            false,
+            false,
+            false,
+            SpecialEvents::default(),
+        );
+        assert_eq!(res1, None, "normal street outfit should not trigger Sleepwear");
+        let res_swap = st
+            .evaluate_other_lead_full(
+                Character::Lucia,
+                LEAD_WOMAN,
+                &lucia_street,
+                &lucia_undies,
+                None,
+                Some(bed_pos),
+                false,
+                false,
+                false,
+                false,
+                false,
+                SpecialEvents::default(),
+            )
+            .expect("uncontrolled companion swapping to default underwear must get Sleepwear preset");
+        assert_eq!(res_swap.0, lucia_sleep);
+        assert_eq!(res_swap.1, "Sleepwear");
+
+        // 2. Companion ALREADY wearing default underwear at Home on first sight (empty prev_other):
+        st.cancel_all_sleep_sessions();
+        let res_already = st
+            .evaluate_other_lead_full(
+                Character::Lucia,
+                LEAD_WOMAN,
+                &[],
+                &lucia_undies,
+                None,
+                Some(bed_pos),
+                false,
+                false,
+                false,
+                false,
+                false,
+                SpecialEvents::default(),
+            )
+            .expect("uncontrolled companion already in bed wearing default underwear at Home must get Sleepwear");
+        assert_eq!(res_already.0, lucia_sleep);
+
+        // 3. Player goes to sleep / time-skips in the same safehouse -> companion in same safehouse
+        //    automatically gets her Sleepwear preset without swapping control!
+        st.cancel_all_sleep_sessions();
+        st.last_player_sleep_context = Some((Some(0xDEAD_BEEF), Some(bed_pos)));
+        st.last_player_sleep_time_skip_ms = 40_000;
+        let res_shared = st
+            .evaluate_other_lead_full(
+                Character::Lucia,
+                LEAD_WOMAN,
+                &lucia_street,
+                &lucia_street,
+                Some(0xDEAD_BEEF),
+                Some(bed_pos),
+                false,
+                false,
+                false,
+                false,
+                false,
+                SpecialEvents::default(),
+            )
+            .expect("companion in same safehouse as sleeping/time-skipped player must get Sleepwear");
+        assert_eq!(res_shared.0, lucia_sleep);
+        assert_eq!(res_shared.1, "Sleepwear");
+
+        // 4. Companion far away across the city does NOT get Sleepwear when player sleeps at Home.
+        st.cancel_all_sleep_sessions();
+        let res_far = st.evaluate_other_lead_full(
+            Character::Lucia,
+            LEAD_WOMAN,
+            &lucia_street,
+            &lucia_street,
+            None,
+            Some(far_pos),
+            false,
+            false,
+            false,
+            false,
+            false,
+            SpecialEvents::default(),
+        );
+        assert_eq!(res_far, None, "companion 500 m away must not switch to Sleepwear");
+
+        // 5. Companion at Home during a bed/sleep AnimScene while player is awake (`active_scenes_sleep = true`):
+        st.last_player_sleep_context = None;
+        st.last_player_sleep_time_skip_ms = 0;
+        let res_scene = st
+            .evaluate_other_lead_full(
+                Character::Lucia,
+                LEAD_WOMAN,
+                &lucia_street,
+                &lucia_street,
+                None,
+                Some(bed_pos),
+                false,
+                false,
+                true,
+                false,
+                false,
+                SpecialEvents::default(),
+            )
+            .expect("companion at Home during an active bed/sleep AnimScene must get Sleepwear");
+        assert_eq!(res_scene.0, lucia_sleep);
+        assert_eq!(res_scene.1, "Sleepwear");
     }
 }

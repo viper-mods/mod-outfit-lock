@@ -1302,6 +1302,8 @@ static INTERCEPTED_PLAYER_SLEEP: AtomicBool = AtomicBool::new(false);
 static INTERCEPTED_COMPANION_SLEEP: AtomicBool = AtomicBool::new(false);
 static INTERCEPTED_PLAYER_HOME_DOORWAY: AtomicBool = AtomicBool::new(false);
 static INTERCEPTED_COMPANION_HOME_DOORWAY: AtomicBool = AtomicBool::new(false);
+static INTERCEPTED_PLAYER_TOWEL_DROP: AtomicBool = AtomicBool::new(false);
+static INTERCEPTED_COMPANION_TOWEL_DROP: AtomicBool = AtomicBool::new(false);
 static GUARD_BLOCKED_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
@@ -1310,6 +1312,13 @@ const fn is_guard_sleep_hash(req_w0: u32) -> bool {
         req_w0,
         GUARD_SLEEPWEAR_01_HASH | GUARD_SLEEPWEAR_02_HASH | GUARD_ROBES_001_HASH
     )
+}
+
+#[inline]
+fn is_guard_towel_in(hashes: &[u32]) -> bool {
+    hashes
+        .iter()
+        .any(|&h| matches!(h, GUARD_TOWEL_MR1_HASH | GUARD_TOWEL_FR1_HASH))
 }
 
 /// Coarse slot category resolved lock-free inside `detour_ped_apply` so the frame-0 forced-swap
@@ -1502,10 +1511,15 @@ pub fn guard_should_block(
         return (false, false);
     };
 
-    // Morning attire (underwear or underwear + shirt, no pants, no shoes) when Auto-Switch
-    // Sleepwear is watching: block at frame 0 BEFORE the `inc.len() <= 2` shower-strip check so
-    // a 1-2 piece morning underwear/shirt swap is never mistaken for a shower strip!
-    if !cur_hashes.is_empty() && (flags & GUARD_FLAG_SLEEP_WATCH) != 0 && is_guard_morning_attire(cur_hashes, inc) {
+    // Morning / default-underwear attire (underwear or underwear + shirt, no pants, no shoes):
+    // block at frame 0 BEFORE the `inc.len() <= 2` shower-strip check when:
+    // - `GUARD_FLAG_SLEEP_WATCH` is active (morning wake-up / bedtime underwear swap), OR
+    // - `strict_or_home` is active AND the ped is currently wearing a shower towel (leaving the
+    //   house or sitting on the bed from a towel must NOT flash GTA VI's default underwear model!).
+    if !cur_hashes.is_empty()
+        && is_guard_morning_attire(cur_hashes, inc)
+        && ((flags & GUARD_FLAG_SLEEP_WATCH) != 0 || (strict_or_home && is_guard_towel_in(cur_hashes)))
+    {
         return (true, false);
     }
 
@@ -1622,6 +1636,23 @@ pub fn take_intercepted_companion_home_doorway() -> bool {
     INTERCEPTED_COMPANION_HOME_DOORWAY.swap(false, Ordering::AcqRel)
 }
 
+pub fn take_intercepted_player_towel_drop() -> bool {
+    INTERCEPTED_PLAYER_TOWEL_DROP.swap(false, Ordering::AcqRel)
+}
+
+pub fn take_intercepted_companion_towel_drop() -> bool {
+    INTERCEPTED_COMPANION_TOWEL_DROP.swap(false, Ordering::AcqRel)
+}
+
+/// Non-consuming peek so `tick_other` can bypass its 1.2 s scan throttle immediately whenever
+/// `detour_ped_apply` intercepted a forced workout/sleep/doorway/towel swap on the companion.
+pub fn peek_intercepted_companion_event() -> bool {
+    INTERCEPTED_COMPANION_WORKOUT.load(Ordering::Acquire)
+        || INTERCEPTED_COMPANION_SLEEP.load(Ordering::Acquire)
+        || INTERCEPTED_COMPANION_HOME_DOORWAY.load(Ordering::Acquire)
+        || INTERCEPTED_COMPANION_TOWEL_DROP.load(Ordering::Acquire)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn guard_blocked_count() -> usize {
     GUARD_BLOCKED_TOTAL.load(Ordering::Relaxed)
@@ -1635,6 +1666,8 @@ pub fn deactivate_apply_guard() {
     GUARD_COMPANION_FLAGS.store(0, Ordering::Release);
     INTERCEPTED_PLAYER_HOME_DOORWAY.store(false, Ordering::Release);
     INTERCEPTED_COMPANION_HOME_DOORWAY.store(false, Ordering::Release);
+    INTERCEPTED_PLAYER_TOWEL_DROP.store(false, Ordering::Release);
+    INTERCEPTED_COMPANION_TOWEL_DROP.store(false, Ordering::Release);
 }
 
 /// Classification of the entry bytes at `PED_APPLY_RVA` (`0x0277_8520`) so `outfit-lock` installs
@@ -2029,18 +2062,21 @@ extern "C" fn detour_ped_apply(
             }
         }
         // Probe `PIECES_GLOBAL` when >= 2 new hashes appear (multi-slot forced default swap) OR
-        // when `GUARD_FLAG_SLEEP_WATCH` is active and >= 1 new hash appears (morning underwear swap).
+        // when `GUARD_FLAG_SLEEP_WATCH` is active / ped is wearing a shower towel and >= 1 new
+        // hash appears (morning underwear or towel-drop -> underwear swap).
         if let Some(n) = inc_len {
             let added_count = inc_buf[..n]
                 .iter()
                 .filter(|&&(h, _)| h != 0 && !cur_slice.contains(&h))
                 .count();
             let sleep_watch = (flags & GUARD_FLAG_SLEEP_WATCH) != 0;
-            if added_count >= 2 || (sleep_watch && added_count >= 1) {
+            let wearing_towel = is_guard_towel_in(cur_slice);
+            let inspect_all = sleep_watch || wearing_towel;
+            if added_count >= 2 || (inspect_all && added_count >= 1) {
                 if let Some(hdr) = read_pieces_header(&mut m) {
                     for slot in &mut inc_buf[..n] {
                         let h = slot.0;
-                        if h == 0 || (!sleep_watch && cur_slice.contains(&h)) {
+                        if h == 0 || (!inspect_all && cur_slice.contains(&h)) {
                             continue;
                         }
                         if let Some(rec) = probe_piece_record(&mut m, hdr, h) {
@@ -2064,15 +2100,24 @@ extern "C" fn detour_ped_apply(
     );
     if block {
         GUARD_BLOCKED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let wearing_towel = is_guard_towel_in(cur_slice);
+        let morning_attire = inc_len.is_some_and(|n| is_guard_morning_attire(cur_slice, &inc_buf[..n]));
         if forced_workout {
             if is_player {
                 INTERCEPTED_PLAYER_WORKOUT.store(true, Ordering::Release);
             } else {
                 INTERCEPTED_COMPANION_WORKOUT.store(true, Ordering::Release);
             }
-        } else if (flags & GUARD_FLAG_SLEEP_WATCH) != 0
-            && inc_len.is_some_and(|n| is_guard_morning_attire(cur_slice, &inc_buf[..n]))
-        {
+        } else if wearing_towel {
+            // Dropping a shower towel into default underwear or default clothes: signal towel drop
+            // (never mis-trigger Sleepwear when walking out the front door in a towel; sitting on
+            // bed in a towel is picked up by the bed/sleep scene or exact SLEEPWEAR hash!).
+            if is_player {
+                INTERCEPTED_PLAYER_TOWEL_DROP.store(true, Ordering::Release);
+            } else {
+                INTERCEPTED_COMPANION_TOWEL_DROP.store(true, Ordering::Release);
+            }
+        } else if (flags & GUARD_FLAG_SLEEP_WATCH) != 0 && morning_attire {
             if is_player {
                 INTERCEPTED_PLAYER_SLEEP.store(true, Ordering::Release);
             } else {
@@ -3344,6 +3389,50 @@ mod tests {
             guard_should_block(GUARD_FLAG_SLEEP_WATCH, false, allow_all, 0x1234_5678, 0, &[0x1111], Some(&normal_clothes)),
             (false, false),
             "GUARD_FLAG_SLEEP_WATCH alone must not block normal clothed outfits with pants"
+        );
+        // Towel -> default underwear swap (leaving house or sitting on bed from shower towel)
+        // MUST be blocked at frame 0 under GUARD_FLAG_HOME_THRESHOLD or GUARD_FLAG_STRICT even
+        // when GUARD_FLAG_SLEEP_WATCH is OFF and even for 1-2 item underwear swaps!
+        let cur_in_towel = [0x1111, GUARD_TOWEL_MR1_HASH];
+        let towel_to_undies_only = [(0x5555, GuardItemKind::CoreUnderwear)];
+        assert_eq!(
+            guard_should_block(
+                GUARD_FLAG_HOME_THRESHOLD,
+                false,
+                allow_all,
+                0x1234_5678,
+                0,
+                &cur_in_towel,
+                Some(&towel_to_undies_only)
+            ),
+            (true, false),
+            "dropping shower towel directly into default underwear must be blocked at frame 0 under HOME_THRESHOLD"
+        );
+        assert_eq!(
+            guard_should_block(
+                GUARD_FLAG_STRICT,
+                false,
+                allow_all,
+                0x1234_5678,
+                0,
+                &cur_in_towel,
+                Some(&morning_undies)
+            ),
+            (true, false),
+            "dropping shower towel directly into underwear+shirt must be blocked at frame 0 under STRICT"
+        );
+        // Quick-gear / Wardrobe from towel STILL passes through!
+        assert_eq!(
+            guard_should_block(
+                GUARD_FLAG_HOME_THRESHOLD,
+                true,
+                allow_all,
+                0x1234_5678,
+                0,
+                &cur_in_towel,
+                Some(&towel_to_undies_only)
+            ),
+            (false, false)
         );
         // Strict/Home full-outfit (`mode == 0`) defers to container inspection
         assert_eq!(

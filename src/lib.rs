@@ -184,13 +184,16 @@ impl App {
         } else {
             (false, Vec::new())
         };
+        let sleep_cutscene_guard = cutscene
+            && lock_on
+            && lock::should_guard_sleep_cutscene(g, &self.lock, &active_scenes);
         let lock_runs = lock_on && !(lock_allows_cutscenes && cutscene);
         let layers_runs = layers_on && !cutscene;
-        if !lock_runs {
+        if !lock_runs && !sleep_cutscene_guard {
             shared::update_apply_guard_player(0, 0, 0, true, &[]);
             shared::update_apply_guard_companion(0, 0, &[]);
         }
-        if !lock_runs && !layers_runs {
+        if !lock_runs && !sleep_cutscene_guard && !layers_runs {
             return;
         }
         let Ok(me) = g.player() else { return };
@@ -204,13 +207,24 @@ impl App {
         // Pre-mark already-worn items as allowed so future restores/swaps never contend on
         // `OUTFIT_LOCK` for pieces the game already permitted on the player.
         self.core.borrow_mut().mark_worn_allowed(&items);
-        let dressing = lock_runs && lock::tick(g, self, &me, model, &items, &active_scenes);
+        let dressing = if lock_runs {
+            lock::tick(g, self, &me, model, &items, &active_scenes)
+        } else if sleep_cutscene_guard {
+            lock::tick_sleep_cutscene(g, self, &me, model, &items, &active_scenes)
+        } else {
+            false
+        };
         if !dressing && layers_runs && !self.core.borrow().applying() {
             layers::tick(g, self, model, &items);
         }
-        // The other protagonist: never during a cutscene, whatever "Allow Cutscene Outfits" says.
-        if !dressing && lock_on && !cutscene && !self.core.borrow().applying() {
-            lock::tick_other(g, self, model, &active_scenes);
+        // The other protagonist: normally paused during story cutscenes, EXCEPT during an active
+        // safehouse sleep/wake-up cutscene where we ONLY guard/apply their Sleepwear preset!
+        if !dressing && lock_on && !self.core.borrow().applying() {
+            if !cutscene {
+                lock::tick_other(g, self, model, &active_scenes);
+            } else if sleep_cutscene_guard {
+                lock::tick_other_sleep_cutscene(g, self, model, &active_scenes);
+            }
         }
     }
 
