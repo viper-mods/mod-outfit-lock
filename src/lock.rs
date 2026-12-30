@@ -181,6 +181,13 @@ const PREWARM_INTERVAL_MS: u64 = 2_000;
 /// Outfit must stay settled for at least this long after any live clothing/hat/glasses/mask change
 /// or apply before background pre-warming runs (eliminates pre-warm churn during accessory toggles).
 const PREWARM_SETTLE_MS: u64 = 4_500;
+/// Faster settle window for refreshing a `HomeOnly` pre-home restore target if hair/tattoos/body-hair
+/// changed while inside Home so leaving Home still hits `Core::prepared` synchronously (~0.2 ms).
+const HOME_ONLY_PREWARM_SETTLE_MS: u64 = 1_200;
+/// Post-Home-exit guard window (ms): keeps `GUARD_FLAG_HOME_THRESHOLD` armed right after leaving
+/// Home (during restore streaming, post-apply cooldown, and doorway/hallway clearance) so GTA VI's
+/// safehouse exit script can NEVER flash the default outfit for 1–2 seconds over the restored outfit.
+const HOME_EXIT_GUARD_MS: u64 = 5_000;
 /// Delay before flushing manual preset/lock updates to `store.txt` (keeps swap frames
 /// completely free of synchronous `FlushFileBuffers` / `MoveFileExW(WRITE_THROUGH)` stalls).
 const DEFERRED_SAVE_MS: u64 = 2_500;
@@ -1381,6 +1388,14 @@ pub struct LockState {
     home_only_sessions: BTreeMap<String, HomeOnlySession>,
     /// Per-protagonist Home-zone tracking for "Also Apply to the Other Protagonist".
     other_in_home: BTreeMap<String, bool>,
+    /// Post-exit guard deadline (ms) keeping `GUARD_FLAG_HOME_THRESHOLD` armed after leaving Home so
+    /// delayed GTA VI safehouse doorway forced default-outfit swaps are blocked at frame 0.
+    home_exit_guard_until_ms: u64,
+    /// Restored target outfit held during `home_exit_guard_until_ms` for reactive fallback recovery
+    /// if a forced multi-slot doorway swap ever bypassed `0x0277_8520` while `Full Lock` is OFF.
+    home_exit_restore_target: Option<(Character, Vec<Item>)>,
+    /// Per-protagonist post-exit `GUARD_FLAG_HOME_THRESHOLD` deadline (ms) for the companion.
+    other_home_exit_guard_until: BTreeMap<String, u64>,
     /// Interiors observed while inside a saved Home (never scanned repeatedly as public gyms).
     home_interiors: BTreeSet<u64>,
     /// Automatically equip the saved Workout preset during workouts and restore after.
@@ -1665,6 +1680,9 @@ impl LockState {
             home_switch_mode: HomeSwitchMode::Both,
             home_only_sessions: BTreeMap::new(),
             other_in_home: BTreeMap::new(),
+            home_exit_guard_until_ms: 0,
+            home_exit_restore_target: None,
+            other_home_exit_guard_until: BTreeMap::new(),
             home_interiors: BTreeSet::new(),
             auto_workout: true,
             workout_mode: WorkoutMode::EquipmentAndGyms,
@@ -2288,10 +2306,36 @@ impl LockState {
         }
     }
 
+    /// Arms the 5-second post-exit `GUARD_FLAG_HOME_THRESHOLD` window so delayed GTA VI safehouse
+    /// doorway default-outfit swaps during restore streaming or hallway clearance are blocked at
+    /// frame 0 (and backed by `home_exit_restore_target` for reactive fallback).
+    fn arm_home_exit_guard(&mut self, who: Character, target: Vec<Item>) {
+        let now = self.core.borrow().now;
+        self.home_exit_guard_until_ms = now.saturating_add(HOME_EXIT_GUARD_MS);
+        self.home_exit_restore_target = (!target.is_empty()).then_some((who, target));
+    }
+
+    /// Clears the post-exit guard window (e.g. on re-entering Home, opening Wardrobe/Shop/menu,
+    /// character switch, or manual outfit/preset action).
+    fn clear_home_exit_guard(&mut self) {
+        self.home_exit_guard_until_ms = 0;
+        self.home_exit_restore_target = None;
+    }
+
+    /// True while `who` is inside the short post-Home-exit transition guard window.
+    fn is_home_exit_guard_active(&self, who: Character) -> bool {
+        self.auto_home_outside
+            && self.home_exit_guard_until_ms != 0
+            && self.core.borrow().now < self.home_exit_guard_until_ms
+            && self.home_exit_restore_target.as_ref().is_none_or(|(w, _)| *w == who)
+    }
+
     /// Auto-Switch at `pos`: `Some(true)` to switch to Home (inside any Home's 3D cylinder),
     /// `Some(false)` to switch to Outside (past every Home's cylinder plus the configured exit
-    /// buffer), `None` to stay (no Homes, no change, or inside the exit buffer band).
-    fn home_switch(&self, pos: Vec3) -> Option<bool> {
+    /// buffer, OR past the configured cylinder when GTA VI's safehouse doorway exit script just
+    /// fired a forced default-outfit swap), `None` to stay (no Homes, no change, or inside the
+    /// exit buffer band with no doorway swap).
+    fn home_switch_with_doorway(&self, pos: Vec3, doorway_swap: bool) -> Option<bool> {
         if self.homes.is_empty() {
             return None;
         }
@@ -2302,23 +2346,47 @@ impl LockState {
         let outside = self.homes.iter().all(|h| h.left_3d(pos, margin, z_tol, z_margin));
         match self.in_home_zone {
             Some(true) if outside => Some(false),
+            // Tightened Home Exit Buffer: once the player has ALREADY crossed past every Home's
+            // configured radius/height (`!inside`, inside the +6 m / +1 m exit buffer band) AND
+            // GTA VI's safehouse doorway exit script fires its forced default-outfit swap
+            // (intercepted at frame 0 by `detour_ped_apply`), complete the Home exit IMMEDIATELY
+            // instead of waiting another 6 metres! While still INSIDE any Home cylinder
+            // (`inside == true`, e.g. Apartment 202's landing), stay in the Home outfit.
+            Some(true) if !inside && doorway_swap => Some(false),
             Some(false) | None if inside => Some(true),
             None if outside => Some(false),
             _ => None,
         }
     }
 
+    #[cfg(test)]
+    fn home_switch(&self, pos: Vec3) -> Option<bool> {
+        self.home_switch_with_doorway(pos, false)
+    }
+
     /// Evaluates one Home <-> Outside transition for `who` at `pos`, respecting `home_switch_mode`
-    /// (`Both`, `HomeOnly` with live pre-home snapshot & restore, `OutsideOnly`) and
-    /// `home_exit_buffer`. Pure (no game calls) so every mode & edge case is unit-tested.
-    fn evaluate_home_switch(&mut self, who: Character, model: Model, cur_items: &[Item], pos: Vec3) -> HomeSwitchAction {
+    /// (`Both`, `HomeOnly` with live pre-home snapshot & restore, `OutsideOnly`),
+    /// `home_exit_buffer`, and optional frame-0 intercepted doorway exit swaps (`doorway_swap`).
+    /// Pure (no game calls) so every mode & edge case is unit-tested.
+    fn evaluate_home_switch_with_doorway(
+        &mut self,
+        who: Character,
+        model: Model,
+        cur_items: &[Item],
+        pos: Vec3,
+        doorway_swap: bool,
+    ) -> HomeSwitchAction {
         if !self.auto_home_outside {
             return HomeSwitchAction::None;
         }
-        let Some(now_home) = self.home_switch(pos) else {
+        let Some(now_home) = self.home_switch_with_doorway(pos, doorway_swap) else {
             return HomeSwitchAction::None;
         };
+        let was_home = self.in_home_zone == Some(true);
         self.in_home_zone = Some(now_home);
+        if now_home {
+            self.clear_home_exit_guard();
+        }
         match (self.home_switch_mode, now_home) {
             (HomeSwitchMode::Both, true) => {
                 let items = self.preset(who, PresetKind::Home);
@@ -2336,6 +2404,9 @@ impl LockState {
                 if items.is_empty() {
                     HomeSwitchAction::None
                 } else {
+                    if was_home {
+                        self.arm_home_exit_guard(who, items.clone());
+                    }
                     HomeSwitchAction::EquipPreset {
                         kind: PresetKind::Outside,
                         items,
@@ -2372,9 +2443,17 @@ impl LockState {
                     return HomeSwitchAction::None;
                 }
                 let target = self.merge_workout_target(model, cur_items, &sess.pre_home_items);
+                if was_home {
+                    self.arm_home_exit_guard(who, target.clone());
+                }
                 HomeSwitchAction::RestorePreHome { items: target }
             }
         }
+    }
+
+    #[cfg(test)]
+    fn evaluate_home_switch(&mut self, who: Character, model: Model, cur_items: &[Item], pos: Vec3) -> HomeSwitchAction {
+        self.evaluate_home_switch_with_doorway(who, model, cur_items, pos, false)
     }
 
     /// The Home `pos` is inside (the nearest one when several overlap), respecting Z elevation.
@@ -3281,7 +3360,7 @@ impl LockState {
         if self.full_lock || self.has_workout_session(who) || self.has_sleep_session(who) || minimal_outfit {
             flags |= shared::GUARD_FLAG_STRICT;
         }
-        if in_home_protected {
+        if in_home_protected || self.is_home_exit_guard_active(who) {
             flags |= shared::GUARD_FLAG_HOME_THRESHOLD;
         }
         if self.auto_workout && !self.preset(who, PresetKind::Workout).is_empty() {
@@ -3308,6 +3387,12 @@ impl LockState {
         let minimal_companion = self.keep_anchor_accessory
             && self.other_lead
             && (self.is_minimal_outfit(cur_items) || (in_home_protected && self.is_minimal_outfit(&home_preset)));
+        let in_other_home_exit_guard = self.other_lead
+            && self.auto_home_outside
+            && self
+                .other_home_exit_guard_until
+                .get(&other_who.key())
+                .is_some_and(|&until| self.core.borrow().now < until);
         if self.has_workout_session(other_who)
             || self.has_sleep_session(other_who)
             || (self.other_lead && (self.full_lock || in_switch_grace))
@@ -3315,7 +3400,7 @@ impl LockState {
         {
             flags |= shared::GUARD_FLAG_STRICT;
         }
-        if in_home_protected {
+        if in_home_protected || in_other_home_exit_guard {
             flags |= shared::GUARD_FLAG_HOME_THRESHOLD;
         }
         if self.auto_workout && !self.preset(other_who, PresetKind::Workout).is_empty() {
@@ -3624,7 +3709,9 @@ fn sync_character(g: &Game<'_>, state: &Rc<RefCell<LockState>>, live: Option<(Mo
             // + arm a 10 s post-switch enforcement window so GTA VI's switch script cannot reset a
             // naked Home companion back to default clothes!
             st.in_home_zone = None;
+            st.clear_home_exit_guard();
             st.other_in_home.remove(&old_who.key());
+            st.other_home_exit_guard_until.remove(&old_who.key());
             st.other = OtherWatch::default();
             let now = st.core.borrow().now;
             st.other_switch_grace_until = now.saturating_add(OTHER_SWITCH_GRACE_MS);
@@ -3703,6 +3790,9 @@ fn equip_preset_items_with_live(
         // Only manual F7 menu equips (`announce`) schedule a deferred store save.
         if !announce && (st.full_lock || st.slot_locks.iter().any(|&b| b)) {
             st.set_locked_items_in_memory(model, target.clone());
+        }
+        if !announce && st.is_home_exit_guard_active(Character::of(model)) {
+            st.home_exit_restore_target = Some((Character::of(model), target.clone()));
         }
         (target, changed)
     };
@@ -3806,10 +3896,14 @@ fn prewarm_next_preset(g: &Game<'_>, app: &App, who: Character, model: Model, cu
     }
     let candidates: Vec<(String, u8, Vec<Item>)> = {
         let mut st = app.lock.borrow_mut();
-        if now.saturating_sub(st.last_prewarm_ms) < PREWARM_INTERVAL_MS
-            || now.saturating_sub(st.last_apply_ms) < PREWARM_SETTLE_MS
-            || now.saturating_sub(st.last_outfit_change_ms) < PREWARM_SETTLE_MS
-        {
+        if now.saturating_sub(st.last_prewarm_ms) < PREWARM_INTERVAL_MS {
+            return;
+        }
+        let settled_full = now.saturating_sub(st.last_apply_ms) >= PREWARM_SETTLE_MS
+            && now.saturating_sub(st.last_outfit_change_ms) >= PREWARM_SETTLE_MS;
+        let settled_home_only = now.saturating_sub(st.last_apply_ms) >= HOME_ONLY_PREWARM_SETTLE_MS
+            && now.saturating_sub(st.last_outfit_change_ms) >= HOME_ONLY_PREWARM_SETTLE_MS;
+        if !settled_full && !settled_home_only {
             return;
         }
         let prepared_len = app.core.borrow().prepared_len();
@@ -3821,15 +3915,15 @@ fn prewarm_next_preset(g: &Game<'_>, app: &App, who: Character, model: Model, cu
                 Some(true) => match st.home_switch_mode {
                     HomeSwitchMode::HomeOnly => {
                         if let Some(sess) = st.home_only_sessions.get(&key) {
-                            if !sess.pre_home_items.is_empty()
-                                && st.should_prewarm_slot(&key, PREWARM_TAG_HOME_ONLY_RESTORE, prepared_len)
-                            {
+                            if !sess.pre_home_items.is_empty() {
                                 let target = st.merge_workout_target(model, cur_items, &sess.pre_home_items);
-                                out.push((key.clone(), PREWARM_TAG_HOME_ONLY_RESTORE, target));
+                                if !app.core.borrow().has_prepared(&target) {
+                                    out.push((key.clone(), PREWARM_TAG_HOME_ONLY_RESTORE, target));
+                                }
                             }
                         }
                     }
-                    HomeSwitchMode::Both | HomeSwitchMode::OutsideOnly => {
+                    HomeSwitchMode::Both | HomeSwitchMode::OutsideOnly if settled_full => {
                         let slot_tag = PresetKind::Outside as u8;
                         let preset = st.preset(who, PresetKind::Outside);
                         if !preset.is_empty() && st.should_prewarm_slot(&key, slot_tag, prepared_len) {
@@ -3839,8 +3933,9 @@ fn prewarm_next_preset(g: &Game<'_>, app: &App, who: Character, model: Model, cu
                             }
                         }
                     }
+                    HomeSwitchMode::Both | HomeSwitchMode::OutsideOnly => {}
                 },
-                Some(false) | None => {
+                Some(false) | None if settled_full => {
                     let kind = match st.home_switch_mode {
                         HomeSwitchMode::Both | HomeSwitchMode::HomeOnly => PresetKind::Home,
                         HomeSwitchMode::OutsideOnly => PresetKind::Outside,
@@ -3854,10 +3949,11 @@ fn prewarm_next_preset(g: &Game<'_>, app: &App, who: Character, model: Model, cu
                         }
                     }
                 }
+                Some(false) | None => {}
             }
         }
         // 2. Next Workout or post-Workout restore target.
-        if st.auto_workout {
+        if settled_full && st.auto_workout {
             if let Some(sess) = st.workout_sessions.get(&key) {
                 if !sess.restore_items.is_empty()
                     && st.should_prewarm_slot(&key, PREWARM_TAG_WORKOUT_RESTORE, prepared_len)
@@ -3877,7 +3973,7 @@ fn prewarm_next_preset(g: &Game<'_>, app: &App, who: Character, model: Model, cu
             }
         }
         // 3. Next Sleepwear or post-Sleep restore target.
-        if st.auto_sleepwear {
+        if settled_full && st.auto_sleepwear {
             if let Some(sess) = st.sleep_sessions.get(&key) {
                 if !sess.restore_items.is_empty()
                     && st.should_prewarm_slot(&key, PREWARM_TAG_SLEEP_RESTORE, prepared_len)
@@ -4148,6 +4244,9 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         }
     };
     let suppress_ui = wardrobe_open || viper::host::any_menu_blocking();
+    if suppress_ui {
+        state.borrow_mut().clear_home_exit_guard();
+    }
     if in_cooldown {
         sync_player_apply_guard(state, me_addr, Character::of(model), suppress_ui, cur_items);
         return false;
@@ -4172,6 +4271,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
             WorkoutAction::EquipWorkout { items, trigger } => {
                 {
                     let mut st = state.borrow_mut();
+                    st.clear_home_exit_guard();
                     st.cancel_sleep_session_for(who);
                     if matches!(trigger, WorkoutTrigger::Activity | WorkoutTrigger::GameGymSwap) {
                         st.last_player_workout_context = Some((signals.interior_hash, signals.pos));
@@ -4201,7 +4301,13 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                     let mut st = state.borrow_mut();
                     st.last_player_workout_context = None;
                     if let Some(now_home) = update_home_zone {
+                        let was_home = st.in_home_zone == Some(true);
                         st.in_home_zone = Some(now_home);
+                        if was_home && !now_home {
+                            st.arm_home_exit_guard(who, items.clone());
+                        } else if now_home {
+                            st.clear_home_exit_guard();
+                        }
                         if st.home_switch_mode != HomeSwitchMode::HomeOnly
                             && (st.full_lock || st.slot_locks.iter().any(|&b| b))
                         {
@@ -4248,6 +4354,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         let action = state.borrow_mut().evaluate_sleep(who, model, cur_items, signals);
         match action {
             SleepAction::EquipSleepwear { items, trigger } => {
+                state.borrow_mut().clear_home_exit_guard();
                 sync_player_apply_guard(state, me_addr, who, suppress_ui, cur_items);
                 viper::log!("outfit-lock: auto-switch -> {} Sleepwear ({})", who.name(), trigger.name());
                 if items != cur_items {
@@ -4271,7 +4378,13 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                 {
                     let mut st = state.borrow_mut();
                     if let Some(now_home) = update_home_zone {
+                        let was_home = st.in_home_zone == Some(true);
                         st.in_home_zone = Some(now_home);
+                        if was_home && !now_home {
+                            st.arm_home_exit_guard(who, items.clone());
+                        } else if now_home {
+                            st.clear_home_exit_guard();
+                        }
                         if st.home_switch_mode != HomeSwitchMode::HomeOnly
                             && (st.full_lock || st.slot_locks.iter().any(|&b| b))
                         {
@@ -4297,13 +4410,29 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
     }
 
     // Auto-switch Home <-> Outside preset (respecting 3D Z elevation, HomeSwitchMode, and Exit Buffer).
+    let intercepted_doorway = shared::take_intercepted_player_home_doorway();
     if auto_home {
         if let Ok(pos) = me.position() {
+            let mut doorway_swap = intercepted_doorway;
+            if !doorway_swap && !suppress_ui {
+                let looks_forced_in_home = {
+                    let st = state.borrow();
+                    st.in_home_zone == Some(true)
+                        && st.home_switch_mode != HomeSwitchMode::OutsideOnly
+                        && st.is_forced_multi_slot_swap(&prev_player_items, cur_items)
+                };
+                if looks_forced_in_home {
+                    let live_special = collect_live_special_events(g, state, me, cur_items, true, active_scenes, true);
+                    if !state.borrow().special_allowed_for(cur_items, live_special) {
+                        doorway_swap = true;
+                    }
+                }
+            }
             let (action, summary) = {
                 let mut st = state.borrow_mut();
                 st.refresh_preset_slots_for(who, PresetKind::Home);
                 st.refresh_preset_slots_for(who, PresetKind::Outside);
-                let act = st.evaluate_home_switch(who, model, cur_items, pos);
+                let act = st.evaluate_home_switch_with_doorway(who, model, cur_items, pos, doorway_swap);
                 let sum = if !matches!(act, HomeSwitchAction::None) {
                     st.homes_summary(pos)
                 } else {
@@ -4333,6 +4462,21 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                         pos.z,
                         summary
                     );
+                    // Pin `pre_home_items` into `Core::prepared` RIGHT NOW before applying Home:
+                    // every piece of `pre_home_items` is already resident in RAGE9 streaming memory
+                    // (0 ms disk I/O), so crossing back out of Home restores it instantaneously!
+                    let pre_home = {
+                        let st = state.borrow();
+                        st.home_only_sessions
+                            .get(&who.key())
+                            .map(|s| s.pre_home_items.clone())
+                            .unwrap_or_default()
+                    };
+                    if !pre_home.is_empty() && !app.core.borrow().has_prepared(&pre_home) {
+                        if shared::prewarm(g, &app.core, pre_home) {
+                            state.borrow_mut().mark_prewarmed_slot(&who.key(), PREWARM_TAG_HOME_ONLY_RESTORE);
+                        }
+                    }
                     if items != cur_items {
                         let _ = apply_items(g, app, items, false, true, PresetKind::Home.name());
                         return true;
@@ -4358,21 +4502,28 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         }
     }
 
-    // Fallback guard when Full Lock is OFF while inside a Home zone: if GTA VI's doorway
-    // forced-clothing threshold ever bypassed the `0x02778520` detour and replaced a bare/Home
-    // outfit with multi-slot default clothes, restore the pre-warmed Home preset immediately
-    // (never touches 1-2 item quick-gear or Wardrobe edits).
+    // Fallback guard when Full Lock is OFF while inside a Home zone OR within the 5 s post-exit
+    // transition guard window: if GTA VI's doorway forced-clothing threshold ever bypassed the
+    // `0x02778520` detour and replaced a Home or freshly-restored exit outfit with multi-slot
+    // default clothes, restore the pre-warmed target immediately (never touches 1-2 item quick-gear
+    // or Wardrobe edits).
     if !full_lock && !has_slot_locks && auto_home && !suppress_ui {
-        let home_restore: Option<Vec<Item>> = {
+        let fallback_restore: Option<(Vec<Item>, &'static str)> = {
             let mut st = state.borrow_mut();
-            if st.in_home_zone == Some(true)
-                && st.home_switch_mode != HomeSwitchMode::OutsideOnly
-                && st.is_forced_multi_slot_swap(&prev_player_items, cur_items)
-            {
-                let preset = st.preset(who, PresetKind::Home);
-                if !preset.is_empty() {
-                    let (target, changed) = plan_preset_equip(&mut st, model, cur_items, preset);
-                    changed.then_some(target)
+            if st.is_forced_multi_slot_swap(&prev_player_items, cur_items) {
+                if st.in_home_zone == Some(true) && st.home_switch_mode != HomeSwitchMode::OutsideOnly {
+                    let preset = st.preset(who, PresetKind::Home);
+                    if !preset.is_empty() {
+                        let (target, changed) = plan_preset_equip(&mut st, model, cur_items, preset);
+                        changed.then_some((target, PresetKind::Home.name()))
+                    } else {
+                        None
+                    }
+                } else if st.is_home_exit_guard_active(who) {
+                    st.home_exit_restore_target
+                        .as_ref()
+                        .filter(|(target_who, target)| *target_who == who && !target.is_empty() && target.as_slice() != cur_items)
+                        .map(|(_, target)| (target.clone(), "previous outfit"))
                 } else {
                     None
                 }
@@ -4380,11 +4531,11 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                 None
             }
         };
-        if let Some(target) = home_restore {
+        if let Some((target, reason)) = fallback_restore {
             let live_special = collect_live_special_events(g, state, me, cur_items, true, active_scenes, true);
             if !state.borrow().special_allowed_for(cur_items, live_special) {
-                viper::log!("outfit-lock: blocked forced doorway default swap inside Home; restoring Home");
-                let _ = apply_items(g, app, target, false, false, PresetKind::Home.name());
+                viper::log!("outfit-lock: blocked forced doorway default swap; restoring {reason}");
+                let _ = apply_items(g, app, target, false, false, reason);
                 return true;
             }
         }
@@ -4647,7 +4798,13 @@ impl LockState {
     ///   leave them alone (so hats/glasses/masks and native outfits stay untouched).
     /// - In `HomeOnly` mode outside Home and `OutsideOnly` mode inside Home, never falls through
     ///   to stale `lead_locks`.
-    fn other_lead_decision(&mut self, who: Character, cur: &[Item], pos: Option<Vec3>) -> Option<OtherDecision> {
+    fn other_lead_decision_with_doorway(
+        &mut self,
+        who: Character,
+        cur: &[Item],
+        pos: Option<Vec3>,
+        doorway_swap: bool,
+    ) -> Option<OtherDecision> {
         let has_lock = self.full_lock || self.slot_locks.iter().any(|&b| b);
         if self.auto_home_outside && !self.homes.is_empty() {
             if let Some(p) = pos {
@@ -4660,15 +4817,22 @@ impl LockState {
                 let prev_home = self.other_in_home.get(&key).copied();
                 let now_home = if inside {
                     Some(true)
-                } else if outside {
+                } else if outside || (prev_home == Some(true) && doorway_swap) {
                     Some(false)
                 } else {
                     prev_home
                 };
                 let transitioned = now_home.is_some() && now_home != prev_home;
-                let in_switch_grace = self.core.borrow().now < self.other_switch_grace_until;
+                let now_ms = self.core.borrow().now;
+                let in_switch_grace = now_ms < self.other_switch_grace_until;
                 if let Some(h) = now_home {
                     self.other_in_home.insert(key.clone(), h);
+                    if h {
+                        self.other_home_exit_guard_until.remove(&key);
+                    } else if prev_home == Some(true) {
+                        self.other_home_exit_guard_until
+                            .insert(key.clone(), now_ms.saturating_add(HOME_EXIT_GUARD_MS));
+                    }
                 }
                 return match (self.home_switch_mode, now_home) {
                     (HomeSwitchMode::Both, Some(home)) => {
@@ -4852,8 +5016,14 @@ impl LockState {
             pos,
             workout_activity,
             false,
+            false,
             live_special,
         )
+    }
+
+    #[cfg(test)]
+    fn other_lead_decision(&mut self, who: Character, cur: &[Item], pos: Option<Vec3>) -> Option<OtherDecision> {
+        self.other_lead_decision_with_doorway(who, cur, pos, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4866,6 +5036,7 @@ impl LockState {
         pos: Option<Vec3>,
         workout_activity: bool,
         sleep_activity: bool,
+        doorway_swap: bool,
         live_special: SpecialEvents,
     ) -> Option<(Vec<Item>, &'static str, bool)> {
         self.refresh_live_piece_slots_for(cur);
@@ -4965,7 +5136,7 @@ impl LockState {
         if !self.other_lead {
             return None;
         }
-        match self.other_lead_decision(other_who, cur, pos)? {
+        match self.other_lead_decision_with_doorway(other_who, cur, pos, doorway_swap)? {
             OtherDecision::ZoneTransition { items, reason } => {
                 self.refresh_live_piece_slots_for(&items);
                 if self.special_allowed_for(cur, live_special) {
@@ -5047,6 +5218,7 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
         || shared::take_intercepted_companion_workout()
         || (active_scenes_workout && state.borrow().is_wearing_sports_outfit(&cur));
     let sleep_activity = shared::take_intercepted_companion_sleep();
+    let companion_doorway = shared::take_intercepted_companion_home_doorway();
     let mut other_live_special = collect_live_special_events(g, state, ped, &cur, false, &[], false);
     other_live_special.sleep |= other_wearing_sleep;
     let (target, reason) = {
@@ -5073,6 +5245,7 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
             pos,
             workout_activity,
             sleep_activity,
+            companion_doorway,
             other_live_special,
         );
         shared::update_apply_guard_companion(addr, st.companion_guard_flags(other_who, &cur), &cur);
@@ -5691,6 +5864,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                     st.cancel_workout_session_for(who, true);
                     st.cancel_sleep_session_for(who);
                     st.home_only_sessions.remove(&who.key());
+                    st.clear_home_exit_guard();
                 }
                 equip_preset_items(g, app, model, items, true, kind.name())?;
             }
@@ -5845,9 +6019,11 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 let mut st = app.lock.borrow_mut();
                 st.auto_home_outside = on;
                 st.in_home_zone = None;
+                st.clear_home_exit_guard();
                 if !on {
                     st.home_only_sessions.clear();
                     st.other_in_home.clear();
+                    st.other_home_exit_guard_until.clear();
                 }
                 st.save(g);
             }
@@ -5867,8 +6043,10 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 let mut st = app.lock.borrow_mut();
                 st.home_switch_mode = st.home_switch_mode.next();
                 st.in_home_zone = None;
+                st.clear_home_exit_guard();
                 st.home_only_sessions.clear();
                 st.other_in_home.clear();
+                st.other_home_exit_guard_until.clear();
                 st.save(g);
                 st.save_setting(g, SETTING_HOME_SWITCH_MODE, st.home_switch_mode.key());
                 st.home_switch_mode
@@ -6047,6 +6225,7 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                     st.cancel_all_workout_sessions(true);
                     st.cancel_all_sleep_sessions();
                 }
+                st.clear_home_exit_guard();
                 snapshot_current(g, &mut st)?
             };
             let _ = g.notify(&TR.n("lock.resnapshotted", count as u64, &[]));
@@ -6124,7 +6303,9 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 st.locked_model = None;
                 st.lead_locks.clear();
                 st.home_only_sessions.clear();
+                st.clear_home_exit_guard();
                 st.other_in_home.clear();
+                st.other_home_exit_guard_until.clear();
                 st.cancel_all_workout_sessions(true);
                 st.cancel_all_sleep_sessions();
                 st.keep_locked_sets();
@@ -9249,6 +9430,7 @@ mod tests {
                 Some(bed_pos),
                 false,
                 true,
+                false,
                 SpecialEvents::default(),
             )
             .expect("companion Lucia must auto-switch into her Sleepwear preset");
@@ -9308,6 +9490,7 @@ mod tests {
                 &default_clothes,
                 None,
                 Some(home_pos),
+                false,
                 false,
                 false,
                 SpecialEvents::default(),
@@ -9402,5 +9585,254 @@ mod tests {
                 kind
             );
         }
+    }
+
+    #[test]
+    fn home_only_exit_buffer_tightens_on_doorway_swap_and_keeps_post_exit_guard() {
+        let mut core = Core::default();
+        let body = item(0x1001, 0);
+        let hair = item(0x1002, 0);
+        let street_shirt = item(0x2001, 0);
+        let street_pants = item(0x3001, 0);
+        let street_shoes = item(0x4001, 0);
+        let home_shirt = item(0x2002, 0);
+        let home_shorts = item(0x3002, 0);
+        let def_shirt = item(0x2099, 0);
+        let def_pants = item(0x3099, 0);
+        let def_shoes = item(0x4099, 0);
+        let hat = item(0x6001, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (body.hash, 0x0000_0001),
+            (hair.hash, 0x864B_03AE),
+            (street_shirt.hash, 0xB717_4333),
+            (street_pants.hash, 0x1D4C_528A),
+            (street_shoes.hash, 0xD7C6_BADD),
+            (home_shirt.hash, 0x3F50_F104),
+            (home_shorts.hash, 0x9173_11A8),
+            (def_shirt.hash, 0xB717_4333),
+            (def_pants.hash, 0x1D4C_528A),
+            (def_shoes.hash, 0xD7C6_BADD),
+            (hat.hash, 0x9925_C067),
+        ]);
+        core.now = 10_000;
+        let core_rc = Rc::new(RefCell::new(core));
+        let mut st = LockState::new(Rc::clone(&core_rc));
+        st.auto_home_outside = true;
+        st.home_switch_mode = HomeSwitchMode::HomeOnly; // Home Restore ON, Outside Outfit OFF
+        st.home_exit_buffer = true; // +6 m exit buffer
+        st.full_lock = false;
+        st.homes.push(Home {
+            pos: Vec3::new(100.0, 200.0, 30.0),
+            radius: 5.0,
+        });
+
+        let mut street = vec![body, hair, street_shirt, street_pants, street_shoes];
+        street.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut home_outfit = vec![body, hair, home_shirt, home_shorts];
+        home_outfit.sort_unstable_by_key(|i| (i.hash, i.variant));
+        st.refresh_piece_slots_for(&street);
+        st.refresh_piece_slots_for(&home_outfit);
+        st.set_preset(Character::Jason, PresetKind::Home, home_outfit.clone());
+
+        let inside_pos = Vec3::new(103.0, 200.0, 30.0); // 3 m < 5 m radius
+        let buffer_pos = Vec3::new(106.5, 200.0, 30.0); // 6.5 m: inside +6 m exit buffer (5..=11 m)
+
+        // 1. Enter Home wearing street outfit -> captures street, equips Home preset.
+        st.in_home_zone = Some(false);
+        assert_eq!(
+            st.evaluate_home_switch_with_doorway(Character::Jason, LEAD_MAN, &street, inside_pos, false),
+            HomeSwitchAction::EquipHomeOnly {
+                items: home_outfit.clone()
+            }
+        );
+        assert_eq!(st.in_home_zone, Some(true));
+
+        // 2. Still INSIDE the Home cylinder (`3 m < 5 m`, e.g. Apartment 202 balcony/landing):
+        //    even if GTA VI fires a doorway default swap, stay in Home outfit (do NOT exit early).
+        assert_eq!(
+            st.evaluate_home_switch_with_doorway(Character::Jason, LEAD_MAN, &home_outfit, inside_pos, true),
+            HomeSwitchAction::None
+        );
+        assert_eq!(st.in_home_zone, Some(true));
+
+        // 3. Past radius (`6.5 m`, inside the +6 m exit buffer) with NO doorway swap:
+        //    normal hysteresis holds so standing near the boundary never flip-flops.
+        assert_eq!(
+            st.evaluate_home_switch_with_doorway(Character::Jason, LEAD_MAN, &home_outfit, buffer_pos, false),
+            HomeSwitchAction::None
+        );
+        assert_eq!(st.in_home_zone, Some(true));
+
+        // 4. Past radius (`6.5 m`, inside the +6 m exit buffer) AND GTA VI's doorway exit script
+        //    fires a forced default swap (intercepted at frame 0): IMMEDIATELY restores the original
+        //    street outfit instead of waiting another 6 m (1–2 s)!
+        core_rc.borrow_mut().now = 20_000;
+        assert_eq!(
+            st.evaluate_home_switch_with_doorway(Character::Jason, LEAD_MAN, &home_outfit, buffer_pos, true),
+            HomeSwitchAction::RestorePreHome { items: street.clone() }
+        );
+        assert_eq!(st.in_home_zone, Some(false));
+
+        // 5. Post-exit guard window (`HOME_EXIT_GUARD_MS = 5 s`): EVEN WITH `Full Lock` OFF and
+        //    clothed `street` restored (`!is_minimal_outfit`), `GUARD_FLAG_HOME_THRESHOLD` stays
+        //    armed so delayed GTA VI doorway/hallway default swaps are blocked at frame 0!
+        let exit_flags = st.player_guard_flags(Character::Jason, &street);
+        assert_ne!(
+            exit_flags & shared::GUARD_FLAG_HOME_THRESHOLD,
+            0,
+            "GUARD_FLAG_HOME_THRESHOLD must stay armed during post-exit transition window"
+        );
+        assert_eq!(st.home_exit_restore_target, Some((Character::Jason, street.clone())));
+
+        let cur_hashes: Vec<u32> = street.iter().map(|i| i.hash).collect();
+        let forced_default = [
+            (body.hash, shared::GuardItemKind::Other),
+            (def_shirt.hash, shared::GuardItemKind::CoreShirt),
+            (def_pants.hash, shared::GuardItemKind::CorePants),
+            (def_shoes.hash, shared::GuardItemKind::CoreShoes),
+        ];
+        let allow_all = st.guard_allow_mask();
+        assert_eq!(
+            shared::guard_should_block(exit_flags, false, allow_all, 0xAABB_CCDD, 0, &cur_hashes, Some(&forced_default)),
+            (true, false),
+            "delayed GTA VI default-outfit swap right after leaving Home must be blocked at frame 0"
+        );
+
+        // Quick-gear (`mode != 0` or hat), single-slot edits, and Wardrobe/menus STILL pass through!
+        let quick_hat = [(hat.hash, shared::GuardItemKind::QuickGear)];
+        assert_eq!(
+            shared::guard_should_block(exit_flags, false, allow_all, 0x1111, 1, &cur_hashes, Some(&quick_hat)),
+            (false, false)
+        );
+        assert_eq!(
+            shared::guard_should_block(exit_flags, false, allow_all, 0x1111, 0, &cur_hashes, Some(&quick_hat)),
+            (false, false)
+        );
+        let single_shirt = [(def_shirt.hash, shared::GuardItemKind::CoreShirt)];
+        assert_eq!(
+            shared::guard_should_block(exit_flags, false, allow_all, 0x2222, 0, &cur_hashes, Some(&single_shirt)),
+            (false, false)
+        );
+        assert_eq!(
+            shared::guard_should_block(exit_flags, true, allow_all, 0xAABB_CCDD, 0, &cur_hashes, Some(&forced_default)),
+            (false, false),
+            "Wardrobe / Appearance Menu / VIper menu must always pass through during post-exit window"
+        );
+
+        // 6. After `HOME_EXIT_GUARD_MS` expires, `GUARD_FLAG_HOME_THRESHOLD` cleanly drops back to 0.
+        core_rc.borrow_mut().now = 20_000 + HOME_EXIT_GUARD_MS;
+        assert_eq!(
+            st.player_guard_flags(Character::Jason, &street) & shared::GUARD_FLAG_HOME_THRESHOLD,
+            0,
+            "post-exit guard must expire cleanly after HOME_EXIT_GUARD_MS"
+        );
+    }
+
+    #[test]
+    fn home_exit_guard_covers_exact_buffer_off_both_mode_and_companion() {
+        let mut core = Core::default();
+        let body = item(0x1001, 0);
+        let shirt_a = item(0x2001, 0);
+        let pants_a = item(0x3001, 0);
+        let shirt_b = item(0x2002, 0);
+        let pants_b = item(0x3002, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (body.hash, 0x0000_0001),
+            (shirt_a.hash, 0xB717_4333),
+            (pants_a.hash, 0x1D4C_528A),
+            (shirt_b.hash, 0xB717_4333),
+            (pants_b.hash, 0x1D4C_528A),
+        ]);
+        core.now = 5_000;
+        let core_rc = Rc::new(RefCell::new(core));
+        let mut st = LockState::new(Rc::clone(&core_rc));
+        st.auto_home_outside = true;
+        st.full_lock = false;
+        st.homes.push(Home {
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            radius: 5.0,
+        });
+        let street = vec![body, shirt_a, pants_a];
+        let home_outfit = vec![body, shirt_b, pants_b];
+        st.refresh_piece_slots_for(&street);
+        st.refresh_piece_slots_for(&home_outfit);
+        st.set_preset(Character::Jason, PresetKind::Home, home_outfit.clone());
+        st.set_preset(Character::Jason, PresetKind::Outside, street.clone());
+        st.set_preset(Character::Lucia, PresetKind::Home, home_outfit.clone());
+
+        // 1. HomeOnly with Exit Buffer OFF (0 m exact): crossing 5.1 m restores street & arms guard.
+        st.home_switch_mode = HomeSwitchMode::HomeOnly;
+        st.home_exit_buffer = false;
+        st.in_home_zone = Some(false);
+        let _ = st.evaluate_home_switch(Character::Jason, LEAD_MAN, &street, Vec3::new(2.0, 0.0, 0.0));
+        assert_eq!(
+            st.evaluate_home_switch(Character::Jason, LEAD_MAN, &home_outfit, Vec3::new(5.1, 0.0, 0.0)),
+            HomeSwitchAction::RestorePreHome { items: street.clone() }
+        );
+        assert_ne!(
+            st.player_guard_flags(Character::Jason, &street) & shared::GUARD_FLAG_HOME_THRESHOLD,
+            0
+        );
+        // Re-entering Home immediately clears the post-exit guard target.
+        let _ = st.evaluate_home_switch(Character::Jason, LEAD_MAN, &street, Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(st.home_exit_restore_target, None);
+
+        // 2. Both mode (Outside preset ON) with Exit Buffer ON: exiting past radius + doorway swap
+        //    equips Outside and arms the 5 s post-exit guard window.
+        st.home_switch_mode = HomeSwitchMode::Both;
+        st.home_exit_buffer = true;
+        st.in_home_zone = Some(true);
+        core_rc.borrow_mut().now = 30_000;
+        assert_eq!(
+            st.evaluate_home_switch_with_doorway(
+                Character::Jason,
+                LEAD_MAN,
+                &home_outfit,
+                Vec3::new(7.0, 0.0, 0.0),
+                true,
+            ),
+            HomeSwitchAction::EquipPreset {
+                kind: PresetKind::Outside,
+                items: street.clone(),
+            }
+        );
+        assert_ne!(
+            st.player_guard_flags(Character::Jason, &street) & shared::GUARD_FLAG_HOME_THRESHOLD,
+            0
+        );
+
+        // 3. Companion protagonist (`HomeOnly` + `other_lead`): doorway swap inside exit buffer
+        //    immediately restores Lucia's pre-home outfit and arms companion post-exit guard!
+        st.other_lead = true;
+        st.home_switch_mode = HomeSwitchMode::HomeOnly;
+        st.home_exit_buffer = true;
+        st.other_in_home.clear();
+        st.home_only_sessions.clear();
+        core_rc.borrow_mut().now = 50_000;
+        assert_eq!(
+            st.other_lead_decision_with_doorway(Character::Lucia, &street, Some(Vec3::new(2.0, 0.0, 0.0)), false),
+            Some(OtherDecision::ZoneTransition {
+                items: home_outfit.clone(),
+                reason: "Home",
+            })
+        );
+        assert_eq!(
+            st.other_lead_decision_with_doorway(Character::Lucia, &home_outfit, Some(Vec3::new(7.0, 0.0, 0.0)), true),
+            Some(OtherDecision::ZoneTransition {
+                items: street.clone(),
+                reason: "previous outfit",
+            })
+        );
+        assert_ne!(
+            st.companion_guard_flags(Character::Lucia, &street) & shared::GUARD_FLAG_HOME_THRESHOLD,
+            0,
+            "companion must keep GUARD_FLAG_HOME_THRESHOLD armed during post-exit window"
+        );
+        core_rc.borrow_mut().now = 50_000 + HOME_EXIT_GUARD_MS;
+        assert_eq!(
+            st.companion_guard_flags(Character::Lucia, &street) & shared::GUARD_FLAG_HOME_THRESHOLD,
+            0,
+            "companion post-exit guard must expire cleanly after HOME_EXIT_GUARD_MS"
+        );
     }
 }

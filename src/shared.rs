@@ -1300,6 +1300,8 @@ static INTERCEPTED_PLAYER_WORKOUT: AtomicBool = AtomicBool::new(false);
 static INTERCEPTED_COMPANION_WORKOUT: AtomicBool = AtomicBool::new(false);
 static INTERCEPTED_PLAYER_SLEEP: AtomicBool = AtomicBool::new(false);
 static INTERCEPTED_COMPANION_SLEEP: AtomicBool = AtomicBool::new(false);
+static INTERCEPTED_PLAYER_HOME_DOORWAY: AtomicBool = AtomicBool::new(false);
+static INTERCEPTED_COMPANION_HOME_DOORWAY: AtomicBool = AtomicBool::new(false);
 static GUARD_BLOCKED_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
@@ -1612,6 +1614,14 @@ pub fn take_intercepted_companion_sleep() -> bool {
     INTERCEPTED_COMPANION_SLEEP.swap(false, Ordering::AcqRel)
 }
 
+pub fn take_intercepted_player_home_doorway() -> bool {
+    INTERCEPTED_PLAYER_HOME_DOORWAY.swap(false, Ordering::AcqRel)
+}
+
+pub fn take_intercepted_companion_home_doorway() -> bool {
+    INTERCEPTED_COMPANION_HOME_DOORWAY.swap(false, Ordering::AcqRel)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn guard_blocked_count() -> usize {
     GUARD_BLOCKED_TOTAL.load(Ordering::Relaxed)
@@ -1623,6 +1633,8 @@ pub fn deactivate_apply_guard() {
     GUARD_PLAYER_FLAGS.store(0, Ordering::Release);
     GUARD_COMPANION_ADDR.store(0, Ordering::Release);
     GUARD_COMPANION_FLAGS.store(0, Ordering::Release);
+    INTERCEPTED_PLAYER_HOME_DOORWAY.store(false, Ordering::Release);
+    INTERCEPTED_COMPANION_HOME_DOORWAY.store(false, Ordering::Release);
 }
 
 /// Classification of the entry bytes at `PED_APPLY_RVA` (`0x0277_8520`) so `outfit-lock` installs
@@ -2065,6 +2077,12 @@ extern "C" fn detour_ped_apply(
                 INTERCEPTED_PLAYER_SLEEP.store(true, Ordering::Release);
             } else {
                 INTERCEPTED_COMPANION_SLEEP.store(true, Ordering::Release);
+            }
+        } else if (flags & GUARD_FLAG_HOME_THRESHOLD) != 0 {
+            if is_player {
+                INTERCEPTED_PLAYER_HOME_DOORWAY.store(true, Ordering::Release);
+            } else {
+                INTERCEPTED_COMPANION_HOME_DOORWAY.store(true, Ordering::Release);
             }
         }
         return true;
@@ -2726,8 +2744,12 @@ fn apply_prepared(
                 return Ok(());
             }
             let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request_id(req_id, ped_handle);
-            if applied && ped.is_none() {
-                update_apply_guard_player_items(&accepted);
+            if applied {
+                if ped.is_none() {
+                    update_apply_guard_player_items(&accepted);
+                } else {
+                    update_apply_guard_companion_items(&accepted);
+                }
             }
             let res = if applied { Ok(accepted) } else { Err(Error::EntityGone) };
             finish(g, &core_done, gen, done, res);
@@ -2803,6 +2825,8 @@ fn stream(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, ped: Option<ScriptHa
             if applied {
                 if ped.is_none() {
                     update_apply_guard_player_items(&accepted);
+                } else {
+                    update_apply_guard_companion_items(&accepted);
                 }
                 let evicted = core_done.borrow_mut().insert_prepared(
                     PreparedOutfit {

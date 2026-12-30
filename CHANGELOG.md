@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.22-beta.4
+
+- **Fixed: 1–2 second default-outfit flash when exiting Home with `Home Only (Restore Previous)` and tightened the Home Exit Buffer switch.**
+  - **5-second post-exit `GUARD_FLAG_HOME_THRESHOLD` guard window (`HOME_EXIT_GUARD_MS`)**: previously, `GUARD_FLAG_HOME_THRESHOLD` dropped to `0` on the exact tick `in_home_zone` flipped `true -> false` (even before `apply_items` finished streaming or during the post-apply cooldown), allowing GTA VI's safehouse doorway/hallway forced default-outfit swap (`Ped_ApplyOutfitRequest`) to slip through for 1–2 seconds before the original outfit finished restoring. `GUARD_FLAG_HOME_THRESHOLD` now stays armed for 5 seconds after exiting Home (for both player and companion, across `Home Only`, `Home & Outside`, `Outside Only`, and post-Workout/Sleep safehouse exits) and backs it with a reactive fallback restore — while still passing through quick-gear (`mode != 0`), single-slot edits, Wardrobe/Shop, Appearance Menu, VIper menus, and allowed Shower/Towel/Swim/Sleep transitions (and clearing immediately whenever a menu/wardrobe opens or a manual outfit action runs).
+  - **Instant `Home Only` (`Home Restore`) pre-warm pinning on Home entry**: entering Home in `Home Only` mode now immediately pins `pre_home_items` into `Core::prepared` *before* applying the Home preset (while every drawable is already resident in RAGE9 streaming memory — ~0.2 ms, zero disk I/O, no 6.5 s wait), and `prewarm_next_preset` tracks `Core::has_prepared(&target)` with a fast `1.2 s` settle window if hair/tattoos/piercings change inside Home — eliminating 1–2 s cold streaming on exit.
+  - **Doorway-assisted exit inside the Home Exit Buffer band**: when `detour_ped_apply` intercepts GTA VI's forced safehouse doorway default-outfit swap at frame 0 (`INTERCEPTED_PLAYER_HOME_DOORWAY` / `INTERCEPTED_COMPANION_HOME_DOORWAY`), if the player has already stepped past their configured Home radius/height (`!inside`, inside the `+6 m` / `+1 m` exit buffer band), Outfit Lock immediately completes the `Restore Previous` / `Outside` switch on that tick instead of waiting another 6 metres — while still keeping the Home outfit with zero flash whenever the player is still inside the Home cylinder (e.g. Apartment 202's landing) and preserving full `+6 m` hysteresis when no doorway swap occurs.
+
 ## v0.5.22-beta.3
 
 - **Fixed: Sleepwear preset not switching / not kept into the next morning (GTA VI dressing Jason/Lucia in default morning underwear or underwear + shirt).**
