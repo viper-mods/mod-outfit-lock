@@ -18,6 +18,7 @@ use viper::menu::{Event, Menu, Page, Row};
 use viper::{Error, Game, Model, Ped, Result, Vec3};
 
 use crate::shared::{self, decode_items, encode_items, Core, Keeper, StateStore};
+use crate::wardrobe_fix::{self, BlockReason, GrantOutcome};
 use crate::{App, TR};
 
 pub const MAIN: u32 = 10;
@@ -26,6 +27,8 @@ pub const PRESETS: u32 = 11;
 pub const HOMES: u32 = 12;
 /// One Home: radius, move, remove.
 pub const HOME: u32 = 13;
+/// Native Safehouse Wardrobe Save Fixer submenu.
+pub const WARDROBE_FIX: u32 = 14;
 
 pub const ROW_ENABLED: usize = 0;
 const ROW_PRESETS_SUBMENU: usize = 1;
@@ -38,12 +41,18 @@ const ROW_ALLOW_SWIM: usize = 13;
 const ROW_ALLOW_SLEEP: usize = 14;
 const ROW_ALLOW_CUTSCENE: usize = 15;
 const ROW_KEEP_ANCHOR: usize = 16;
-const ROW_OTHER_LEAD: usize = 17;
-const ROW_CLEAR_HEAT: usize = 18;
-const ROW_RESNAPSHOT: usize = 19;
-const ROW_RESTORE_NOW: usize = 20;
-const ROW_NOTIFY: usize = 21;
-const ROW_CLEAR: usize = 22;
+const ROW_WARDROBE_FIX: usize = 17;
+const ROW_OTHER_LEAD: usize = 18;
+const ROW_CLEAR_HEAT: usize = 19;
+const ROW_RESNAPSHOT: usize = 20;
+const ROW_RESTORE_NOW: usize = 21;
+const ROW_NOTIFY: usize = 22;
+const ROW_CLEAR: usize = 23;
+
+// Wardrobe Save Fixer submenu rows.
+const WROW_DIAGNOSE: usize = 0;
+const WROW_FIX_NOW: usize = 1;
+const WROW_AUTO_STRIP_ANCHOR: usize = 2;
 
 // Presets submenu rows
 const PROW_SAVE_HOME: usize = 0;
@@ -126,6 +135,10 @@ const OTHER_BACKOFF_MS: u64 = 180_000;
 const KEY_CLEAR_HEAT_ON_SWAP: &str = "outfit_lock.clear_heat_on_swap";
 const KEY_KEEP_ANCHOR: &str = "outfit_lock.keep_anchor_accessory";
 const SETTING_KEEP_ANCHOR: &str = "keep_anchor_accessory";
+const KEY_AUTO_STRIP_ANCHOR: &str = "outfit_lock.auto_strip_anchor_wardrobe";
+const SETTING_AUTO_STRIP_ANCHOR: &str = "auto_strip_anchor_wardrobe";
+/// Refresh cached owned tiny Wardrobe anchor from `CInventory` at most once per 15 s per model.
+const OWNED_ANCHOR_SCAN_MS: u64 = 15_000;
 
 // Auto-Switch Workout & Sleepwear constants (all hashes verified directly against GTA VI's live memory).
 const KEY_AUTO_WORKOUT: &str = "outfit_lock.auto_workout";
@@ -1516,6 +1529,15 @@ pub struct LockState {
     piercing_pieces: BTreeSet<u32>,
     /// Smallest tiny jewelry/piercing accessory (`priority <= 5`) last observed on each model.
     last_anchor_by_model: BTreeMap<u64, Item>,
+    /// Auto-strip lingering unowned mod anti-reset anchors (`0xBD78_0BCC`, `0x71FA_0D78`, etc.)
+    /// when opening the native Safehouse Wardrobe while wearing real clothes.
+    auto_strip_anchor_wardrobe: bool,
+    /// Smallest already-owned tiny Wardrobe jewelry anchor (`priority <= 3`) per protagonist model.
+    owned_anchor_by_model: BTreeMap<u64, Item>,
+    /// Last scan timestamp (ms) per protagonist model for `owned_anchor_by_model`.
+    owned_anchor_scanned_ms: BTreeMap<u64, u64>,
+    /// Outfit signature already auto-stripped during the current Wardrobe open session (prevents loops).
+    last_wardrobe_auto_strip_sig: Option<(u64, Vec<Item>)>,
     /// Protagonist model last observed by `observe_player_quick_gear`.
     player_quick_gear_model: Option<Model>,
     /// Active player's previous quick-equip items per `QuickGearGroup` bit.
@@ -1808,6 +1830,10 @@ impl LockState {
             anchor_pieces: BTreeMap::new(),
             piercing_pieces: BTreeSet::new(),
             last_anchor_by_model: BTreeMap::new(),
+            auto_strip_anchor_wardrobe: true,
+            owned_anchor_by_model: BTreeMap::new(),
+            owned_anchor_scanned_ms: BTreeMap::new(),
+            last_wardrobe_auto_strip_sig: None,
             player_quick_gear_model: None,
             player_last_quick_gear: BTreeMap::new(),
             player_equipped_quick_gear: 0,
@@ -1866,7 +1892,7 @@ impl LockState {
 
     /// The watcher has work for Outfit Lock.
     pub fn watching(&self) -> bool {
-        self.enabled && (self.any_active() || self.other_lead)
+        self.enabled && (self.any_active() || self.other_lead || self.auto_strip_anchor_wardrobe)
     }
 
     /// The watcher has work for the other protagonist: either "Also Apply to the Other
@@ -1937,6 +1963,7 @@ impl LockState {
         s.set_bool(KEY_ALLOW_SLEEP, self.allow_sleep);
         s.set_bool("outfit_lock.allow_cutscene", self.allow_cutscenes);
         s.set_bool(KEY_KEEP_ANCHOR, self.keep_anchor_accessory);
+        s.set_bool(KEY_AUTO_STRIP_ANCHOR, self.auto_strip_anchor_wardrobe);
         s.set_bool(KEY_CLEAR_HEAT_ON_SWAP, self.clear_heat_on_swap);
         s.set_bool("outfit_lock.auto_home_outside", self.auto_home_outside);
         s.set_bool(KEY_HOME_EXIT_BUFFER, self.home_exit_buffer);
@@ -2018,6 +2045,7 @@ impl LockState {
         self.allow_sleep = s.get_bool(KEY_ALLOW_SLEEP).unwrap_or(legacy_special);
         self.allow_cutscenes = s.get_bool("outfit_lock.allow_cutscene").unwrap_or(true);
         self.keep_anchor_accessory = s.get_bool(KEY_KEEP_ANCHOR).unwrap_or(true);
+        self.auto_strip_anchor_wardrobe = s.get_bool(KEY_AUTO_STRIP_ANCHOR).unwrap_or(true);
         self.clear_heat_on_swap = s.get_bool(KEY_CLEAR_HEAT_ON_SWAP).unwrap_or(false);
         self.auto_home_outside = s.get_bool("outfit_lock.auto_home_outside").unwrap_or(false);
         self.home_exit_buffer = s.get_bool(KEY_HOME_EXIT_BUFFER).unwrap_or(true);
@@ -2126,6 +2154,9 @@ impl LockState {
         }
         if let Some(v) = cfg.get_bool(SETTING_KEEP_ANCHOR) {
             self.keep_anchor_accessory = v;
+        }
+        if let Some(v) = cfg.get_bool(SETTING_AUTO_STRIP_ANCHOR) {
+            self.auto_strip_anchor_wardrobe = v;
         }
         let locked = self.locked_items.clone();
         self.refresh_piece_slots_for(&locked);
@@ -2713,19 +2744,57 @@ impl LockState {
         }
     }
 
+    /// Refreshes the cached already-owned tiny Wardrobe jewelry anchor (`priority <= 3`: rings,
+    /// anklets, bracelets, watches) from `CInventory` + `CATALOG_TREE` for `model` (throttled).
+    fn refresh_owned_anchor_if_needed(&mut self, model: Model, now_ms: u64) {
+        let mh = model.hash();
+        if !wardrobe_fix::WARDROBES.iter().any(|&(m, _)| m == mh) {
+            return;
+        }
+        if let Some(&last) = self.owned_anchor_scanned_ms.get(&mh) {
+            if now_ms.saturating_sub(last) < OWNED_ANCHOR_SCAN_MS {
+                return;
+            }
+        }
+        self.owned_anchor_scanned_ms.insert(mh, now_ms);
+        let owned = wardrobe_fix::owned_inventory_items();
+        if !owned.is_empty() {
+            self.core.borrow_mut().catalog.know_live(owned.iter().copied(), now_ms);
+        }
+        let anchor_map = &self.anchor_pieces;
+        let core_ref = self.core.borrow();
+        let best = wardrobe_fix::best_owned_anchor_live(mh, |h| {
+            anchor_map
+                .get(&h)
+                .copied()
+                .or_else(|| core_ref.catalog.kind(h).and_then(anchor_priority_for_kind))
+        });
+        drop(core_ref);
+        match best {
+            Some(it) => {
+                self.owned_anchor_by_model.insert(mh, it);
+            }
+            None => {
+                self.owned_anchor_by_model.remove(&mh);
+            }
+        }
+    }
+
     /// Ensures `target` holds at least 1 wearable accessory when `keep_anchor_accessory` is ON and
     /// `target` would otherwise have 0 clothing/piercing items (preventing GTA VI from forcing a
     /// default outfit switch to blue jeans + black tank top). Complete no-op whenever `target`
     /// already wears any clothing item, piercing/earring, or Appearance Menu fallback anchor.
     ///
     /// Priority order:
-    /// 1. Any Appearance Menu `bbc-mods`-safe anchor already worn in `cur_items`
-    /// 2. Live tiny jewelry/piercing (`priority <= 5`)
+    /// 1. Live tiny jewelry/piercing (`priority <= 5`) already worn in `cur_items`
+    /// 2. Already-owned tiny Wardrobe jewelry (`priority <= 3`: rings, anklets, bracelets, watches)
+    ///    in the character's `CInventory` + `CATALOG_TREE` (preferred over unowned fallback hashes
+    ///    so native Wardrobe saving is never blocked!)
     /// 3. Remembered tiny jewelry/piercing for `model` (`priority <= 5`)
     /// 4. Tiny jewelry/piercing from `who`'s saved presets / lead locks (`priority <= 5`)
-    /// 5. Appearance Menu's `bbc-mods`-safe fallback anchor for Jason/Lucia (preferred over bulky
-    ///    priority-6 items like gloves/sunglasses/neckwear!)
-    /// 6. Priority-6 accessory in `cur_items` (only for non-protagonist models)
+    /// 5. Any Appearance Menu `bbc-mods`-safe fallback anchor already worn in `cur_items`
+    /// 6. Appearance Menu's `bbc-mods`-safe fallback anchor for Jason/Lucia (`0xBD78_0BCC` / `0x71FA_0D78`)
+    /// 7. Priority-6 accessory in `cur_items` (only for non-protagonist models)
     pub fn ensure_anchor_accessory(&self, model: Model, cur_items: &[Item], target: &mut Vec<Item>) {
         if !self.keep_anchor_accessory
             || (self.piece_slots.is_empty() && self.known_non_clothing.is_empty())
@@ -2734,14 +2803,24 @@ impl LockState {
             return;
         }
         let who = Character::of(model);
-        let anchor = shared::live_fallback_anchor_for_model(model, cur_items)
-            .or_else(|| self.best_anchor_in(cur_items, 5))
-            .or_else(|| self.last_anchor_by_model.get(&model.hash()).copied())
+        let anchor = self
+            .best_anchor_in(cur_items, 5)
+            .filter(|i| !shared::is_fallback_anchor(i.hash))
+            .or_else(|| self.owned_anchor_by_model.get(&model.hash()).copied())
+            .or_else(|| {
+                self.last_anchor_by_model
+                    .get(&model.hash())
+                    .copied()
+                    .filter(|i| !shared::is_fallback_anchor(i.hash))
+            })
             .or_else(|| {
                 let key = who.key();
                 let mut best: Option<(u8, Item)> = None;
                 let mut consider = |slice: &[Item]| {
                     if let Some(item) = self.best_anchor_in(slice, 5) {
+                        if shared::is_fallback_anchor(item.hash) {
+                            return;
+                        }
                         let p = self.anchor_pieces.get(&item.hash).copied().unwrap_or(5);
                         if best.is_none_or(|(bp, bi)| (p, item.hash, item.variant) < (bp, bi.hash, bi.variant)) {
                             best = Some((p, item));
@@ -2758,6 +2837,7 @@ impl LockState {
                 }
                 best.map(|(_, i)| i)
             })
+            .or_else(|| shared::live_fallback_anchor_for_model(model, cur_items))
             .or_else(|| shared::fallback_anchor_for_model(model, cur_items))
             .or_else(|| self.best_anchor_in(cur_items, 6));
         if let Some(item) = anchor {
@@ -4696,7 +4776,12 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
             st.last_player_items = cur_items.to_vec();
             st.last_outfit_change_ms = now_ms;
         }
-        let wardrobe_open = !active_scenes.is_empty() && st.any_wardrobe_or_shop_hash(active_scenes.iter().copied());
+        let wardrobe_open = wardrobe_fix::is_shop_menu_active()
+            || (!active_scenes.is_empty() && st.any_wardrobe_or_shop_hash(active_scenes.iter().copied()));
+        if !wardrobe_open {
+            st.last_wardrobe_auto_strip_sig = None;
+        }
+        st.refresh_owned_anchor_if_needed(model, now_ms);
         let LockState { kept, kept_kinds, .. } = &mut *st;
         kept.observe(model, cur_items, kept_kinds);
         st.observe_anchor_accessory(model, cur_items);
@@ -4721,6 +4806,45 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         return false;
     };
     sync_player_apply_guard(state, me_addr, who, suppress_ui, cur_items);
+
+    // Auto-Strip Mod Anchor on Wardrobe Open: if the player opened the native Safehouse Wardrobe
+    // while wearing real clothes alongside a lingering unowned mod anti-reset anchor (e.g. Lucia's
+    // story prison anklet `0x71FA_0D78` or Jason's bangle `0xBD78_0BCC`), strip the unowned anchor
+    // cleanly once so GTA VI's "Save Current Outfit" works without "Current outfit can't be saved".
+    if wardrobe_open && state.borrow().auto_strip_anchor_wardrobe {
+        let mh = model.hash();
+        let has_fallback_anchor = cur_items.iter().any(|i| shared::is_fallback_anchor(i.hash));
+        let already_tried = state
+            .borrow()
+            .last_wardrobe_auto_strip_sig
+            .as_ref()
+            .is_some_and(|(m, items)| *m == mh && items.as_slice() == cur_items);
+        if has_fallback_anchor && !already_tried {
+            let listed = wardrobe_fix::listed_wardrobe_items(mh);
+            let owned = wardrobe_fix::owned_inventory_items();
+            let cleaned = {
+                let st = state.borrow();
+                wardrobe_fix::plan_auto_strip_anchor(
+                    cur_items,
+                    |h| is_clothing_item(&st.piece_slots, h),
+                    |h| wardrobe_fix::inspect_item_live(h, &listed, &owned, false).is_wardrobe_valid(),
+                )
+            };
+            if let Some(target) = cleaned {
+                let stripped_count = cur_items.len().saturating_sub(target.len());
+                state.borrow_mut().last_wardrobe_auto_strip_sig = Some((mh, cur_items.to_vec()));
+                viper::log!(
+                    "outfit-lock: wardrobe open -> auto-stripping {stripped_count} lingering unowned mod anchor(s) so native Wardrobe saving works"
+                );
+                let _ = apply_items(g, app, target, false, false, "wardrobe anchor cleanup");
+                let _ = g.notify(&TR.n("lock.wardrobe_auto_stripped", stripped_count as u64, &[]));
+                return true;
+            }
+        }
+    }
+    if !state.borrow().any_active() {
+        return false;
+    }
 
     // Auto-switch Workout preset: runs BEFORE Full Lock / Slot Locks and Auto-Home so game-forced
     // gym swaps and gym equipment activities cleanly switch to the player's Workout preset (when
@@ -6108,7 +6232,7 @@ pub fn rows(st: &LockState) -> Vec<Row> {
     } else {
         TR.t("lock.full_desc_new_all")
     };
-    let mut rows = Vec::with_capacity(23);
+    let mut rows = Vec::with_capacity(24);
     rows.push(enabled);
     rows.push(Row::submenu(TR.t("lock.presets")).description(TR.t("lock.presets_desc")));
     rows.push(Row::toggle(full_label, st.full_lock).description(full_desc));
@@ -6127,6 +6251,7 @@ pub fn rows(st: &LockState) -> Vec<Row> {
     rows.push(Row::toggle(TR.t("lock.allow_sleep"), st.allow_sleep).description(TR.t("lock.allow_sleep_desc")));
     rows.push(Row::toggle(TR.t("lock.allow_cutscene"), st.allow_cutscenes).description(TR.t("lock.allow_cutscene_desc")));
     rows.push(Row::toggle(TR.t("lock.keep_anchor"), st.keep_anchor_accessory).description(TR.t("lock.keep_anchor_desc")));
+    rows.push(Row::submenu(TR.t("lock.wardrobe_fix")).description(TR.t("lock.wardrobe_fix_desc")));
     rows.push(Row::toggle(TR.t("lock.other_lead"), st.other_lead).description(TR.t("lock.other_lead_desc")));
     rows.push(Row::toggle(TR.t("lock.clear_heat"), st.clear_heat_on_swap).description(TR.t("lock.clear_heat_desc")));
     rows.push(Row::action(TR.t("lock.resnapshot")).description(TR.t("lock.resnapshot_desc")));
@@ -6314,6 +6439,16 @@ fn home_rows(st: &LockState, pos: Option<Vec3>) -> Vec<Row> {
     ]
 }
 
+/// The rows of the Wardrobe Save Fixer submenu.
+fn wardrobe_fix_rows(st: &LockState) -> Vec<Row> {
+    alloc::vec![
+        Row::action(TR.t("lock.wardrobe_diagnose")).description(TR.t("lock.wardrobe_diagnose_desc")),
+        Row::action(TR.t("lock.wardrobe_fix_now")).description(TR.t("lock.wardrobe_fix_now_desc")),
+        Row::toggle(TR.t("lock.auto_strip_anchor"), st.auto_strip_anchor_wardrobe)
+            .description(TR.t("lock.auto_strip_anchor_desc")),
+    ]
+}
+
 fn player_pos(g: &Game<'_>) -> Option<Vec3> {
     g.player().ok()?.position().ok()
 }
@@ -6332,10 +6467,113 @@ pub fn refresh(g: &Game<'_>, app: &App, menu: &mut Menu) {
         Some(PRESETS) => preset_rows(&app.lock.borrow()),
         Some(HOMES) => homes_rows(&app.lock.borrow(), player_pos(g)),
         Some(HOME) => home_rows(&app.lock.borrow(), player_pos(g)),
+        Some(WARDROBE_FIX) => wardrobe_fix_rows(&app.lock.borrow()),
         _ => return,
     };
     if let Some(p) = menu.page_mut() {
         p.set_rows(rows);
+    }
+}
+
+/// Runs a live Wardrobe Save diagnosis on the active player ped (Jason or Lucia).
+fn diagnose_live_player(
+    g: &Game<'_>,
+    state: &Rc<RefCell<LockState>>,
+) -> Option<(Model, Vec<Item>, BTreeSet<u32>, wardrobe_fix::Diagnosis)> {
+    let me = g.player().ok()?;
+    let model = me.model().ok()?;
+    let mh = model.hash();
+    if !wardrobe_fix::WARDROBES.iter().any(|&(m, _)| m == mh) {
+        let _ = g.notify(&TR.t("lock.wardrobe_only_protagonists"));
+        return None;
+    }
+    let outfit = Outfit::of(g, &me).ok()?;
+    let cur_items = sorted_items(g, outfit);
+    outfit.release(g);
+    let listed = wardrobe_fix::listed_wardrobe_items(mh);
+    let owned = wardrobe_fix::owned_inventory_items();
+    if listed.is_empty() {
+        let _ = g.notify(&TR.t("lock.wardrobe_db_unavailable"));
+        return None;
+    }
+    let diag = {
+        let mut st = state.borrow_mut();
+        st.refresh_piece_slots_for(&cur_items);
+        let piece_slots = &st.piece_slots;
+        let towel_pieces = &st.towel_pieces;
+        wardrobe_fix::diagnose_outfit(
+            &cur_items,
+            |h| is_clothing_item(piece_slots, h),
+            |h| wardrobe_fix::inspect_item_live(h, &listed, &owned, towel_pieces.contains(&h)),
+        )
+    };
+    Some((model, cur_items, listed, diag))
+}
+
+fn format_diagnosis_summary(diag: &wardrobe_fix::Diagnosis) -> String {
+    if diag.is_bare() {
+        return TR.t("lock.wardrobe_diag_bare");
+    }
+    if diag.is_saveable() {
+        return TR.n("lock.wardrobe_diag_ok", diag.valid_count as u64, &[]);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let anchors = diag.mod_anchors();
+    if anchors > 0 {
+        parts.push(TR.n("lock.wardrobe_part_anchor", anchors as u64, &[]));
+    }
+    let unowned = diag.unowned_vanilla();
+    if unowned > 0 {
+        parts.push(TR.n("lock.wardrobe_part_unowned", unowned as u64, &[]));
+    }
+    let restricted = diag.restricted_or_non_catalog();
+    if restricted > 0 {
+        parts.push(TR.n("lock.wardrobe_part_restricted", restricted as u64, &[]));
+    }
+    TR.f(
+        "lock.wardrobe_diag_blocked",
+        &[
+            ("count", &format!("{}", diag.blocked.len())),
+            ("details", &parts.join(", ")),
+        ],
+    )
+}
+
+fn log_diagnosis_details(diag: &wardrobe_fix::Diagnosis) {
+    if diag.blocked.is_empty() {
+        viper::log!(
+            "outfit-lock: wardrobe diagnose: saveable={} (valid={}, bare={})",
+            diag.is_saveable(),
+            diag.valid_count,
+            diag.is_bare()
+        );
+        return;
+    }
+    let hashes: Vec<u32> = diag.blocked.iter().map(|b| b.item.hash).collect();
+    let names = shared::resolve_names(&hashes);
+    viper::log!(
+        "outfit-lock: wardrobe diagnose: {} blocking item(s) out of {} wearable(s) (anchors={}, unowned_vanilla={}, restricted_or_non_catalog={})",
+        diag.blocked.len(),
+        diag.total_wearables,
+        diag.mod_anchors(),
+        diag.unowned_vanilla(),
+        diag.restricted_or_non_catalog()
+    );
+    for b in &diag.blocked {
+        let label = names
+            .get(&b.item.hash)
+            .map(|s| s.as_str())
+            .unwrap_or("unnamed");
+        let reason = match b.reason {
+            BlockReason::ModAnchor => "ModAnchor",
+            BlockReason::UnownedVanilla => "UnownedVanilla",
+            BlockReason::RestrictedOrNonCatalog => "RestrictedOrNonCatalog",
+        };
+        viper::log!(
+            "  - {:08X}:{:08X} ({label}) -> {reason}",
+            b.item.hash,
+            b.item.variant
+        );
     }
 }
 
@@ -6533,6 +6771,129 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 "lock.keep_anchor_on"
             } else {
                 "lock.keep_anchor_off"
+            }));
+            refresh(g, app, menu);
+        }
+        Event::Selected {
+            page: MAIN,
+            row: ROW_WARDROBE_FIX,
+        } => {
+            menu.push(Page::new(
+                WARDROBE_FIX,
+                TR.t("lock.wardrobe_fix"),
+                wardrobe_fix_rows(&app.lock.borrow()),
+            ));
+        }
+        Event::Selected {
+            page: WARDROBE_FIX,
+            row: WROW_DIAGNOSE,
+        } => {
+            if let Some((_model, _cur, _listed, diag)) = diagnose_live_player(g, &app.lock) {
+                log_diagnosis_details(&diag);
+                let _ = g.notify(&format_diagnosis_summary(&diag));
+            }
+        }
+        Event::Selected {
+            page: WARDROBE_FIX,
+            row: WROW_FIX_NOW,
+        } => {
+            if let Some((model, cur_items, listed, diag)) = diagnose_live_player(g, &app.lock) {
+                log_diagnosis_details(&diag);
+                if diag.is_bare() {
+                    let _ = g.notify(&TR.t("lock.wardrobe_diag_bare"));
+                } else if diag.is_saveable() {
+                    let _ = g.notify(&TR.n("lock.wardrobe_diag_ok", diag.valid_count as u64, &[]));
+                } else {
+                    let plan = wardrobe_fix::plan_wardrobe_fix(&cur_items, &diag);
+                    let mut granted = 0usize;
+                    let mut grant_failed = 0usize;
+                    for it in &plan.grant_vanilla {
+                        match wardrobe_fix::grant_vanilla_inventory_item(
+                            model.hash(),
+                            it.hash,
+                            it.variant,
+                            &listed,
+                        ) {
+                            Ok(GrantOutcome::Granted) => {
+                                granted += 1;
+                                viper::log!(
+                                    "outfit-lock: wardrobe fix granted vanilla item {:08X}:{:08X} into CInventory",
+                                    it.hash,
+                                    it.variant
+                                );
+                            }
+                            Ok(GrantOutcome::AlreadyOwned) => {}
+                            Err(e) => {
+                                grant_failed += 1;
+                                viper::log!(
+                                    "outfit-lock: wardrobe fix could not grant {:08X}: {e}",
+                                    it.hash
+                                );
+                            }
+                        }
+                    }
+                    let stripped_anchors = plan.strip_anchors.len();
+                    let stripped_restricted = plan.strip_restricted.len();
+                    if plan.needs_apply() {
+                        let target = plan.resulting_items.clone();
+                        {
+                            let mut st = app.lock.borrow_mut();
+                            st.last_wardrobe_auto_strip_sig = Some((model.hash(), target.clone()));
+                            if st.full_lock || st.slot_locks.iter().any(|&b| b) {
+                                st.set_locked_items_in_memory(model, target.clone());
+                            }
+                        }
+                        let _ = apply_items(g, app, target, false, false, "wardrobe save fix");
+                    }
+                    let mut parts: Vec<String> = Vec::new();
+                    if stripped_anchors > 0 {
+                        parts.push(TR.n("lock.wardrobe_fixed_anchor", stripped_anchors as u64, &[]));
+                    }
+                    if granted > 0 {
+                        parts.push(TR.n("lock.wardrobe_fixed_granted", granted as u64, &[]));
+                    }
+                    if stripped_restricted > 0 {
+                        parts.push(TR.n("lock.wardrobe_fixed_restricted", stripped_restricted as u64, &[]));
+                    }
+                    if plan.anchor_kept_because_bare {
+                        let _ = g.notify(&TR.t("lock.wardrobe_fix_bare_anchor"));
+                    } else if parts.is_empty() {
+                        if grant_failed > 0 {
+                            let _ = g.notify(&TR.n("lock.wardrobe_fix_grant_failed", grant_failed as u64, &[]));
+                        } else {
+                            let _ = g.notify(&TR.t("lock.wardrobe_fix_nothing"));
+                        }
+                    } else if plan.warn_bare_after_fix {
+                        let _ = g.notify(&TR.f(
+                            "lock.wardrobe_fix_done_bare",
+                            &[("details", &parts.join(", "))],
+                        ));
+                    } else {
+                        let _ = g.notify(&TR.f(
+                            "lock.wardrobe_fix_done",
+                            &[("details", &parts.join(", "))],
+                        ));
+                    }
+                }
+            }
+        }
+        Event::Toggled {
+            page: WARDROBE_FIX,
+            row: WROW_AUTO_STRIP_ANCHOR,
+            on,
+        } => {
+            {
+                let mut st = app.lock.borrow_mut();
+                st.auto_strip_anchor_wardrobe = on;
+                st.last_wardrobe_auto_strip_sig = None;
+                st.save(g);
+                st.save_setting(g, SETTING_AUTO_STRIP_ANCHOR, on);
+            }
+            app.sync_watcher(g);
+            let _ = g.notify(&TR.t(if on {
+                "lock.auto_strip_anchor_on"
+            } else {
+                "lock.auto_strip_anchor_off"
             }));
             refresh(g, app, menu);
         }
@@ -11397,9 +11758,55 @@ mod tests {
         assert_eq!(ROW_FULL_LOCK, 2);
         assert_eq!(ROW_CLOTHING_ONLY, 3);
         assert_eq!(ROW_SLOT_BASE, 4);
-        assert_eq!(main_rows.len(), 23);
+        assert_eq!(main_rows.len(), 24);
         assert_eq!(main_rows[ROW_ENABLED].label, TR.t("common.enabled"));
         assert_eq!(main_rows[ROW_PRESETS_SUBMENU].label, TR.t("lock.presets"));
         assert_eq!(main_rows[ROW_CLOTHING_ONLY].label, TR.t("lock.clothing_only"));
+        assert_eq!(main_rows[ROW_WARDROBE_FIX].label, TR.t("lock.wardrobe_fix"));
+    }
+
+    #[test]
+    fn ensure_anchor_prefers_owned_wardrobe_jewelry_over_unowned_fallback() {
+        let mut core = Core::default();
+        let body = item(0x9001, 0);
+        let owned_ring = item(0x6050, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (body.hash, 0x0000_0001),
+            (owned_ring.hash, 0x7939_AA29), // rings -> prio 0
+        ]);
+        let mut st = LockState::new(Rc::new(RefCell::new(core)));
+        st.refresh_piece_slots_for(&[body, owned_ring]);
+        st.owned_anchor_by_model.insert(LEAD_WOMAN.hash(), owned_ring);
+
+        let mut bare_lucia = vec![body];
+        st.ensure_anchor_accessory(LEAD_WOMAN, &[body], &mut bare_lucia);
+        assert!(
+            bare_lucia.contains(&owned_ring),
+            "must prefer already-owned tiny Wardrobe jewelry over unowned Lucia prison anklet 0x71FA_0D78"
+        );
+        assert!(
+            !bare_lucia.contains(&item(shared::FALLBACK_ANCHORS_LUCIA[0], 0)),
+            "must not attach unowned 0x71FA_0D78 when an owned tiny Wardrobe ring is cached"
+        );
+    }
+
+    #[test]
+    fn wardrobe_fix_toggle_persists_and_submenu_rows_match() {
+        let mut st = test_state();
+        assert!(st.auto_strip_anchor_wardrobe, "default ON");
+        assert!(st.watching(), "auto_strip_anchor_wardrobe keeps watcher active when enabled");
+        let wrows = wardrobe_fix_rows(&st);
+        assert_eq!(wrows.len(), 3);
+        assert_eq!(wrows[WROW_DIAGNOSE].label, TR.t("lock.wardrobe_diagnose"));
+        assert_eq!(wrows[WROW_FIX_NOW].label, TR.t("lock.wardrobe_fix_now"));
+        assert_eq!(wrows[WROW_AUTO_STRIP_ANCHOR].label, TR.t("lock.auto_strip_anchor"));
+
+        let mut store = MemStore::default();
+        st.auto_strip_anchor_wardrobe = false;
+        st.save_to(&mut store);
+        let mut loaded = test_state();
+        loaded.load_from(&store);
+        assert!(!loaded.auto_strip_anchor_wardrobe);
+        assert!(!loaded.watching());
     }
 }

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Outfit Tools v0.5.22-beta.6 Settings</title>
+<title>Outfit Tools v0.5.22-beta.7 Settings</title>
 <style>
   :root {
     --surface: rgba(255, 255, 255, 0.04);
@@ -215,6 +215,13 @@
         </div>
         <label class="switch"><input type="checkbox" id="keep_anchor_accessory" checked /><span class="track"><span class="thumb"></span></span></label>
       </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Auto-Strip Mod Anchor on Wardrobe Open</strong>
+          <span>Remove lingering unowned mod anchors when opening the Wardrobe in clothes so outfits save cleanly.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="auto_strip_anchor_wardrobe" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
     </div>
   </div>
 
@@ -272,7 +279,7 @@
 
   <div class="preview">
     <span id="previewText">Shower / Towel / Swim / Sleep allowed · Home Z ±3.5 m</span>
-    <span id="previewBadge" class="pill">v0.5.22-beta.6 · F7 Menu</span>
+    <span id="previewBadge" class="pill">v0.5.22-beta.7 · F7 Menu</span>
   </div>
 
   <div class="actions">
@@ -314,7 +321,7 @@
     const allowText = allowed.length ? `${allowed.join(" / ")} allowed` : "Strict lock (no exceptions)";
     const menu = $("key_menu").value.trim() || "F7";
     $("previewText").textContent = `${allowText} · Home Z ${zText}`;
-    $("previewBadge").textContent = `v0.5.22-beta.6 · ${menu} Menu`;
+    $("previewBadge").textContent = `v0.5.22-beta.7 · ${menu} Menu`;
   }
 
   function applyState(parsed) {
@@ -338,6 +345,7 @@
       ? String(mod.workout_mode)
       : "equipment_and_gyms";
     $("keep_anchor_accessory").checked = boolOr(mod.keep_anchor_accessory, true);
+    $("auto_strip_anchor_wardrobe").checked = boolOr(mod.auto_strip_anchor_wardrobe, true);
     updatePreview();
   }
 
@@ -360,6 +368,7 @@
         auto_sleepwear: $("auto_sleepwear").checked,
         workout_mode: $("workout_mode").value,
         keep_anchor_accessory: $("keep_anchor_accessory").checked,
+        auto_strip_anchor_wardrobe: $("auto_strip_anchor_wardrobe").checked,
       },
     };
   }
@@ -367,7 +376,7 @@
   [
     "allow_shower", "allow_towel", "allow_swim", "allow_sleep",
     "home_z_tolerance", "home_switch_mode", "home_exit_buffer",
-    "auto_workout", "auto_sleepwear", "workout_mode", "keep_anchor_accessory"
+    "auto_workout", "auto_sleepwear", "workout_mode", "keep_anchor_accessory", "auto_strip_anchor_wardrobe"
   ].forEach((id) => $(id).addEventListener("change", updatePreview));
   ["key_menu", "key_npc_menu", "key_layers_menu"].forEach((id) => $(id).addEventListener("input", updatePreview));
 
@@ -399,6 +408,7 @@
         auto_sleepwear: true,
         workout_mode: "equipment_and_gyms",
         keep_anchor_accessory: true,
+        auto_strip_anchor_wardrobe: true,
       },
     });
   });

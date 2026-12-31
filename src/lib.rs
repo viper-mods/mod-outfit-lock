@@ -20,6 +20,7 @@ mod layers;
 mod lock;
 mod npc;
 mod shared;
+mod wardrobe_fix;
 
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -373,7 +374,9 @@ impl OutfitToolsMenu {
                     p.set_rows(rows);
                 }
             }
-            Some(lock::MAIN | lock::PRESETS | lock::HOMES | lock::HOME) => lock::refresh(g, app, menu),
+            Some(lock::MAIN | lock::PRESETS | lock::HOMES | lock::HOME | lock::WARDROBE_FIX) => {
+                lock::refresh(g, app, menu)
+            }
             Some(layers::MAIN) => layers::refresh(app, menu),
             Some(npc::MAIN) => npc::refresh(app, menu),
             _ => {}
@@ -426,11 +429,11 @@ impl MenuHandler for OutfitToolsMenu {
                 self.refresh(g, menu);
             }
             Event::Selected {
-                page: lock::MAIN | lock::PRESETS | lock::HOMES | lock::HOME,
+                page: lock::MAIN | lock::PRESETS | lock::HOMES | lock::HOME | lock::WARDROBE_FIX,
                 ..
             }
             | Event::Toggled {
-                page: lock::MAIN | lock::PRESETS | lock::HOMES | lock::HOME,
+                page: lock::MAIN | lock::PRESETS | lock::HOMES | lock::HOME | lock::WARDROBE_FIX,
                 ..
             } => lock::event(g, &app, menu, event)?,
             Event::Selected { page, .. } | Event::Toggled { page, .. } if page / 10 == layers::MAIN / 10 => {

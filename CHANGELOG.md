@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.22-beta.7
+
+- **New: Wardrobe Save Fixer (`F7 > Outfit Lock > Wardrobe Save Fixer`) — fixes GTA VI's `"Current outfit can't be saved"` / `"Restricted ~1~ can't be saved"` Wardrobe error cleanly and 100% savegame-safely!**
+  - **Root cause found in GTA VI `1.0.2.1`**: lingering unowned mod anti-reset anchors (such as Lucia's restricted story prison anklet `0x71FA_0D78` or Jason's bangle `0xBD78_0BCC`), unowned vanilla Wardrobe pieces, or restricted/non-catalog/NPC/pack items (`CItemDatabase` lookup `0x00B1_ED80`, `CItemInfo + 0x18` bit 0, `CATALOG_TREE` `0x0ABB_8E50`, `CInventory` `*(inv + 0x90)`, `UnlockManager`) silently block GTA VI's native `"Save Current Outfit"` button.
+  - **Diagnose Current Outfit**: inspects every worn wearable against live `CItemDatabase`, `CItemInfo + 0x18` bit 0, `CATALOG_TREE`, `CInventory`, and `UnlockManager`, notifying the exact breakdown (Mod Anti-Reset Anchor, Unowned Vanilla Wardrobe Item, Restricted / Non-Catalog / NPC / Pack Item, or Bare/0 items) and logging every blocking piece name & hash to `viper.log`.
+  - **Fix Current Outfit for Wardrobe Save (1-click)**: strips lingering unowned mod anti-reset anchors when other clothes are worn, cleanly grants legitimate unowned vanilla `CItemDatabase + CATALOG_TREE` items into `CInventory` via GTA VI's native item factory (never forging non-catalog items into savegames!), and strips truly restricted / non-catalog / NPC / pack blocking pieces while keeping all valid Wardrobe items intact.
+  - **Auto-Strip Mod Anchor on Wardrobe Open (ON by default, in-game & Launcher UI)**: detects native Safehouse Wardrobe (`CHAN_SHOP_MENU` `0x4CE0_2008`) and automatically strips lingering unowned mod anti-reset anchors whenever real clothes are worn (while leaving bare/naked outfits untouched).
+  - **Owned-Anchor Preference**: when `Keep Anchor Accessory` needs an anti-reset anchor for an unclothed outfit, Outfit Tools now prefers an already-owned tiny Wardrobe ring/anklet/bracelet/watch from `CInventory` before ever falling back to `0xBD78_0BCC` / `0x71FA_0D78`.
+
 ## v0.5.22-beta.6
 
 - **Fixed: Gym Outfit and Home/previous outfit flashing back and forth continuously when activating home gym equipment with `Home Only` + tight Home Elevation Bounds (`±2 m`).**
