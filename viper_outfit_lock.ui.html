@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Outfit Tools Settings</title>
+<title>Outfit Tools v0.5.22-beta.6 Settings</title>
 <style>
   :root {
     --surface: rgba(255, 255, 255, 0.04);
@@ -151,44 +151,10 @@
 <body>
 <div class="stack">
   <div class="card">
-    <div class="section-title">Optional Activity Exceptions</div>
-    <div class="toggle-list">
-      <div class="toggle-row">
-        <div class="toggle-copy">
-          <strong>Allow Shower</strong>
-          <span>Pause Outfit Lock while showering instead of restoring over the shower state.</span>
-        </div>
-        <label class="switch"><input type="checkbox" id="allow_shower" checked /><span class="track"><span class="thumb"></span></span></label>
-      </div>
-      <div class="toggle-row">
-        <div class="toggle-copy">
-          <strong>Allow Towel</strong>
-          <span>Pause Outfit Lock while wearing a bath or shower towel.</span>
-        </div>
-        <label class="switch"><input type="checkbox" id="allow_towel" checked /><span class="track"><span class="thumb"></span></span></label>
-      </div>
-      <div class="toggle-row">
-        <div class="toggle-copy">
-          <strong>Allow Swim / Scuba</strong>
-          <span>Pause Outfit Lock while wearing swimwear or diving gear.</span>
-        </div>
-        <label class="switch"><input type="checkbox" id="allow_swim" checked /><span class="track"><span class="thumb"></span></span></label>
-      </div>
-      <div class="toggle-row">
-        <div class="toggle-copy">
-          <strong>Allow Sleep</strong>
-          <span>Pause Outfit Lock while sleeping or wearing sleepwear / robes.</span>
-        </div>
-        <label class="switch"><input type="checkbox" id="allow_sleep" checked /><span class="track"><span class="thumb"></span></span></label>
-      </div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="section-title">Home, Gym &amp; Sleep Switching</div>
+    <div class="section-title">Contextual Presets · Home, Gym &amp; Sleep Switching</div>
     <div class="grid" style="margin-bottom: 12px;">
       <div class="field">
-        <label for="home_z_tolerance">Home Elevation (Z) Bounds</label>
+        <label for="home_z_tolerance">Global Home Elevation (Z) Bounds</label>
         <select id="home_z_tolerance">
           <option value="2.0">±2 m (Tight single floor)</option>
           <option value="3.0">±3 m (Single floor)</option>
@@ -198,6 +164,7 @@
           <option value="10.0">±10 m (Multi-story house)</option>
           <option value="0.0">Unlimited (2D — ignore height)</option>
         </select>
+        <span style="font-size: 11px; color: var(--text-muted);">Default for all Homes; override per Home in F7 &gt; Contextual Presets &gt; Homes.</span>
       </div>
       <div class="field">
         <label for="home_switch_mode">Home / Outside Mode</label>
@@ -252,6 +219,40 @@
   </div>
 
   <div class="card">
+    <div class="section-title">Optional Activity Exceptions</div>
+    <div class="toggle-list">
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Allow Shower</strong>
+          <span>Pause Outfit Lock while showering instead of restoring over the shower state.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="allow_shower" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Allow Towel</strong>
+          <span>Pause Outfit Lock while wearing a bath or shower towel.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="allow_towel" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Allow Swim / Scuba</strong>
+          <span>Pause Outfit Lock while wearing swimwear or diving gear.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="allow_swim" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Allow Sleep</strong>
+          <span>Pause Outfit Lock while sleeping or wearing sleepwear / robes.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="allow_sleep" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
     <div class="section-title">Hotkeys</div>
     <div class="grid-3">
       <div class="field">
@@ -271,7 +272,7 @@
 
   <div class="preview">
     <span id="previewText">Shower / Towel / Swim / Sleep allowed · Home Z ±3.5 m</span>
-    <span id="previewBadge" class="pill">F7 Menu</span>
+    <span id="previewBadge" class="pill">v0.5.22-beta.6 · F7 Menu</span>
   </div>
 
   <div class="actions">
@@ -313,7 +314,7 @@
     const allowText = allowed.length ? `${allowed.join(" / ")} allowed` : "Strict lock (no exceptions)";
     const menu = $("key_menu").value.trim() || "F7";
     $("previewText").textContent = `${allowText} · Home Z ${zText}`;
-    $("previewBadge").textContent = `${menu} Menu`;
+    $("previewBadge").textContent = `v0.5.22-beta.6 · ${menu} Menu`;
   }
 
   function applyState(parsed) {

@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.22-beta.6
+
+- **Fixed: Gym Outfit and Home/previous outfit flashing back and forth continuously when activating home gym equipment with `Home Only` + tight Home Elevation Bounds (`±2 m`).**
+  - **Distinguished one-shot intercepted gym swaps (`INTERCEPTED_PLAYER_WORKOUT`) from continuous workout scripts**: previously, frame-0 blocking `CHARACTER_PLAYER_OUTFIT_WORKOUT` (`0x5A9A_00A4`) cleared `me.is_wearing(WORKOUT)` and started `WorkoutTrigger::Activity` instead of `WorkoutTrigger::GameGymSwap`, so after 6 ticks (~2.4 s) at a home gym without a matching continuous script name, Outfit Lock prematurely restored Home/previous outfit while still on the gym equipment — causing GTA VI to re-trigger the gym outfit in an infinite ping-pong loop! Intercepted gym swaps now enter `WorkoutTrigger::GameGymSwap` (staying smoothly active while on the equipment and cleanly restoring Home once stepping off/walking away), sports-tagged custom gym containers blocked inside Home now classify as `INTERCEPTED_PLAYER_WORKOUT` instead of `INTERCEPTED_PLAYER_HOME_DOORWAY`, `evaluate_home_switch_with_doorway` strictly yields whenever `has_workout_session(who)` is active, stale doorway flags are drained while working out, and `tick_workout_cutscene` preserves the Workout guard during scripted gym equipment cameras.
+- **QoL: Moved `Contextual Presets` to the top of the Outfit Lock page (right below `Enabled`)** in both the in-game `F7` menu and the Launcher settings UI (`viper_outfit_lock.ui.html`).
+- **QoL: Per-Home `Home Elevation (Z) Bounds` override (`F7 > Outfit Lock > Contextual Presets > Homes > Home N`)**:
+  - Defaults to **`Global`** (inherits the global `Home Elevation (Z) Bounds` setting) and cycles cleanly through `Global` → `±2 m` → `±3 m` → `±3.5 m` → `±4 m` → `±6 m` → `±10 m` → `Unlimited (2D)` → `Global` per individual Home.
+  - Persists cleanly in `outfit_lock.homes` (`x,y,z,radius[,z_tol]`) with 100% backward compatibility for existing 3- and 4-field saved Homes, and translated across all 21 languages (`check-i18n.py`: 0 problems).
+
 ## v0.5.22-beta.5
 
 - **Fixed: 4 shower-towel, morning wake-up cutscene, and uncontrolled companion Sleepwear/shower edge cases.**

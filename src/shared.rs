@@ -2009,6 +2009,7 @@ extern "C" fn detour_ped_apply(
     // stride), falling back to `+0x8C`/`+0x90` (`ItemDef*` array, hash at `+0x50`) when empty.
     let mut inc_buf = [(0u32, GuardItemKind::Other); 128];
     let mut inc_len: Option<usize> = None;
+    let mut added_sports_core = false;
     // SAFETY: `OUTFIT_CONTAINER_FIND` is a verified layout symbol taking `*const [u32; 3]`.
     let find_fn: extern "C" fn(*const u32) -> usize =
         unsafe { core::mem::transmute(game_addr(cmd::OUTFIT_CONTAINER_FIND.rva)) };
@@ -2070,18 +2071,28 @@ extern "C" fn detour_ped_apply(
                 .filter(|&&(h, _)| h != 0 && !cur_slice.contains(&h))
                 .count();
             let sleep_watch = (flags & GUARD_FLAG_SLEEP_WATCH) != 0;
+            let workout_watch = (flags & GUARD_FLAG_WORKOUT_WATCH) != 0;
             let wearing_towel = is_guard_towel_in(cur_slice);
             let inspect_all = sleep_watch || wearing_towel;
             if added_count >= 2 || (inspect_all && added_count >= 1) {
                 if let Some(hdr) = read_pieces_header(&mut m) {
                     for slot in &mut inc_buf[..n] {
                         let h = slot.0;
-                        if h == 0 || (!inspect_all && cur_slice.contains(&h)) {
+                        let is_new = h != 0 && !cur_slice.contains(&h);
+                        if h == 0 || (!inspect_all && !is_new) {
                             continue;
                         }
                         if let Some(rec) = probe_piece_record(&mut m, hdr, h) {
                             let kind = resolve_kind_direct(&mut m, hdr, rec);
-                            slot.1 = guard_classify_kind(kind);
+                            let gk = guard_classify_kind(kind);
+                            slot.1 = gk;
+                            if workout_watch
+                                && is_new
+                                && matches!(gk, GuardItemKind::CoreShirt | GuardItemKind::CorePants)
+                                && resolve_is_sports_direct(&mut m, hdr, rec)
+                            {
+                                added_sports_core = true;
+                            }
                         }
                     }
                 }
@@ -2102,7 +2113,7 @@ extern "C" fn detour_ped_apply(
         GUARD_BLOCKED_TOTAL.fetch_add(1, Ordering::Relaxed);
         let wearing_towel = is_guard_towel_in(cur_slice);
         let morning_attire = inc_len.is_some_and(|n| is_guard_morning_attire(cur_slice, &inc_buf[..n]));
-        if forced_workout {
+        if forced_workout || (added_sports_core && (flags & GUARD_FLAG_WORKOUT_WATCH) != 0) {
             if is_player {
                 INTERCEPTED_PLAYER_WORKOUT.store(true, Ordering::Release);
             } else {

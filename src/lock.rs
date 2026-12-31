@@ -28,10 +28,10 @@ pub const HOMES: u32 = 12;
 pub const HOME: u32 = 13;
 
 pub const ROW_ENABLED: usize = 0;
-const ROW_FULL_LOCK: usize = 1;
-const ROW_CLOTHING_ONLY: usize = 2;
-const ROW_SLOT_BASE: usize = 3; // rows 3..=9 are individual slots
-const ROW_PRESETS_SUBMENU: usize = 10;
+const ROW_PRESETS_SUBMENU: usize = 1;
+const ROW_FULL_LOCK: usize = 2;
+const ROW_CLOTHING_ONLY: usize = 3;
+const ROW_SLOT_BASE: usize = 4; // rows 4..=10 are individual slots
 const ROW_ALLOW_SHOWER: usize = 11;
 const ROW_ALLOW_TOWEL: usize = 12;
 const ROW_ALLOW_SWIM: usize = 13;
@@ -74,8 +74,9 @@ const HROW_FIRST_HOME: usize = 3;
 
 // One Home's page rows.
 const EROW_RADIUS: usize = 0;
-const EROW_MOVE_HERE: usize = 1;
-const EROW_REMOVE: usize = 2;
+const EROW_Z_TOLERANCE: usize = 1;
+const EROW_MOVE_HERE: usize = 2;
+const EROW_REMOVE: usize = 3;
 
 /// The horizontal radii a Home cycles through (metres). 18 m is the radius every Home had before 0.5.10.
 const HOME_RADII: [f32; 9] = [5.0, 10.0, 18.0, 25.0, 40.0, 60.0, 100.0, 150.0, 250.0];
@@ -439,6 +440,15 @@ fn format_z_tolerance_label(z_tol: f32) -> String {
     }
 }
 
+/// Formats an individual Home's Z-bounds detail: `"Global (±3.5 m)"` when inheriting the global
+/// setting, or the explicit override (`"±2 m"` / `"Unlimited (2D)"`).
+fn format_home_z_override_label(override_z: Option<f32>, global_z: f32) -> String {
+    match override_z {
+        None => TR.f("lock.home_z_global", &[("z", &format_z_tolerance_label(global_z))]),
+        Some(z) => format_z_tolerance_label(z),
+    }
+}
+
 fn parse_z_tolerance(raw: &str) -> Option<f32> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("unlimited") || trimmed.eq_ignore_ascii_case("2d") || trimmed.eq_ignore_ascii_case("off") {
@@ -639,6 +649,13 @@ fn is_workout_activity_name(name: &str) -> bool {
         || lower.contains("bench_press")
         || lower.contains("treadmill")
         || lower.contains("pullup")
+        || lower.contains("pull_up")
+        || lower.contains("chinup")
+        || lower.contains("chin_up")
+        || lower.contains("pushup")
+        || lower.contains("push_up")
+        || lower.contains("situp")
+        || lower.contains("sit_up")
         || lower.contains("leg_press")
         || lower.contains("legpress")
         || lower.contains("punching_bag")
@@ -646,6 +663,12 @@ fn is_workout_activity_name(name: &str) -> bool {
         || lower.contains("exercise_bike")
         || lower.contains("barbell")
         || lower.contains("dumbbell")
+        || lower.contains("kettlebell")
+        || lower.contains("lift_weight")
+        || lower.contains("free_weight")
+        || lower.contains("weight_bench")
+        || lower.contains("squat_rack")
+        || lower.contains("calisthenics")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1532,11 +1555,14 @@ pub struct LockState {
     other: OtherWatch,
 }
 
-/// A place that counts as Home for Auto-Switch: inside `radius` metres of `pos`.
+/// A place that counts as Home for Auto-Switch: inside `radius` metres of `pos`, with an optional
+/// per-home vertical elevation (`Z`) bound override (`None` = inherit global `home_z_tolerance`,
+/// `Some(0.0)` = Unlimited 2D / Off, `Some(z)` = `±z` metres).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Home {
     pos: Vec3,
     radius: f32,
+    z_tolerance: Option<f32>,
 }
 
 impl Home {
@@ -1544,6 +1570,30 @@ impl Home {
         Self {
             pos,
             radius: DEFAULT_HOME_RADIUS,
+            z_tolerance: None,
+        }
+    }
+
+    /// Effective vertical elevation tolerance for this Home: per-home override when set, else
+    /// the global `home_z_tolerance`.
+    #[inline]
+    fn effective_z_tolerance(&self, global_z_tol: f32) -> f32 {
+        self.z_tolerance.unwrap_or(global_z_tol)
+    }
+
+    /// Cycles the per-home Z-bounds override: `None` (Global) → `±2 m` → … → `±10 m` →
+    /// `Unlimited (2D)` (`0.0`) → `None` (Global).
+    fn next_z_tolerance(&self) -> Option<f32> {
+        match self.z_tolerance {
+            None => Some(HOME_Z_TOLERANCES[0]),
+            Some(cur) => {
+                let idx = HOME_Z_TOLERANCES.iter().position(|&v| (v - cur).abs() < 0.05);
+                match idx {
+                    Some(i) if i + 1 < HOME_Z_TOLERANCES.len() => Some(HOME_Z_TOLERANCES[i + 1]),
+                    Some(_) => None,
+                    None => Some(HOME_Z_TOLERANCES[0]),
+                }
+            }
         }
     }
 
@@ -1605,23 +1655,35 @@ impl Home {
 fn encode_homes(homes: &[Home]) -> String {
     let parts: Vec<String> = homes
         .iter()
-        .map(|h| format!("{:.2},{:.2},{:.2},{:.0}", h.pos.x, h.pos.y, h.pos.z, h.radius))
+        .map(|h| match h.z_tolerance {
+            None => format!("{:.2},{:.2},{:.2},{:.0}", h.pos.x, h.pos.y, h.pos.z, h.radius),
+            Some(z) => format!("{:.2},{:.2},{:.2},{:.0},{:.1}", h.pos.x, h.pos.y, h.pos.z, h.radius, z),
+        })
         .collect();
     parts.join(";")
 }
 
-/// Parses `x,y,z[,radius]` entries separated by `;` (a missing radius is the old 18 m).
+/// Parses `x,y,z[,radius[,z_tol]]` entries separated by `;` (missing radius defaults to 18 m;
+/// missing `z_tol` defaults to `None` = inherit global `home_z_tolerance`, preserving 100%
+/// backward compatibility with existing saved Homes).
 fn decode_homes(raw: &str) -> Vec<Home> {
     let mut out = Vec::new();
     for part in raw.split(';') {
+        let fields = part.split(',').count();
         let nums: Vec<f32> = part.split(',').filter_map(|n| n.trim().parse::<f32>().ok()).collect();
-        if nums.len() < 3 || nums.len() != part.split(',').count() || nums.iter().any(|n| !n.is_finite()) {
+        if !(3..=5).contains(&fields) || nums.len() != fields || nums.iter().any(|n| !n.is_finite()) {
             continue;
         }
         let radius = nums.get(3).copied().filter(|r| *r >= 1.0).unwrap_or(DEFAULT_HOME_RADIUS);
+        let z_tolerance = match nums.get(4).copied() {
+            Some(z) if z >= 0.0 => Some(z),
+            Some(_) => continue,
+            None => None,
+        };
         out.push(Home {
             pos: Vec3::new(nums[0], nums[1], nums[2]),
             radius,
+            z_tolerance,
         });
         if out.len() == MAX_HOMES {
             break;
@@ -2363,8 +2425,14 @@ impl LockState {
         let margin = self.home_exit_margin();
         let z_tol = self.home_z_tolerance;
         let z_margin = self.home_z_exit_margin();
-        let inside = self.homes.iter().any(|h| h.contains_3d(pos, z_tol));
-        let outside = self.homes.iter().all(|h| h.left_3d(pos, margin, z_tol, z_margin));
+        let inside = self
+            .homes
+            .iter()
+            .any(|h| h.contains_3d(pos, h.effective_z_tolerance(z_tol)));
+        let outside = self
+            .homes
+            .iter()
+            .all(|h| h.left_3d(pos, margin, h.effective_z_tolerance(z_tol), z_margin));
         match self.in_home_zone {
             Some(true) if outside => Some(false),
             // Tightened Home Exit Buffer: once the player has ALREADY crossed past every Home's
@@ -2397,7 +2465,7 @@ impl LockState {
         pos: Vec3,
         doorway_swap: bool,
     ) -> HomeSwitchAction {
-        if !self.auto_home_outside {
+        if !self.auto_home_outside || self.has_workout_session(who) {
             return HomeSwitchAction::None;
         }
         let Some(now_home) = self.home_switch_with_doorway(pos, doorway_swap) else {
@@ -2477,13 +2545,14 @@ impl LockState {
         self.evaluate_home_switch_with_doorway(who, model, cur_items, pos, false)
     }
 
-    /// The Home `pos` is inside (the nearest one when several overlap), respecting Z elevation.
+    /// The Home `pos` is inside (the nearest one when several overlap), respecting per-home &
+    /// global Z elevation bounds.
     fn home_at(&self, pos: Vec3) -> Option<usize> {
         let z_tol = self.home_z_tolerance;
         self.homes
             .iter()
             .enumerate()
-            .filter(|(_, h)| h.contains_3d(pos, z_tol))
+            .filter(|(_, h)| h.contains_3d(pos, h.effective_z_tolerance(z_tol)))
             .min_by(|a, b| a.1.dist(pos).total_cmp(&b.1.dist(pos)))
             .map(|(i, _)| i)
     }
@@ -2496,14 +2565,15 @@ impl LockState {
             .iter()
             .enumerate()
             .map(|(i, h)| {
-                if z_tol > 0.0 {
+                let hz = h.effective_z_tolerance(z_tol);
+                if hz > 0.0 {
                     format!(
                         "home {} xy {:.1} m dz {:.1} m (r {:.0}, z ±{:.1})",
                         i + 1,
                         h.xy_dist(pos),
                         h.dz(pos),
                         h.radius,
-                        z_tol
+                        hz
                     )
                 } else {
                     format!("home {} xy {:.1} m (r {:.0}, 2D)", i + 1, h.xy_dist(pos), h.radius)
@@ -2715,8 +2785,14 @@ impl LockState {
                 let margin = self.home_exit_margin();
                 let z_tol = self.home_z_tolerance;
                 let z_margin = self.home_z_exit_margin();
-                let inside_home = self.homes.iter().any(|h| h.contains_3d(p, z_tol));
-                let outside_all = self.homes.iter().all(|h| h.left_3d(p, margin, z_tol, z_margin));
+                let inside_home = self
+                    .homes
+                    .iter()
+                    .any(|h| h.contains_3d(p, h.effective_z_tolerance(z_tol)));
+                let outside_all = self
+                    .homes
+                    .iter()
+                    .all(|h| h.left_3d(p, margin, h.effective_z_tolerance(z_tol), z_margin));
                 let now_home = if inside_home {
                     true
                 } else if outside_all {
@@ -2925,7 +3001,9 @@ impl LockState {
                         let margin = self.home_exit_margin();
                         let z_tol = self.home_z_tolerance;
                         let z_margin = self.home_z_exit_margin();
-                        self.homes.iter().all(|h| h.left_3d(p, margin, z_tol, z_margin))
+                        self.homes
+                            .iter()
+                            .all(|h| h.left_3d(p, margin, h.effective_z_tolerance(z_tol), z_margin))
                     } else {
                         false
                     }
@@ -3033,12 +3111,14 @@ impl LockState {
     /// Evaluates one tick of the automatic Workout preset state machine for `who` (default active
     /// player cadence). Pure (no game calls) so every transition, debounce, hysteresis, and
     /// dual-protagonist path is directly unit-tested.
+    #[cfg(test)]
     fn evaluate_workout(&mut self, who: Character, model: Model, cur_items: &[Item], signals: WorkoutSignals) -> WorkoutAction {
-        self.evaluate_workout_with_cadence(
+        self.evaluate_workout_with_signals(
             who,
             model,
             cur_items,
             signals,
+            false,
             WORKOUT_ZONE_ENTER_TICKS,
             WORKOUT_EXIT_TICKS,
         )
@@ -3053,6 +3133,27 @@ impl LockState {
         model: Model,
         cur_items: &[Item],
         signals: WorkoutSignals,
+        enter_ticks: u8,
+        exit_ticks: u8,
+    ) -> WorkoutAction {
+        self.evaluate_workout_with_signals(who, model, cur_items, signals, false, enter_ticks, exit_ticks)
+    }
+
+    /// Core Workout state machine separating continuous workout signals (`signals.activity`) from
+    /// one-shot frame-0 intercepted gym swaps (`intercepted_gym_swap`):
+    /// - Entering via `intercepted_gym_swap` without a continuous script/AnimScene enters
+    ///   `WorkoutTrigger::GameGymSwap`, staying stably active while the player remains on the
+    ///   equipment instead of prematurely exiting after 6 ticks (~2.4 s) and flashing back and
+    ///   forth with `Home` / `HomeOnly`!
+    /// - While active, `Workout` has strictly higher contextual priority than `Home / Outside`.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_workout_with_signals(
+        &mut self,
+        who: Character,
+        model: Model,
+        cur_items: &[Item],
+        signals: WorkoutSignals,
+        intercepted_gym_swap: bool,
         enter_ticks: u8,
         exit_ticks: u8,
     ) -> WorkoutAction {
@@ -3077,6 +3178,10 @@ impl LockState {
             if signals.activity {
                 session.trigger = WorkoutTrigger::Activity;
                 session.absent_ticks = 0;
+            } else if intercepted_gym_swap {
+                // GTA VI re-fired its gym equipment outfit swap while we're still on the
+                // equipment: refresh the session without dropping into premature Home restore!
+                session.absent_ticks = 0;
             } else if in_effective_gym {
                 if session.trigger == WorkoutTrigger::GameGymSwap {
                     session.trigger = WorkoutTrigger::GymZone;
@@ -3084,7 +3189,7 @@ impl LockState {
                 session.absent_ticks = 0;
             }
 
-            let mut still_active = signals.activity || in_effective_gym;
+            let mut still_active = signals.activity || intercepted_gym_swap || in_effective_gym;
             let mut immediate_exit = false;
 
             if !still_active && session.trigger == WorkoutTrigger::GameGymSwap {
@@ -3157,7 +3262,7 @@ impl LockState {
         let trigger = if signals.activity {
             self.workout_zone_ticks.remove(&key);
             Some(WorkoutTrigger::Activity)
-        } else if game_swap {
+        } else if intercepted_gym_swap || game_swap {
             self.workout_zone_ticks.remove(&key);
             Some(WorkoutTrigger::GameGymSwap)
         } else if in_effective_gym && !suppressed {
@@ -3361,6 +3466,15 @@ impl LockState {
     fn player_has_active_sleep_session(&self) -> bool {
         self.character
             .is_some_and(|who| self.sleep_sessions.contains_key(&who.key()))
+    }
+
+    /// True when a running cutscene/camera is an active gym-equipment AnimScene during a Workout
+    /// session so the Workout frame-0 guard stays armed across scripted gym-equipment cameras.
+    pub fn should_guard_workout_cutscene(&mut self, active_scenes: &[u32]) -> bool {
+        if !self.enabled || !self.auto_workout_watching() || active_scenes.is_empty() {
+            return false;
+        }
+        self.any_workout_hash(active_scenes.iter().copied())
     }
 
     /// Pure decision for whether a running cutscene is a safehouse sleep / morning wake-up
@@ -4128,10 +4242,11 @@ fn collect_workout_signals(
     me: &Ped<'_>,
     cur_items: &[Item],
     active_scenes: &[u32],
-) -> WorkoutSignals {
+) -> (WorkoutSignals, bool) {
     let pos = me.position().ok();
     let (wearing_workout, _, _) = cached_ped_wearing_flags(state, me, cur_items, true);
-    let mut activity = wearing_workout || shared::take_intercepted_player_workout();
+    let intercepted_gym_swap = shared::take_intercepted_player_workout();
+    let mut activity = wearing_workout;
     let mut live_special = collect_live_special_events(g, state, me, cur_items, true, active_scenes, false);
 
     let poll_scripts = {
@@ -4165,7 +4280,11 @@ fn collect_workout_signals(
             let should_scan = {
                 let mut st = state.borrow_mut();
                 let z_tol = st.home_z_tolerance;
-                let inside_saved_home = pos.is_some_and(|p| st.homes.iter().any(|h| h.contains_3d(p, z_tol)));
+                let inside_saved_home = pos.is_some_and(|p| {
+                    st.homes
+                        .iter()
+                        .any(|h| h.contains_3d(p, h.effective_z_tolerance(z_tol)))
+                });
                 if inside_saved_home {
                     st.home_interiors.insert(int_hash);
                 }
@@ -4216,6 +4335,7 @@ fn collect_workout_signals(
             None
         };
         let active_equip_workout = activity
+            || intercepted_gym_swap
             || st
                 .workout_sessions
                 .get(&who.key())
@@ -4227,13 +4347,16 @@ fn collect_workout_signals(
         };
     }
 
-    WorkoutSignals {
-        activity,
-        interior_hash,
-        in_gym_zone,
-        pos,
-        live_special,
-    }
+    (
+        WorkoutSignals {
+            activity,
+            interior_hash,
+            in_gym_zone,
+            pos,
+            live_special,
+        },
+        intercepted_gym_swap,
+    )
 }
 
 /// Reads GTA VI's live sleep signals for the player:
@@ -4443,6 +4566,99 @@ pub fn tick_sleep_cutscene(
     false
 }
 
+/// Minimal cutscene-safe Workout tick: runs ONLY during scripted gym-equipment cameras so
+/// `GUARD_FLAG_WORKOUT_WATCH` (+ `GUARD_FLAG_STRICT` during an active workout session) stays armed
+/// without interfering with normal story cutscenes.
+pub fn tick_workout_cutscene(
+    g: &Game<'_>,
+    app: &App,
+    me: &Ped<'_>,
+    model: Model,
+    cur_items: &[Item],
+    active_scenes: &[u32],
+) -> bool {
+    let state = &app.lock;
+    let me_addr = me.entity().address();
+    let (wardrobe_open, in_cooldown) = {
+        let mut st = state.borrow_mut();
+        let now_ms = st.core.borrow().now;
+        st.refresh_live_piece_slots_for(cur_items);
+        if st.last_player_items != cur_items {
+            st.last_player_items = cur_items.to_vec();
+            st.last_outfit_change_ms = now_ms;
+        }
+        let wardrobe_open = !active_scenes.is_empty() && st.any_wardrobe_or_shop_hash(active_scenes.iter().copied());
+        let LockState { kept, kept_kinds, .. } = &mut *st;
+        kept.observe(model, cur_items, kept_kinds);
+        st.observe_anchor_accessory(model, cur_items);
+        if st.cooldown > 0 {
+            st.cooldown -= 1;
+            (wardrobe_open, true)
+        } else {
+            (wardrobe_open, false)
+        }
+    };
+    let suppress_ui = wardrobe_open || viper::host::any_menu_blocking();
+    let who = sync_character(g, state, Some((model, cur_items))).unwrap_or_else(|| Character::of(model));
+    let (flags, allow_mask) = {
+        let st = state.borrow();
+        let mut f = 0u8;
+        if st.enabled && st.auto_workout && !st.preset(who, PresetKind::Workout).is_empty() {
+            f |= shared::GUARD_FLAG_WORKOUT_WATCH;
+        }
+        if st.enabled && st.has_workout_session(who) {
+            f |= shared::GUARD_FLAG_STRICT;
+        }
+        (f, st.guard_allow_mask())
+    };
+    shared::update_apply_guard_player(me_addr, flags, allow_mask, suppress_ui, cur_items);
+    if in_cooldown || suppress_ui {
+        return false;
+    }
+    let should_eval_workout = {
+        let mut st = state.borrow_mut();
+        let has_preset = st.refresh_preset_slots_for(who, PresetKind::Workout);
+        (st.auto_workout && has_preset) || st.has_workout_session(who)
+    };
+    if should_eval_workout {
+        let (signals, intercepted_gym_swap) = collect_workout_signals(g, state, who, me, cur_items, active_scenes);
+        let action = state.borrow_mut().evaluate_workout_with_signals(
+            who,
+            model,
+            cur_items,
+            signals,
+            intercepted_gym_swap,
+            WORKOUT_ZONE_ENTER_TICKS,
+            WORKOUT_EXIT_TICKS,
+        );
+        match action {
+            WorkoutAction::EquipWorkout { items, trigger } => {
+                let _ = shared::take_intercepted_player_home_doorway();
+                {
+                    let mut st = state.borrow_mut();
+                    st.clear_home_exit_guard();
+                    st.cancel_sleep_session_for(who);
+                    st.last_player_workout_context = Some((signals.interior_hash, signals.pos));
+                }
+                viper::log!("outfit-lock: auto-switch (gym cam) -> {} Workout ({})", who.name(), trigger.name());
+                if items != cur_items {
+                    let _ = apply_items(g, app, items, false, false, PresetKind::Workout.name());
+                    return true;
+                }
+            }
+            WorkoutAction::EnforceWorkout { items } => {
+                let _ = shared::take_intercepted_player_home_doorway();
+                if items != cur_items {
+                    let _ = apply_items(g, app, items, false, false, PresetKind::Workout.name());
+                    return true;
+                }
+            }
+            WorkoutAction::Restore { .. } | WorkoutAction::None => {}
+        }
+    }
+    false
+}
+
 fn sync_player_apply_guard(state: &Rc<RefCell<LockState>>, player_addr: usize, who: Character, suppress_ui: bool, cur_items: &[Item]) {
     let (flags, allow_mask) = {
         let st = state.borrow();
@@ -4515,10 +4731,19 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         (st.auto_workout && has_preset) || st.has_workout_session(who)
     };
     if should_eval_workout {
-        let signals = collect_workout_signals(g, state, who, me, cur_items, active_scenes);
-        let action = state.borrow_mut().evaluate_workout(who, model, cur_items, signals);
+        let (signals, intercepted_gym_swap) = collect_workout_signals(g, state, who, me, cur_items, active_scenes);
+        let action = state.borrow_mut().evaluate_workout_with_signals(
+            who,
+            model,
+            cur_items,
+            signals,
+            intercepted_gym_swap,
+            WORKOUT_ZONE_ENTER_TICKS,
+            WORKOUT_EXIT_TICKS,
+        );
         match action {
             WorkoutAction::EquipWorkout { items, trigger } => {
+                let _ = shared::take_intercepted_player_home_doorway();
                 {
                     let mut st = state.borrow_mut();
                     st.clear_home_exit_guard();
@@ -4536,6 +4761,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                 return false;
             }
             WorkoutAction::EnforceWorkout { items } => {
+                let _ = shared::take_intercepted_player_home_doorway();
                 sync_player_apply_guard(state, me_addr, who, suppress_ui, cur_items);
                 viper::log!("outfit-lock: enforcing {} Workout preset during active workout", who.name());
                 let _ = apply_items(g, app, items, false, false, PresetKind::Workout.name());
@@ -4546,6 +4772,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                 reason,
                 update_home_zone,
             } => {
+                let _ = shared::take_intercepted_player_home_doorway();
                 viper::log!("outfit-lock: {} workout finished -> restoring {reason}", who.name());
                 {
                     let mut st = state.borrow_mut();
@@ -4575,9 +4802,10 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
             }
             WorkoutAction::None => {
                 // While an automatic workout session is active for `who`, pause Home <-> Outside
-                // and normal lock restoration so they don't fight the Workout preset (and pre-warm
-                // the restore outfit in the background so finishing the workout is instant).
+                // and normal lock restoration so they don't fight the Workout preset (and drain
+                // any stale doorway interception flags + pre-warm the restore outfit).
                 if state.borrow().has_workout_session(who) {
+                    let _ = shared::take_intercepted_player_home_doorway();
                     sync_player_apply_guard(state, me_addr, who, suppress_ui, cur_items);
                     prewarm_next_preset(g, app, who, model, cur_items);
                     return false;
@@ -5086,8 +5314,14 @@ impl LockState {
                 let margin = self.home_exit_margin();
                 let z_tol = self.home_z_tolerance;
                 let z_margin = self.home_z_exit_margin();
-                let inside = self.homes.iter().any(|h| h.contains_3d(p, z_tol));
-                let outside = self.homes.iter().all(|h| h.left_3d(p, margin, z_tol, z_margin));
+                let inside = self
+                    .homes
+                    .iter()
+                    .any(|h| h.contains_3d(p, h.effective_z_tolerance(z_tol)));
+                let outside = self
+                    .homes
+                    .iter()
+                    .all(|h| h.left_3d(p, margin, h.effective_z_tolerance(z_tol), z_margin));
                 let prev_home = self.other_in_home.get(&key).copied();
                 let now_home = if inside {
                     Some(true)
@@ -5876,6 +6110,7 @@ pub fn rows(st: &LockState) -> Vec<Row> {
     };
     let mut rows = Vec::with_capacity(23);
     rows.push(enabled);
+    rows.push(Row::submenu(TR.t("lock.presets")).description(TR.t("lock.presets_desc")));
     rows.push(Row::toggle(full_label, st.full_lock).description(full_desc));
     rows.push(Row::toggle(TR.t("lock.clothing_only"), st.clothing_only).description(TR.t("lock.clothing_only_desc")));
     for slot in Slot::ALL {
@@ -5886,7 +6121,6 @@ pub fn rows(st: &LockState) -> Vec<Row> {
         });
         rows.push(Row::toggle(slot.label_tr(), st.slot_locks[slot as usize]).description(slot_desc));
     }
-    rows.push(Row::submenu(TR.t("lock.presets")).description(TR.t("lock.presets_desc")));
     rows.push(Row::toggle(TR.t("lock.allow_shower"), st.allow_shower).description(TR.t("lock.allow_shower_desc")));
     rows.push(Row::toggle(TR.t("lock.allow_towel"), st.allow_towel).description(TR.t("lock.allow_towel_desc")));
     rows.push(Row::toggle(TR.t("lock.allow_swim"), st.allow_swim).description(TR.t("lock.allow_swim_desc")));
@@ -6051,7 +6285,7 @@ fn homes_rows(st: &LockState, pos: Option<Vec3>) -> Vec<Row> {
     rows
 }
 
-/// One Home's page: radius, move here, remove.
+/// One Home's page: radius, per-home elevation (Z) bounds override, move here, remove.
 fn home_rows(st: &LockState, pos: Option<Vec3>) -> Vec<Row> {
     let Some(h) = st.homes.get(st.editing_home) else {
         return Vec::new();
@@ -6069,8 +6303,12 @@ fn home_rows(st: &LockState, pos: Option<Vec3>) -> Vec<Row> {
     if let Some(p) = pos {
         radius = radius.detail(TR.f("lock.home_dist", &[("dist", &metres(h.dist(p)))]));
     }
+    let z_row = Row::action(TR.t("lock.home_z"))
+        .detail(format_home_z_override_label(h.z_tolerance, st.home_z_tolerance))
+        .description(TR.t("lock.home_z_override_desc"));
     alloc::vec![
         radius,
+        z_row,
         Row::action(TR.t("lock.home_move")).description(TR.t("lock.home_move_desc")),
         Row::action(TR.t("lock.home_remove")).description(TR.t("lock.home_remove_desc")),
     ]
@@ -6481,6 +6719,36 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 r
             };
             let _ = g.notify(&TR.f("lock.home_radius_set", &[("radius", &metres(r))]));
+            refresh(g, app, menu);
+        }
+        Event::Selected {
+            page: HOME,
+            row: EROW_Z_TOLERANCE,
+        } => {
+            let (n, label) = {
+                let mut st = app.lock.borrow_mut();
+                let i = st.editing_home;
+                let global_z = st.home_z_tolerance;
+                let Some(h) = st.homes.get_mut(i) else {
+                    return Ok(());
+                };
+                h.z_tolerance = h.next_z_tolerance();
+                let z_override = h.z_tolerance;
+                st.in_home_zone = None;
+                st.other_in_home.clear();
+                st.save(g);
+                viper::log!(
+                    "outfit-lock: home {} elevation override -> {:?}; homes=[{}]",
+                    i + 1,
+                    z_override,
+                    encode_homes(&st.homes)
+                );
+                (i + 1, format_home_z_override_label(z_override, global_z))
+            };
+            let _ = g.notify(&TR.f(
+                "lock.home_z_override_set",
+                &[("n", &format!("{n}")), ("z", &label)],
+            ));
             refresh(g, app, menu);
         }
         Event::Selected {
@@ -7681,7 +7949,7 @@ mod tests {
             st.homes,
             vec![Home {
                 pos: Vec3::new(100.5, -200.25, 10.0),
-                radius: 18.0
+                radius: 18.0, z_tolerance: None
             }]
         );
         // Same zone as before 0.5.10: Home under 18 m, Outside past 24 m.
@@ -7759,15 +8027,15 @@ mod tests {
             vec![
                 Home {
                     pos: Vec3::new(1.0, 2.0, 3.0),
-                    radius: 40.0
+                    radius: 40.0, z_tolerance: None
                 },
                 Home {
                     pos: Vec3::new(7.0, 8.0, 9.0),
-                    radius: 18.0
+                    radius: 18.0, z_tolerance: None
                 },
                 Home {
                     pos: Vec3::new(1.0, 2.0, 3.0),
-                    radius: 18.0
+                    radius: 18.0, z_tolerance: None
                 },
             ]
         );
@@ -8408,7 +8676,7 @@ mod tests {
         let mut st = workout_test_state();
         st.homes = vec![Home {
             pos: Vec3::new(0.0, 0.0, 0.0),
-            radius: 5.0,
+            radius: 5.0, z_tolerance: None
         }];
         assert!(HOME_RADII.contains(&5.0));
         assert_eq!(st.homes[0].next_radius(), 10.0);
@@ -8441,7 +8709,7 @@ mod tests {
         st.home_exit_buffer = false;
         st.homes = vec![Home {
             pos: Vec3::new(0.0, 0.0, 0.0),
-            radius: 5.0,
+            radius: 5.0, z_tolerance: None
         }];
 
         let native_wardrobe = vec![item(0x2002, 3), item(0x3001, 2), item(0x5002, 1), item(0x7001, 5), item(0x8001, 0)];
@@ -8534,7 +8802,7 @@ mod tests {
         st.home_exit_buffer = false;
         st.homes = vec![Home {
             pos: Vec3::new(0.0, 0.0, 0.0),
-            radius: 5.0,
+            radius: 5.0, z_tolerance: None
         }];
 
         let jason_street = vec![item(0x2002, 3), item(0x3001, 2), item(0x5002, 1), item(0x8001, 0)];
@@ -8695,7 +8963,7 @@ mod tests {
         st.home_switch_mode = HomeSwitchMode::HomeOnly;
         st.homes = vec![Home {
             pos: Vec3::new(12.5, -34.0, 4.0),
-            radius: 5.0,
+            radius: 5.0, z_tolerance: None
         }];
         let mut store = MemStore::default();
         st.save_to(&mut store);
@@ -9293,7 +9561,7 @@ mod tests {
         // Apartment marker on floor 3 at z = 30.0, horizontal radius 18 m, default Z tolerance ±3.5 m.
         let apt = Home {
             pos: Vec3::new(100.0, 200.0, 30.0),
-            radius: 18.0,
+            radius: 18.0, z_tolerance: None
         };
         st.homes = vec![apt];
         assert_eq!(st.home_z_tolerance, DEFAULT_HOME_Z_TOLERANCE);
@@ -10168,7 +10436,7 @@ mod tests {
         st.full_lock = false;
         st.homes.push(Home {
             pos: Vec3::new(100.0, 200.0, 30.0),
-            radius: 5.0,
+            radius: 5.0, z_tolerance: None
         });
 
         let mut street = vec![body, hair, street_shirt, street_pants, street_shoes];
@@ -10295,7 +10563,7 @@ mod tests {
         st.full_lock = false;
         st.homes.push(Home {
             pos: Vec3::new(0.0, 0.0, 0.0),
-            radius: 5.0,
+            radius: 5.0, z_tolerance: None
         });
         let street = vec![body, shirt_a, pants_a];
         let home_outfit = vec![body, shirt_b, pants_b];
@@ -10418,7 +10686,7 @@ mod tests {
         st.auto_sleepwear = true;
         st.homes.push(Home {
             pos: Vec3::new(0.0, 0.0, 0.0),
-            radius: 5.0,
+            radius: 5.0, z_tolerance: None
         });
 
         let mut street = vec![body, hair, shirt, pants, shoes];
@@ -10862,5 +11130,276 @@ mod tests {
             .expect("companion at Home during an active bed/sleep AnimScene must get Sleepwear");
         assert_eq!(res_scene.0, lucia_sleep);
         assert_eq!(res_scene.1, "Sleepwear");
+    }
+
+    #[test]
+    fn home_only_plus_home_gym_equipment_never_flashes_back_and_forth() {
+        let mut core = Core::default();
+        let body = item(0x1001, 0);
+        let hair = item(0x1002, 0);
+        let street_shirt = item(0x2001, 0);
+        let street_pants = item(0x3001, 0);
+        let street_shoes = item(0x4001, 0);
+        let home_shorts = item(0x3002, 0);
+        let workout_tank = item(0x2010, 0);
+        let workout_shorts = item(0x3010, 0);
+        let workout_shoes = item(0x4010, 0);
+        core.catalog = crate::shared::Catalog::with_kinds(&[
+            (body.hash, 0x0000_0001),
+            (hair.hash, 0x864B_03AE),
+            (street_shirt.hash, 0xB717_4333),
+            (street_pants.hash, 0x1D4C_528A),
+            (street_shoes.hash, 0xD7C6_BADD),
+            (home_shorts.hash, 0x9173_11A8),
+            (workout_tank.hash, 0x3F50_F104),
+            (workout_shorts.hash, 0x9173_11A8),
+            (workout_shoes.hash, 0xD7C6_BADD),
+        ]);
+        let core_rc = Rc::new(RefCell::new(core));
+        let mut st = LockState::new(Rc::clone(&core_rc));
+
+        // Exact Prince Sora Chapter 1 house setup:
+        // Workout Trigger: Equipment & Gyms, Home/Outside Mode: Home Only,
+        // Home Exit Buffer: ON, Home Elevation Bounds: ±2 m, Auto-Switch Workout: ON.
+        st.auto_home_outside = true;
+        st.home_switch_mode = HomeSwitchMode::HomeOnly;
+        st.home_exit_buffer = true;
+        st.home_z_tolerance = 2.0;
+        st.auto_workout = true;
+        st.workout_mode = WorkoutMode::EquipmentAndGyms;
+        st.full_lock = false;
+
+        let house_pos = Vec3::new(100.0, 200.0, 10.0);
+        let gym_equip_pos = Vec3::new(104.0, 200.0, 12.1); // backyard/deck bench near ±2 m Z edge!
+        st.homes.push(Home {
+            pos: house_pos,
+            radius: 18.0,
+            z_tolerance: None,
+        });
+
+        let mut street = vec![body, hair, street_shirt, street_pants, street_shoes];
+        street.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut home_outfit = vec![body, hair, home_shorts];
+        home_outfit.sort_unstable_by_key(|i| (i.hash, i.variant));
+        let mut workout_outfit = vec![body, hair, workout_tank, workout_shorts, workout_shoes];
+        workout_outfit.sort_unstable_by_key(|i| (i.hash, i.variant));
+
+        st.refresh_piece_slots_for(&street);
+        st.refresh_piece_slots_for(&home_outfit);
+        st.refresh_piece_slots_for(&workout_outfit);
+        st.set_preset(Character::Jason, PresetKind::Home, home_outfit.clone());
+        st.set_preset(Character::Jason, PresetKind::Workout, workout_outfit.clone());
+
+        // 1. Enter Chapter 1 house in HomeOnly mode -> captures street, equips Home outfit.
+        st.in_home_zone = Some(false);
+        assert_eq!(
+            st.evaluate_home_switch(Character::Jason, LEAD_MAN, &street, house_pos),
+            HomeSwitchAction::EquipHomeOnly {
+                items: home_outfit.clone()
+            }
+        );
+        assert_eq!(st.in_home_zone, Some(true));
+
+        // 2. Activate home gym equipment: frame-0 detour intercepts CHARACTER_PLAYER_OUTFIT_WORKOUT
+        //    (`intercepted_gym_swap = true`) while continuous `signals.activity = false`.
+        let equip_act = st.evaluate_workout_with_signals(
+            Character::Jason,
+            LEAD_MAN,
+            &home_outfit,
+            WorkoutSignals {
+                activity: false,
+                pos: Some(gym_equip_pos),
+                ..Default::default()
+            },
+            true,
+            WORKOUT_ZONE_ENTER_TICKS,
+            WORKOUT_EXIT_TICKS,
+        );
+        assert_eq!(
+            equip_act,
+            WorkoutAction::EquipWorkout {
+                items: workout_outfit.clone(),
+                trigger: WorkoutTrigger::GameGymSwap,
+            }
+        );
+        assert!(st.has_workout_session(Character::Jason));
+
+        // 3. Stay on the gym equipment for 20 consecutive ticks (> 8 s, far past WORKOUT_EXIT_TICKS=6):
+        //    Workout MUST stay stably active (zero premature restore!) AND Home/Outside switch MUST
+        //    strictly yield to Workout even at the ±2 m Z-edge with a doorway flag!
+        for _ in 0..20 {
+            let act = st.evaluate_workout_with_signals(
+                Character::Jason,
+                LEAD_MAN,
+                &workout_outfit,
+                WorkoutSignals {
+                    activity: false,
+                    pos: Some(gym_equip_pos),
+                    ..Default::default()
+                },
+                false,
+                WORKOUT_ZONE_ENTER_TICKS,
+                WORKOUT_EXIT_TICKS,
+            );
+            assert_eq!(
+                act,
+                WorkoutAction::None,
+                "must NOT prematurely restore Home/previous while still on home gym equipment"
+            );
+            assert!(st.has_workout_session(Character::Jason));
+            assert_eq!(
+                st.evaluate_home_switch_with_doorway(Character::Jason, LEAD_MAN, &workout_outfit, gym_equip_pos, true),
+                HomeSwitchAction::None,
+                "Workout must strictly outrank Home/Outside while workout_session is active"
+            );
+        }
+
+        // 4. Verify scripted gym-equipment camera (`GymBenchPress`) is guarded while normal scenes are not.
+        assert!(st.should_guard_workout_cutscene(&[0xDE5B_B51D])); // GymBenchPress
+        assert!(!st.should_guard_workout_cutscene(&[0x1234_5678]));
+
+        // 5. Step off the gym equipment and walk back into the house (> WORKOUT_SWAP_WALK_DIST = 8 m):
+        //    after WORKOUT_EXIT_TICKS, cleanly restores the Home outfit and keeps HomeOnly session intact!
+        let walked_inside_house = Vec3::new(94.0, 200.0, 10.0); // 10.2 m from gym_equip_pos, 6 m from house_pos (inside Home!)
+        let mut restored = None;
+        for _ in 0..WORKOUT_EXIT_TICKS {
+            let act = st.evaluate_workout_with_signals(
+                Character::Jason,
+                LEAD_MAN,
+                &workout_outfit,
+                WorkoutSignals {
+                    activity: false,
+                    pos: Some(walked_inside_house),
+                    ..Default::default()
+                },
+                false,
+                WORKOUT_ZONE_ENTER_TICKS,
+                WORKOUT_EXIT_TICKS,
+            );
+            if !matches!(act, WorkoutAction::None) {
+                restored = Some(act);
+            }
+        }
+        assert_eq!(
+            restored,
+            Some(WorkoutAction::Restore {
+                items: home_outfit.clone(),
+                reason: "Home",
+                update_home_zone: Some(true),
+            }),
+            "stepping off gym equipment back inside Home must cleanly restore Home preset"
+        );
+        assert!(
+            st.home_only_sessions.contains_key(&Character::Jason.key()),
+            "HomeOnly pre-home session must remain intact after home workout so leaving Home later restores street outfit"
+        );
+    }
+
+    #[test]
+    fn per_home_z_bounds_override_inherits_global_and_persists_with_backward_compat() {
+        let mut st = test_state();
+        st.auto_home_outside = true;
+        st.home_exit_buffer = false;
+        st.home_z_tolerance = 3.5; // Global default: ±3.5 m
+
+        // Home 1: Global (None) -> inherits global home_z_tolerance (3.5 m)
+        // Home 2: Unlimited 2D override (Some(0.0)) -> ignores height even when global is tight!
+        // Home 3: Tight ±2.0 m override (Some(2.0)) -> rejects dz=2.5 m even when global is Unlimited 2D!
+        let h1 = Home {
+            pos: Vec3::new(0.0, 0.0, 30.0),
+            radius: 10.0,
+            z_tolerance: None,
+        };
+        let h2 = Home {
+            pos: Vec3::new(100.0, 0.0, 30.0),
+            radius: 10.0,
+            z_tolerance: Some(0.0),
+        };
+        let h3 = Home {
+            pos: Vec3::new(200.0, 0.0, 30.0),
+            radius: 10.0,
+            z_tolerance: Some(2.0),
+        };
+        st.homes = vec![h1, h2, h3];
+
+        // Global = 3.5 m:
+        // - Home 1 inherits 3.5 m: inside at dz=2.5 m, outside at dz=5.0 m.
+        assert_eq!(st.home_at(Vec3::new(0.0, 0.0, 32.5)), Some(0));
+        assert_eq!(st.home_at(Vec3::new(0.0, 0.0, 35.0)), None);
+        // - Home 2 overrides to Unlimited 2D (0.0): still inside at dz=20.0 m!
+        assert_eq!(st.home_at(Vec3::new(100.0, 0.0, 10.0)), Some(1));
+        // - Home 3 overrides to ±2.0 m: inside at dz=1.5 m, rejected at dz=2.5 m!
+        assert_eq!(st.home_at(Vec3::new(200.0, 0.0, 31.5)), Some(2));
+        assert_eq!(st.home_at(Vec3::new(200.0, 0.0, 32.5)), None);
+
+        // Changing global to Unlimited (0.0):
+        // - Home 1 (Global) now accepts dz=20.0 m!
+        // - Home 3 (override ±2.0 m) STILL rejects dz=2.5 m!
+        st.home_z_tolerance = 0.0;
+        assert_eq!(st.home_at(Vec3::new(0.0, 0.0, 10.0)), Some(0));
+        assert_eq!(st.home_at(Vec3::new(200.0, 0.0, 32.5)), None);
+
+        // Changing global to tight ±2.0 m:
+        // - Home 1 (Global) now rejects dz=2.5 m!
+        // - Home 2 (override Unlimited 2D) STILL accepts dz=20.0 m!
+        st.home_z_tolerance = 2.0;
+        assert_eq!(st.home_at(Vec3::new(0.0, 0.0, 32.5)), None);
+        assert_eq!(st.home_at(Vec3::new(100.0, 0.0, 10.0)), Some(1));
+
+        // Verify per-home Z-bounds cycle: None (Global) -> 2.0 -> 3.0 -> 3.5 -> 4.0 -> 6.0 -> 10.0 -> 0.0 -> None.
+        let mut h = Home::new(Vec3::new(0.0, 0.0, 0.0));
+        assert_eq!(h.z_tolerance, None);
+        for &expected in &HOME_Z_TOLERANCES {
+            h.z_tolerance = h.next_z_tolerance();
+            assert_eq!(h.z_tolerance, Some(expected));
+        }
+        h.z_tolerance = h.next_z_tolerance();
+        assert_eq!(h.z_tolerance, None, "must wrap back from Unlimited (0.0) to Global (None)");
+
+        // Verify backward-compatible persistence:
+        // - 3-field & 4-field legacy strings decode with z_tolerance = None.
+        // - 5-field strings round-trip explicit z_tolerance (including 0.0 Unlimited 2D).
+        // - Negative z_tolerance or >5 fields are rejected cleanly.
+        let legacy = decode_homes("1,2,3;10,20,30,25;100,200,300,18,2.0;400,500,600,40,0.0;7,8,9,18,-1.0;1,2,3,4,5,6");
+        assert_eq!(
+            legacy,
+            vec![
+                Home { pos: Vec3::new(1.0, 2.0, 3.0), radius: 18.0, z_tolerance: None },
+                Home { pos: Vec3::new(10.0, 20.0, 30.0), radius: 25.0, z_tolerance: None },
+                Home { pos: Vec3::new(100.0, 200.0, 300.0), radius: 18.0, z_tolerance: Some(2.0) },
+                Home { pos: Vec3::new(400.0, 500.0, 600.0), radius: 40.0, z_tolerance: Some(0.0) },
+            ]
+        );
+        let encoded = encode_homes(&st.homes);
+        assert_eq!(encoded, "0.00,0.00,30.00,10;100.00,0.00,30.00,10,0.0;200.00,0.00,30.00,10,2.0");
+        assert_eq!(decode_homes(&encoded), st.homes);
+
+        // Verify individual Home editor page has EROW_Z_TOLERANCE with Global / override labels.
+        st.home_z_tolerance = 3.5;
+        st.editing_home = 0;
+        let rows0 = home_rows(&st, None);
+        assert_eq!(rows0.len(), 4);
+        assert_eq!(rows0[EROW_Z_TOLERANCE].detail, "Global (±3.5 m)");
+        st.editing_home = 1;
+        let rows1 = home_rows(&st, None);
+        assert_eq!(rows1[EROW_Z_TOLERANCE].detail, "Unlimited (2D)");
+        st.editing_home = 2;
+        let rows2 = home_rows(&st, None);
+        assert_eq!(rows2[EROW_Z_TOLERANCE].detail, "±2 m");
+    }
+
+    #[test]
+    fn contextual_presets_is_right_below_enabled_on_main_lock_page() {
+        let st = test_state();
+        let main_rows = rows(&st);
+        assert_eq!(ROW_ENABLED, 0);
+        assert_eq!(ROW_PRESETS_SUBMENU, 1);
+        assert_eq!(ROW_FULL_LOCK, 2);
+        assert_eq!(ROW_CLOTHING_ONLY, 3);
+        assert_eq!(ROW_SLOT_BASE, 4);
+        assert_eq!(main_rows.len(), 23);
+        assert_eq!(main_rows[ROW_ENABLED].label, TR.t("common.enabled"));
+        assert_eq!(main_rows[ROW_PRESETS_SUBMENU].label, TR.t("lock.presets"));
+        assert_eq!(main_rows[ROW_CLOTHING_ONLY].label, TR.t("lock.clothing_only"));
     }
 }

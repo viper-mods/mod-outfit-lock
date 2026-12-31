@@ -187,13 +187,17 @@ impl App {
         let sleep_cutscene_guard = cutscene
             && lock_on
             && lock::should_guard_sleep_cutscene(g, &self.lock, &active_scenes);
+        let workout_cutscene_guard = cutscene
+            && lock_on
+            && !sleep_cutscene_guard
+            && self.lock.borrow_mut().should_guard_workout_cutscene(&active_scenes);
         let lock_runs = lock_on && !(lock_allows_cutscenes && cutscene);
         let layers_runs = layers_on && !cutscene;
-        if !lock_runs && !sleep_cutscene_guard {
+        if !lock_runs && !sleep_cutscene_guard && !workout_cutscene_guard {
             shared::update_apply_guard_player(0, 0, 0, true, &[]);
             shared::update_apply_guard_companion(0, 0, &[]);
         }
-        if !lock_runs && !sleep_cutscene_guard && !layers_runs {
+        if !lock_runs && !sleep_cutscene_guard && !workout_cutscene_guard && !layers_runs {
             return;
         }
         let Ok(me) = g.player() else { return };
@@ -211,6 +215,8 @@ impl App {
             lock::tick(g, self, &me, model, &items, &active_scenes)
         } else if sleep_cutscene_guard {
             lock::tick_sleep_cutscene(g, self, &me, model, &items, &active_scenes)
+        } else if workout_cutscene_guard {
+            lock::tick_workout_cutscene(g, self, &me, model, &items, &active_scenes)
         } else {
             false
         };
