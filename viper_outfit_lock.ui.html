@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Outfit Tools v0.5.22-beta.7 Settings</title>
+<title>Outfit Tools v0.5.22-beta.8 Settings</title>
 <style>
   :root {
     --surface: rgba(255, 255, 255, 0.04);
@@ -279,7 +279,7 @@
 
   <div class="preview">
     <span id="previewText">Shower / Towel / Swim / Sleep allowed · Home Z ±3.5 m</span>
-    <span id="previewBadge" class="pill">v0.5.22-beta.7 · F7 Menu</span>
+    <span id="previewBadge" class="pill">v0.5.22-beta.8 · F7 Menu</span>
   </div>
 
   <div class="actions">
@@ -321,7 +321,7 @@
     const allowText = allowed.length ? `${allowed.join(" / ")} allowed` : "Strict lock (no exceptions)";
     const menu = $("key_menu").value.trim() || "F7";
     $("previewText").textContent = `${allowText} · Home Z ${zText}`;
-    $("previewBadge").textContent = `v0.5.22-beta.7 · ${menu} Menu`;
+    $("previewBadge").textContent = `v0.5.22-beta.8 · ${menu} Menu`;
   }
 
   function applyState(parsed) {

@@ -408,3 +408,6 @@ lock.wardrobe_fix_grant_failed.other = "Could not unlock {count} items in invent
 lock.wardrobe_fix_nothing = "No Wardrobe blockers needed fixing"
 lock.wardrobe_auto_stripped.one = "Wardrobe Fix: stripped {count} lingering mod anchor"
 lock.wardrobe_auto_stripped.other = "Wardrobe Fix: stripped {count} lingering mod anchors"
+lock.wardrobe_status = "Last Result"
+lock.wardrobe_status_ready = "Ready"
+lock.wardrobe_err_read = "Could not read current outfit — try again in-game"

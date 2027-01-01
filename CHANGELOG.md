@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.22-beta.8
+
+- **Wardrobe Save Fixer — Full Jason & Lucia Coverage + Unmistakable In-Menu Confirmation**:
+  - **Root causes fixed in GTA VI `1.0.2.1` (verified via IDA)**:
+    - Replaced default-deny `is_clothing_item` filtering in `Wardrobe Save Fixer` with GTA VI's complete wearable classifier (`is_wardrobe_wearable_item`), catching **Armor** (`armorarm`, `armorloadout`, `armorleg`, `armortorso`), **Piercings/Earrings**, **Wigs/Hair Accessories/Teeth Grills**, **Activity Outfits** (`0x5A9A_00A4` Workout, `0x4A19_048D` Jason shower towel, etc.), and any item with restricted `CItemDatabase` flags — while preserving body/hair/genitals and RAGE9 internal drape presets (`hempresets`, `hoodiepresets`, `collarsizepresets`, etc.).
+    - Fixed `CItemInfo + 0x18` restricted flag check to verify **BOTH bit 0 (`0x1`) AND bit 3 (`0x8`)** (`sub_14333A450`: `(flags & 0x9) == 0`).
+    - Fixed `CInventory` ownership check to verify `CInventoryItem + 0x18` **`count > 0`** (and restore `count = 1` when an existing entry is depleted), and fixed `UnlockManager` checking (`UNLOCK_0` bit 4 + `UNLOCK_1` bit 2 with `a3 = 0` on `0x0150_03E0`, stripping story-locked vanilla items cleanly instead of leaving them stuck).
+    - Scrubs stripped unowned mod anchors from active `locked_items` (saved to `store.txt`), `home_only_sessions`, and clothed presets so `Outfit Lock` never puts a stripped anchor back onto Jason/Lucia.
+  - **Unmistakable Confirmation Messages & Full Audit Logging**:
+    - Added a live **`Last Result`** status row inside `F7 -> Outfit Lock -> Wardrobe Save Fixer` (updated & refreshed immediately on Diagnose/Fix/Auto-Strip) PLUS deferred post-Wardrobe toast delivery once `SHOP_MENU` closes (since GTA VI suppresses in-world `UI_MSG_QUEUE` hints while `SHOP_MENU` is open) and zero silent failure paths.
+    - Logs every worn item (`hash:variant`, resolved name, piece/DB kind, `CItemInfo+0x18` flags, catalog/inventory/count/style/unlock status, and verdict) to `viper.log` on Diagnose/Fix.
+
 ## v0.5.22-beta.7
 
 - **New: Wardrobe Save Fixer (`F7 > Outfit Lock > Wardrobe Save Fixer`) — fixes GTA VI's `"Current outfit can't be saved"` / `"Restricted ~1~ can't be saved"` Wardrobe error cleanly and 100% savegame-safely!**
