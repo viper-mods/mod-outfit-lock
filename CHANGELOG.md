@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.22-beta.11
+
+- The wardrobe check leaves owned piercings in place. Missing catalog entries, armor, activity outfits, story locks and flag bit 3 alone no longer trigger removal. The check cannot predict whether the game will accept a save.
+- If vi_body.dll is loaded, the menu suggests testing with it disabled. Its role in failed saves is unconfirmed.
+- Both characters’ old restore exclusions reset once. Earlier versions recorded manual removals and fixer removals identically, so take pieces off again if you want them excluded. This update does not equip anything or edit saved looks. Update both mods to avoid the old fixer creating new exclusions.
+
 ## v0.5.22-beta.10
 
 - The fixer leaves saved locks, homes and presets intact and filters automatic restores and queued outfit requests.

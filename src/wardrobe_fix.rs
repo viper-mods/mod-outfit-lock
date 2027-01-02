@@ -1,26 +1,5 @@
-//! Native Safehouse Wardrobe Save Fixer for GTA VI `1.0.2.1`.
-//!
-//! Diagnoses and fixes `"Current outfit can't be saved"` / `"Restricted ~1~ can't be saved"`
-//! without ever forging non-catalog hashes into `CInventory` or savegames:
-//! - Inspects every worn wearable item (including Armor, Piercings, Activity Outfits, Mod Anchors,
-//!   and any item with restricted `CItemDatabase` flags — never blindly skipping unknown kinds!)
-//!   against `CItemDatabase` (`0x0ABB_75A0` / `0x00B1_ED80`), `CItemInfo + 0x18` bits 0 & 3
-//!   (verified `(flags & 0x9) == 0` at `0x142ebdc27`, `0x142ebd891`, and `0x14333a450`), the
-//!   character's Wardrobe `CATALOG_TREE` (`0x0ABB_8E50`: Jason `0x5843_69CB`, Lucia `0xD1F7_F979`,
-//!   excluding `NODE_OUTFITS = 0x0EBA_FD9B`), `CInventory` clothes ownership (`0x02ED_E700` ->
-//!   `*(inv + 0x90)` with verified `count > 0` at `CInventoryItem + 0x18`), and the native
-//!   `UnlockManager` unlock/visibility checks (`0x0150_0390` bit 2 & `0x044D_2510` bit 4 gated by
-//!   `0x0150_03E0`).
-//! - Detects lingering unowned mod anti-reset anchors (`0xBD78_0BCC`, `0x71FA_0D78` Lucia's
-//!   story prison anklet, `0x3C0C_BB33`, `0x82F4_0164`, `0x2416_B112`) and strips them safely
-//!   whenever real clothes are worn (both on-demand and automatically on Safehouse Wardrobe open).
-//! - Cleanly grants legitimate unowned vanilla `CItemDatabase + CATALOG_TREE` items into
-//!   `CInventory` (or restores `count = 1` when an existing entry has `count == 0`) using GTA VI's
-//!   native item factory & container pipeline (100% savegame-safe), and strips truly restricted /
-//!   story-locked / armor / non-catalog / NPC / pack blocking items while keeping all valid
-//!   Wardrobe items intact.
-//! - Picks an already-owned tiny Wardrobe jewelry anchor (`priority <= 3`) when `Outfit Tools`
-//!   needs an anti-reset anchor, before ever falling back to `0xBD78_0BCC` / `0x71FA_0D78`.
+//! The wardrobe audit checks clothing metadata. It cannot predict a native save.
+//! Catalog membership and inventory count guide grants, not removal.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -38,12 +17,11 @@ pub const WARDROBES: [(u64, u32); 2] = [
 /// Whole-outfits node inside `NODE_WARDROBE` (excluded when collecting individual garment lists).
 pub const NODE_OUTFITS: u32 = 0x0EBA_FD9B;
 
-/// `CItemInfo + 0x18` restricted flag mask verified in GTA VI `1.0.2.1`:
-/// - bit 0 (`0x01`): restricted / ephemeral item (`0x142ebdc27`, `0x142ebd891`, `0x143e9b470`)
-/// - bit 3 (`0x08`): non-saveable / non-persistent flag (`0x14333a450`: `(flags & 8) == 0 && (flags & 1) == 0`)
+/// Conservative grant filter. 0x142EBDC27 and 0x142EBD891 check only bit 0.
+/// 0x14333A450 tests (flags & 9) == 0. No link to the save button was established.
 pub const CITEM_RESTRICTED_MASK: u32 = 0x9;
 
-/// Special/activity outfit & towel hashes that are never saveable as individual Wardrobe pieces.
+/// Activity hashes excluded from grants.
 const RESTRICTED_ACTIVITY_HASHES: [u32; 7] = [
     0x4A19_048D, // towelshower_mr1 (Jason)
     0xAFFE_B862, // towelshower_fr1 (Lucia)
@@ -54,7 +32,7 @@ const RESTRICTED_ACTIVITY_HASHES: [u32; 7] = [
     0xE3C0_7CEB, // CHARACTER_PLAYER_OUTFIT_ROBES_001
 ];
 
-/// Restricted activity / armor kinds that GTA VI's native Safehouse Wardrobe refuses to save.
+/// Towel and armor kinds excluded from grants.
 pub const RESTRICTED_KINDS: [u32; 5] = [
     0x93D8_D754, // towel (shower towel)
     0x2385_8DCE, // armorarm
@@ -228,7 +206,7 @@ pub struct ItemStatus {
     pub raw_flags: u32,
     /// `CItemInfo + 0x0C` kind hash (when `in_item_db == true`).
     pub item_db_kind: Option<u32>,
-    /// `(CItemInfo + 0x18) & 0x9 == 0`: normal saveable item (bit 0 or bit 3 set = restricted).
+    /// `(CItemInfo + 0x18) & 0x9 == 0`: conservative grant filter.
     pub flag_valid: bool,
     /// Present in the character's Wardrobe `CATALOG_TREE` (`0x5843_69CB` / `0xD1F7_F979`, outside `NODE_OUTFITS`).
     pub in_catalog: bool,
@@ -245,18 +223,6 @@ pub struct ItemStatus {
 }
 
 impl ItemStatus {
-    /// True if the item is natively valid, listed in the Wardrobe catalog, owned (`count > 0`),
-    /// and unlocked in `UnlockManager`.
-    #[inline]
-    pub const fn is_wardrobe_valid(self) -> bool {
-        self.in_item_db
-            && self.flag_valid
-            && self.in_catalog
-            && self.in_inventory
-            && self.unlocked
-            && !self.restricted_activity
-    }
-
     /// True if the item is a legitimate, unlocked vanilla Wardrobe item that can be safely granted
     /// into `CInventory` (real `CItemDatabase` row + `CATALOG_TREE` entry, not restricted, and not
     /// story-locked in `UnlockManager`).
@@ -270,7 +236,7 @@ impl ItemStatus {
     }
 }
 
-/// Why a worn item blocks GTA VI's native `"Save Current Outfit"` Wardrobe button.
+/// Proposed action for a worn item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockReason {
     /// Leftover unowned mod anti-reset anchor (`0xBD78_0BCC`, `0x71FA_0D78`, `0x3C0C_BB33`,
@@ -279,12 +245,11 @@ pub enum BlockReason {
     /// Legitimate, unlocked vanilla Wardrobe item present in `CItemDatabase` + `CATALOG_TREE`,
     /// just not currently owned in `CInventory` (or owned with `count == 0`).
     UnownedVanilla,
-    /// Restricted / armor / story-locked / non-catalog / NPC / custom-pack / shower-towel /
-    /// activity item that cannot be saved in the native Wardrobe.
-    RestrictedOrNonCatalog,
+    /// Known shower towel or database bit 0.
+    Restricted,
 }
 
-/// One blocking item found on the player ped.
+/// One suggested clothing change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockedItem {
     pub item: Item,
@@ -306,9 +271,9 @@ pub struct InspectedItem {
 pub struct Diagnosis {
     /// Total wearable clothing/accessory/armor pieces (plus any mod anti-reset anchors) checked.
     pub total_wearables: usize,
-    /// Count of wearables that already pass every native Wardrobe save check.
+    /// Count of wearables the fixer leaves alone.
     pub valid_count: usize,
-    /// Blocking items preventing native Wardrobe save, in outfit order.
+    /// Proposed changes, in outfit order.
     pub blocked: Vec<BlockedItem>,
     /// Complete audit log of every worn item on the ped (both wearables and skipped identity parts).
     pub inspected: Vec<InspectedItem>,
@@ -321,7 +286,7 @@ impl Diagnosis {
     }
 
     #[inline]
-    pub fn is_saveable(&self) -> bool {
+    pub fn is_clean(&self) -> bool {
         !self.is_bare() && self.blocked.is_empty()
     }
 
@@ -337,19 +302,19 @@ impl Diagnosis {
         self.count_reason(BlockReason::UnownedVanilla)
     }
 
-    pub fn restricted_or_non_catalog(&self) -> usize {
-        self.count_reason(BlockReason::RestrictedOrNonCatalog)
+    pub fn restricted(&self) -> usize {
+        self.count_reason(BlockReason::Restricted)
     }
 }
 
-/// Action plan computed by [`plan_wardrobe_fix`] to make the current outfit saveable cleanly.
+/// Action plan computed by [`plan_wardrobe_fix`] for the clothing check.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FixPlan {
     /// Legitimate vanilla `CItemDatabase + CATALOG_TREE` items to grant cleanly into `CInventory`.
     pub grant_vanilla: Vec<Item>,
     /// Leftover unowned mod anti-reset anchors to strip from the ped.
     pub strip_anchors: Vec<Item>,
-    /// Restricted / armor / story-locked / non-catalog / NPC / pack items to strip from the ped.
+    /// Towels and restricted items to strip.
     pub strip_restricted: Vec<Item>,
     /// Final sorted outfit items to apply when `needs_apply()` is true.
     pub resulting_items: Vec<Item>,
@@ -368,22 +333,16 @@ impl FixPlan {
     }
 }
 
-/// Classifies one wearable item given its [`ItemStatus`]. Returns `None` if saveable.
+/// Only known temporary towels, fallback anchors and the common bit-0
+/// restriction justify removal. A missing catalog row is informational.
 pub fn classify_wearable(hash: u32, status: ItemStatus) -> Option<BlockReason> {
-    if shared::is_fallback_anchor(hash) {
-        return (hash == 0x71FA_0D78 || !status.is_wardrobe_valid()).then_some(BlockReason::ModAnchor);
+    if shared::is_fallback_anchor(hash) && (hash == 0x71FA_0D78 || !status.in_inventory) {
+        return Some(BlockReason::ModAnchor);
     }
-    if status.restricted_activity || (status.in_item_db && !status.flag_valid) {
-        return Some(BlockReason::RestrictedOrNonCatalog);
+    if matches!(hash, 0x4A19_048D | 0xAFFE_B862) || (status.in_item_db && status.raw_flags & 1 != 0) {
+        return Some(BlockReason::Restricted);
     }
-    if status.is_wardrobe_valid() {
-        return None;
-    }
-    if status.is_grantable_vanilla() {
-        // Real unlocked vanilla Wardrobe item in CItemDatabase + CATALOG_TREE, just unowned (or count==0).
-        return Some(BlockReason::UnownedVanilla);
-    }
-    Some(BlockReason::RestrictedOrNonCatalog)
+    (!status.in_inventory && status.is_grantable_vanilla()).then_some(BlockReason::UnownedVanilla)
 }
 
 /// Diagnoses `cur_items` for native Safehouse Wardrobe saving.
@@ -431,17 +390,7 @@ where
     diag
 }
 
-/// Builds a 100% savegame-safe fix plan from `cur_items` and its [`Diagnosis`].
-///
-/// - Legitimate unowned unlocked vanilla Wardrobe items (`BlockReason::UnownedVanilla`) are queued
-///   in `grant_vanilla` (never forged!).
-/// - Truly restricted / armor / story-locked / non-catalog / NPC / pack items
-///   (`BlockReason::RestrictedOrNonCatalog`) are queued in `strip_restricted`.
-/// - Leftover unowned mod anti-reset anchors (`BlockReason::ModAnchor`) are queued in
-///   `strip_anchors` **when at least 1 valid (or newly granted vanilla) Wardrobe wearable will
-///   remain on the ped**; if stripping the anchor would leave 0 wearables (completely bare),
-///   we keep the anchor to avoid RAGE9's 0-item jeans+tank fallback and set
-///   `anchor_kept_because_bare = true` + `warn_bare_after_fix = true`.
+/// Keep the last fallback anchor if removing it would trigger a clothing reset.
 pub fn plan_wardrobe_fix(cur_items: &[Item], diag: &Diagnosis) -> FixPlan {
     let mut plan = FixPlan::default();
     let mut grant_hashes = BTreeSet::new();
@@ -454,7 +403,7 @@ pub fn plan_wardrobe_fix(cur_items: &[Item], diag: &Diagnosis) -> FixPlan {
                     plan.grant_vanilla.push(b.item);
                 }
             }
-            BlockReason::RestrictedOrNonCatalog => {
+            BlockReason::Restricted => {
                 strip_hashes.insert(b.item.hash);
                 plan.strip_restricted.push(b.item);
             }
@@ -492,7 +441,7 @@ pub fn plan_wardrobe_fix(cur_items: &[Item], diag: &Diagnosis) -> FixPlan {
 ///
 /// Returns `Some(cleaned_items)` if `cur_items` has BOTH:
 /// 1. At least one leftover unowned mod anti-reset anchor (`shared::is_fallback_anchor(h)` and
-///    `(h == 0x71FA_0D78 || !is_owned_valid(h))`), AND
+///    `(h == 0x71FA_0D78 || !is_owned(h))`), AND
 /// 2. At least one other real non-anchor clothing/accessory wearable (`is_wearable(h)` and
 ///    `!shared::is_fallback_anchor(h)`).
 ///
@@ -501,7 +450,7 @@ pub fn plan_wardrobe_fix(cur_items: &[Item], diag: &Diagnosis) -> FixPlan {
 pub fn plan_auto_strip_anchor<W, O>(
     cur_items: &[Item],
     is_wearable: W,
-    is_owned_valid: O,
+    is_owned: O,
 ) -> Option<Vec<Item>>
 where
     W: Fn(u32) -> bool,
@@ -514,7 +463,7 @@ where
             continue;
         }
         if shared::is_fallback_anchor(it.hash) {
-            if it.hash == 0x71FA_0D78 || !is_owned_valid(it.hash) {
+            if it.hash == 0x71FA_0D78 || !is_owned(it.hash) {
                 unowned_anchors.insert(it.hash);
             }
         } else if is_wearable(it.hash) {
@@ -951,7 +900,6 @@ mod runtime {
             .and_then(|p| rd::<u32>(&mut mem, p + 0x18))
             .unwrap_or(0);
         let item_db_kind = info.and_then(|p| rd::<u32>(&mut mem, p + 0x0C)).filter(|&k| k != 0);
-        // Verified at `0x142ebdc27` / `0x142ebd891` / `0x14333a450`: bits 0 & 3 must both be 0.
         let flag_valid = in_item_db && (raw_flags & CITEM_RESTRICTED_MASK) == 0;
         let in_catalog = listed.contains(&hash);
         let owned_entry = owned.get(&hash).copied();
@@ -1287,6 +1235,18 @@ mod tests {
     }
 
     #[test]
+    fn unlisted_owned_piercings_are_audited_and_kept() {
+        let items = [item(0x01C2_6B79, 1), item(0x1CFB_2342, 2)];
+        let diag = diagnose_outfit(&items, |_| Some(KIND_PIERCINGS), |_, _| ItemStatus {
+            in_catalog: false, ..valid_status(KIND_PIERCINGS)
+        });
+        assert_eq!(diag.inspected.len(), 2);
+        assert!(diag.is_clean());
+        let plan = plan_wardrobe_fix(&items, &diag);
+        assert!(!plan.needs_apply() && plan.grant_vanilla.is_empty());
+    }
+
+    #[test]
     fn diagnoses_mod_anchor_unowned_vanilla_and_restricted_separately() {
         let body = item(0x9001, 0);
         let shirt = item(0x2001, 0); // valid owned vanilla
@@ -1322,18 +1282,18 @@ mod tests {
 
         let diag = diagnose_outfit(&cur, kind_of, status_of);
         assert_eq!(diag.total_wearables, 5);
-        assert_eq!(diag.valid_count, 1);
+        assert_eq!(diag.valid_count, 2);
         assert_eq!(diag.mod_anchors(), 1);
         assert_eq!(diag.unowned_vanilla(), 1);
-        assert_eq!(diag.restricted_or_non_catalog(), 2);
+        assert_eq!(diag.restricted(), 1);
         assert_eq!(diag.inspected.len(), 6);
-        assert!(!diag.is_saveable());
+        assert!(!diag.is_clean());
         assert!(!diag.is_bare());
 
         let plan = plan_wardrobe_fix(&cur, &diag);
         assert_eq!(plan.grant_vanilla, vec![pants]);
         assert_eq!(plan.strip_anchors, vec![lucia_prison_anklet]);
-        assert_eq!(plan.strip_restricted, vec![npc_hat, restricted_item]);
+        assert_eq!(plan.strip_restricted, vec![restricted_item]);
         assert!(!plan.warn_bare_after_fix);
         assert!(!plan.anchor_kept_because_bare);
         assert!(plan.needs_apply());
@@ -1341,12 +1301,12 @@ mod tests {
         assert!(plan.resulting_items.contains(&shirt));
         assert!(plan.resulting_items.contains(&pants));
         assert!(!plan.resulting_items.contains(&lucia_prison_anklet));
-        assert!(!plan.resulting_items.contains(&npc_hat));
+        assert!(plan.resulting_items.contains(&npc_hat));
         assert!(!plan.resulting_items.contains(&restricted_item));
     }
 
     #[test]
-    fn jason_catches_armor_bit3_restricted_story_locked_count0_and_activity_without_flagging_body_or_hem_presets() {
+    fn armor_bit3_story_lock_and_activity_alone_do_not_trigger_removal() {
         let jason_body = item(0x9001, 0);
         let jason_hair = item(0x9002, 0);
         let jason_genitals = item(0x7D49_E472, 0x44E2_1C90);
@@ -1416,18 +1376,15 @@ mod tests {
         let diag = diagnose_outfit(&cur, kind_of, status_of);
         // 4 non-wearables skipped (body, hair, genitals, hem_preset); 7 wearables inspected!
         assert_eq!(diag.total_wearables, 7);
-        assert_eq!(diag.valid_count, 1);
+        assert_eq!(diag.valid_count, 5);
         assert_eq!(diag.mod_anchors(), 1);
         assert_eq!(diag.unowned_vanilla(), 1);
-        assert_eq!(diag.restricted_or_non_catalog(), 4);
+        assert_eq!(diag.restricted(), 0);
 
         let plan = plan_wardrobe_fix(&cur, &diag);
         assert_eq!(plan.grant_vanilla, vec![count_zero_piercing]);
         assert_eq!(plan.strip_anchors, vec![jason_bangle]);
-        assert_eq!(
-            plan.strip_restricted,
-            vec![armor_vest, bit3_story_pants, story_locked_hat, jason_workout]
-        );
+        assert!(plan.strip_restricted.is_empty());
         // Body, hair, genitals, hem_preset, valid_shirt, and granted piercing ALL preserved!
         assert!(plan.resulting_items.contains(&jason_body));
         assert!(plan.resulting_items.contains(&jason_hair));
@@ -1435,10 +1392,10 @@ mod tests {
         assert!(plan.resulting_items.contains(&hem_preset));
         assert!(plan.resulting_items.contains(&valid_shirt));
         assert!(plan.resulting_items.contains(&count_zero_piercing));
-        assert!(!plan.resulting_items.contains(&armor_vest));
-        assert!(!plan.resulting_items.contains(&bit3_story_pants));
-        assert!(!plan.resulting_items.contains(&story_locked_hat));
-        assert!(!plan.resulting_items.contains(&jason_workout));
+        assert!(plan.resulting_items.contains(&armor_vest));
+        assert!(plan.resulting_items.contains(&bit3_story_pants));
+        assert!(plan.resulting_items.contains(&story_locked_hat));
+        assert!(plan.resulting_items.contains(&jason_workout));
         assert!(!plan.resulting_items.contains(&jason_bangle));
     }
 
@@ -1482,9 +1439,8 @@ mod tests {
         );
         let plan = plan_wardrobe_fix(&cur, &diag);
         assert!(plan.grant_vanilla.is_empty(), "must NEVER grant non-catalog or restricted items");
-        assert_eq!(plan.strip_restricted.len(), 3);
-        assert!(plan.warn_bare_after_fix);
-        assert_eq!(plan.resulting_items, vec![body]);
+        assert_eq!(plan.strip_restricted, vec![shower_towel, restricted_flag]);
+        assert_eq!(plan.resulting_items, vec![npc_jacket, body]);
     }
 
     #[test]
@@ -1500,7 +1456,7 @@ mod tests {
         );
         assert_eq!(diag.total_wearables, 1);
         assert_eq!(diag.mod_anchors(), 1);
-        assert!(!diag.is_saveable());
+        assert!(!diag.is_clean());
 
         let plan = plan_wardrobe_fix(&cur, &diag);
         assert!(plan.strip_anchors.is_empty());

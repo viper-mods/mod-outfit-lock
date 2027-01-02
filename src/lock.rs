@@ -2801,8 +2801,7 @@ impl LockState {
     /// Priority order:
     /// 1. Live tiny jewelry/piercing (`priority <= 5`) already worn in `cur_items`
     /// 2. Already-owned tiny Wardrobe jewelry (`priority <= 3`: rings, anklets, bracelets, watches)
-    ///    in the character's `CInventory` + `CATALOG_TREE` (preferred over unowned fallback hashes
-    ///    so native Wardrobe saving is never blocked!)
+    ///    in the character's `CInventory` + `CATALOG_TREE` (preferred over unowned fallback hashes)
     /// 3. Remembered tiny jewelry/piercing for `model` (`priority <= 5`)
     /// 4. Tiny jewelry/piercing from `who`'s saved presets / lead locks (`priority <= 5`)
     /// 5. Any Appearance Menu `bbc-mods`-safe fallback anchor already worn in `cur_items`
@@ -4878,7 +4877,6 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
             .as_ref()
             .is_some_and(|(m, items)| *m == mh && items.as_slice() == cur_items);
         if has_fallback_anchor && !already_tried {
-            let listed = wardrobe_fix::listed_wardrobe_items(mh);
             let owned = wardrobe_fix::owned_inventory_entries();
             let cleaned = {
                 let st = state.borrow();
@@ -4892,10 +4890,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                                 .kind(h)
                                 .is_some_and(wardrobe_fix::is_wardrobe_wearable_kind)
                     },
-                    |h| {
-                        wardrobe_fix::inspect_item_live(h, core_ref.catalog.kind(h), &listed, &owned, false)
-                            .is_wardrobe_valid()
-                    },
+                    |h| owned.is_empty() || owned.get(&h).is_some_and(|e| e.count > 0),
                 )
             };
             if let Some(target) = cleaned {
@@ -6532,7 +6527,7 @@ fn wardrobe_fix_rows(st: &LockState) -> Vec<Row> {
         .last_wardrobe_status_msg
         .clone()
         .unwrap_or_else(|| TR.t("lock.wardrobe_diagnose_desc"));
-    alloc::vec![
+    let mut rows = alloc::vec![
         Row::action(TR.t("lock.wardrobe_diagnose")).description(TR.t("lock.wardrobe_diagnose_desc")),
         Row::action(TR.t("lock.wardrobe_fix_now")).description(TR.t("lock.wardrobe_fix_now_desc")),
         Row::toggle(TR.t("lock.auto_strip_anchor"), st.auto_strip_anchor_wardrobe)
@@ -6540,7 +6535,12 @@ fn wardrobe_fix_rows(st: &LockState) -> Vec<Row> {
         Row::action(TR.t("lock.wardrobe_status"))
             .detail(status_detail)
             .description(status_desc),
-    ]
+    ];
+    if crate::wardrobe_hold::body_loaded() {
+        let hint = TR.t("lock.wardrobe_body");
+        rows.push(Row::action(hint.clone()).description(hint));
+    }
+    rows
 }
 
 fn player_pos(g: &Game<'_>) -> Option<Vec3> {
@@ -6632,11 +6632,12 @@ fn report_wardrobe_status(
 }
 
 pub fn recheck(g: &Game<'_>, app: &App) {
+    app.core.borrow_mut().holds.release_legacy(g);
     if app.core.borrow().holds.checks.iter().all(Option::is_none) { return; }
     let Ok(model) = g.player().and_then(|p| p.model()) else { return };
     let Some(sec) = app.core.borrow_mut().holds.due(model.hash(), g.now_ms()) else { return };
     let result = match diagnose_live_player(g, &app.lock) {
-        Ok((_, _, _, _, d)) if d.is_saveable() => format!("{sec}s: saveable"),
+        Ok((_, _, _, _, d)) if d.is_clean() => format!("{sec}s: {}", format_diagnosis_summary(&d)),
         Ok((_, _, _, _, d)) if d.is_bare() => format!("{sec}s: bare"),
         Ok((_, _, _, _, d)) => {
             let hashes: Vec<_> = d.blocked.iter().map(|b| b.item.hash).collect();
@@ -6644,7 +6645,7 @@ pub fn recheck(g: &Game<'_>, app: &App) {
             let labels: Vec<_> = hashes.iter().map(|&h| {
                 app.core.borrow().holds.label(model.hash(), h, names.get(&h).map_or("", |s| s.as_str()))
             }).collect();
-            format!("{sec}s: blocked: {}", labels.join(", "))
+            format!("{sec}s: {}", labels.join(", "))
         }
         Err(e) => format!("{sec}s: {e}"),
     };
@@ -6658,8 +6659,13 @@ fn format_diagnosis_summary(diag: &wardrobe_fix::Diagnosis) -> String {
     if diag.is_bare() {
         return TR.t("lock.wardrobe_diag_bare");
     }
-    if diag.is_saveable() {
-        return TR.n("lock.wardrobe_diag_ok", diag.valid_count as u64, &[]);
+    if diag.is_clean() {
+        let mut msg = TR.n("lock.wardrobe_diag_ok", diag.valid_count as u64, &[]);
+        if diag.inspected.iter().any(|i| i.wearable && !i.status.in_catalog && i.status.in_inventory) {
+            msg.push_str(" ");
+            msg.push_str(&TR.t("lock.wardrobe_info"));
+        }
+        return msg;
     }
     let mut parts: Vec<String> = Vec::new();
     let anchors = diag.mod_anchors();
@@ -6670,7 +6676,7 @@ fn format_diagnosis_summary(diag: &wardrobe_fix::Diagnosis) -> String {
     if unowned > 0 {
         parts.push(TR.n("lock.wardrobe_part_unowned", unowned as u64, &[]));
     }
-    let restricted = diag.restricted_or_non_catalog();
+    let restricted = diag.restricted();
     if restricted > 0 {
         parts.push(TR.n("lock.wardrobe_part_restricted", restricted as u64, &[]));
     }
@@ -6688,16 +6694,16 @@ fn log_diagnosis_details(model: Model, listed_count: usize, owned_count: usize, 
     let hashes: Vec<u32> = diag.inspected.iter().map(|i| i.item.hash).collect();
     let names = shared::resolve_names(&hashes);
     viper::log!(
-        "outfit-lock: wardrobe diagnose ({who}, {:016X}): saveable={} bare={} wearables={} valid={} blocked={} (anchors={}, unowned_vanilla={}, restricted_or_non_catalog={}) [catalog={}, owned={}]",
+        "outfit-lock: wardrobe diagnose ({who}, {:016X}): clean={} bare={} wearables={} unchanged={} changes={} (anchors={}, unowned_vanilla={}, restricted={}) [catalog={}, owned={}]",
         model.hash(),
-        diag.is_saveable(),
+        diag.is_clean(),
         diag.is_bare(),
         diag.total_wearables,
         diag.valid_count,
         diag.blocked.len(),
         diag.mod_anchors(),
         diag.unowned_vanilla(),
-        diag.restricted_or_non_catalog(),
+        diag.restricted(),
         listed_count,
         owned_count,
     );
@@ -6710,10 +6716,11 @@ fn log_diagnosis_details(model: Model, listed_count: usize, owned_count: usize, 
             "skip-identity"
         } else {
             match entry.reason {
+                None if !entry.status.in_catalog => "INFO:NotListed",
                 None => "OK",
-                Some(BlockReason::ModAnchor) => "BLOCK:ModAnchor",
-                Some(BlockReason::UnownedVanilla) => "BLOCK:UnownedVanilla",
-                Some(BlockReason::RestrictedOrNonCatalog) => "BLOCK:RestrictedOrNonCatalog",
+                Some(BlockReason::ModAnchor) => "CHECK:ModAnchor",
+                Some(BlockReason::UnownedVanilla) => "CHECK:UnownedVanilla",
+                Some(BlockReason::Restricted) => "CHECK:Restricted",
             }
         };
         let st = entry.status;
@@ -6950,10 +6957,10 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 log_diagnosis_details(model, listed.len(), owned_count, &diag);
                 let badge = if diag.is_bare() {
                     String::from("0 items")
-                } else if diag.is_saveable() {
+                } else if diag.is_clean() {
                     format!("OK ({})", diag.valid_count)
                 } else {
-                    format!("{} blocked", diag.blocked.len())
+                    format!("{}", diag.blocked.len())
                 };
                 report_wardrobe_status(g, app, menu, badge, format_diagnosis_summary(&diag));
             }
@@ -6970,13 +6977,13 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                 log_diagnosis_details(model, listed.len(), owned_count, &diag);
                 if diag.is_bare() {
                     report_wardrobe_status(g, app, menu, String::from("0 items"), TR.t("lock.wardrobe_diag_bare"));
-                } else if diag.is_saveable() {
+                } else if diag.is_clean() {
                     report_wardrobe_status(
                         g,
                         app,
                         menu,
                         format!("OK ({})", diag.valid_count),
-                        TR.n("lock.wardrobe_diag_ok", diag.valid_count as u64, &[]),
+                        format_diagnosis_summary(&diag),
                     );
                 } else {
                     let plan = wardrobe_fix::plan_wardrobe_fix(&cur_items, &diag);
@@ -7042,12 +7049,12 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                         }
                     } else if plan.warn_bare_after_fix {
                         (
-                            String::from("Fixed (0 items)"),
+                            format!("-{}", stripped_anchors + stripped_restricted),
                             TR.f("lock.wardrobe_fix_done_bare", &[("details", &parts.join(", "))]),
                         )
                     } else {
                         (
-                            format!("Fixed ({})", stripped_anchors + granted + stripped_restricted),
+                            format!("+{granted} / -{}", stripped_anchors + stripped_restricted),
                             TR.f("lock.wardrobe_fix_done", &[("details", &parts.join(", "))]),
                         )
                     };
