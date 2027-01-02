@@ -2720,6 +2720,7 @@ impl LockState {
         };
         let mut merged = keep_live_kinds(cur_items, &base, &self.kept_kinds, &memory);
         self.ensure_anchor_accessory(model, cur_items, &mut merged);
+        self.core.borrow().holds.filter(model.hash(), &mut merged);
         merged
     }
 
@@ -3782,6 +3783,39 @@ impl LockState {
         Ok((true, false))
     }
 
+    // Saved locks and presets stay intact. Discard stale working copies as soon
+    // as either fixer acts, including snapshots taken before a transition.
+    pub fn filter_sessions(&mut self, g: &Game<'_>, model: Model) {
+        let key = Character::of(model).key();
+        let mh = model.hash();
+        let mut core = self.core.borrow_mut();
+        let holds = &mut core.holds;
+        if self.locked_model == Some(model) { holds.warn(g, mh, &self.locked_items); }
+        if let Some(items) = self.lead_locks.get(&key) { holds.warn(g, mh, items); }
+        if let Some(set) = self.presets.get(&key) {
+            for items in set { holds.warn(g, mh, items); }
+        }
+        if let Some(s) = self.home_only_sessions.get_mut(&key) {
+            holds.filter(mh, &mut s.home_items);
+            holds.filter(mh, &mut s.pre_home_items);
+        }
+        if let Some(s) = self.workout_sessions.get_mut(&key) {
+            holds.filter(mh, &mut s.active_items);
+            holds.filter(mh, &mut s.restore_items);
+        }
+        if let Some(s) = self.sleep_sessions.get_mut(&key) {
+            holds.filter(mh, &mut s.active_items);
+            holds.filter(mh, &mut s.restore_items);
+        }
+        if let Some((who, items)) = &mut self.home_exit_restore_target {
+            if *who == Character::of(model) { holds.filter(mh, items); }
+        }
+        if let Some(k) = self.kept.by_model.get_mut(&mh) {
+            for items in k.memory.values_mut() { holds.filter(mh, items); }
+        }
+        self.last_anchor_by_model.retain(|&m, i| m != mh || !holds.blocks(m, &[*i]));
+    }
+
     fn preset(&self, who: Character, kind: PresetKind) -> Vec<Item> {
         self.presets
             .get(&who.key())
@@ -3938,6 +3972,7 @@ fn apply_items(g: &Game<'_>, app: &App, items: Vec<Item>, announce: bool, clear_
         g,
         &app.core,
         items,
+        reason,
         alloc::boxed::Box::new(move |g, res| finish_apply(g, &lock, notify, clear_heat, reason, res.map(|_| ()))),
     )
 }
@@ -4054,6 +4089,7 @@ fn plan_preset_equip(
         };
         let mut merged = keep_live_kinds(cur_items, &base, &st.kept_kinds, &memory);
         st.ensure_anchor_accessory(model, cur_items, &mut merged);
+        st.core.borrow().holds.filter(model.hash(), &mut merged);
         let changed = merged != cur_items;
         (merged, changed)
     } else {
@@ -4093,6 +4129,8 @@ fn equip_preset_items_with_live(
     let state = &app.lock;
     let (target, changed) = {
         let mut st = state.borrow_mut();
+        let mut preset_items = preset_items;
+        app.core.borrow_mut().holds.saved(g, model.hash(), &mut preset_items);
         let (target, changed) = plan_preset_equip(&mut st, model, cur_items, preset_items);
         // Automatic threshold swaps (`!announce`) update `locked_items` IN MEMORY ONLY — NEVER
         // flushing `store.txt` (`FlushFileBuffers` + `MoveFileExW(WRITE_THROUGH)`) mid-stride!
@@ -4866,9 +4904,8 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
                 {
                     let mut st = state.borrow_mut();
                     st.last_wardrobe_auto_strip_sig = Some((mh, cur_items.to_vec()));
-                    if st.full_lock || st.slot_locks.iter().any(|&b| b) {
-                        st.set_locked_items_in_memory(model, target.clone());
-                    }
+                    app.core.borrow_mut().holds.fix(g, mh, cur_items, &target);
+                    st.filter_sessions(g, model);
                     st.last_wardrobe_status_badge = Some(format!("-{stripped_count}"));
                     st.last_wardrobe_status_msg = Some(msg.clone());
                     // GTA VI suppresses `UI_MSG_QUEUE` while `SHOP_MENU` is open, so also flush on close.
@@ -5235,6 +5272,7 @@ pub fn tick(g: &Game<'_>, app: &App, me: &Ped<'_>, model: Model, cur_items: &[It
         };
         let mut target = keep_live_kinds(cur_items, &base, &st.kept_kinds, &memory);
         st.ensure_anchor_accessory(model, cur_items, &mut target);
+        app.core.borrow_mut().holds.saved(g, model.hash(), &mut target);
         if target == cur_items {
             None
         } else if let Some(reason) = drifted {
@@ -5665,6 +5703,7 @@ impl LockState {
             self.preserve_companion_quick_gear(cur, &mut target);
         }
         self.ensure_anchor_accessory(model, cur, &mut target);
+        self.core.borrow().holds.filter(model.hash(), &mut target);
         target.sort_unstable_by_key(|i| (i.hash, i.variant));
         target.dedup();
         (target != cur).then_some(target)
@@ -6067,6 +6106,7 @@ pub fn tick_other_sleep_cutscene(g: &Game<'_>, app: &App, player_model: Model, a
         &app.core,
         Some(handle),
         target,
+        reason,
         alloc::boxed::Box::new(move |_g, res| {
             if let Err(e) = res {
                 viper::log!("outfit-lock: dressing {} failed: {e:?}", other_who.name());
@@ -6243,6 +6283,7 @@ pub fn tick_other(g: &Game<'_>, app: &App, player_model: Model, active_scenes: &
         &app.core,
         Some(handle),
         target,
+        reason,
         alloc::boxed::Box::new(move |_g, res| {
             if let Err(e) = res {
                 viper::log!("outfit-lock: dressing {} failed: {e:?}", other_who.name());
@@ -6588,6 +6629,29 @@ fn report_wardrobe_status(
     }
     refresh(g, app, menu);
     let _ = g.notify(&msg);
+}
+
+pub fn recheck(g: &Game<'_>, app: &App) {
+    if app.core.borrow().holds.checks.iter().all(Option::is_none) { return; }
+    let Ok(model) = g.player().and_then(|p| p.model()) else { return };
+    let Some(sec) = app.core.borrow_mut().holds.due(model.hash(), g.now_ms()) else { return };
+    let result = match diagnose_live_player(g, &app.lock) {
+        Ok((_, _, _, _, d)) if d.is_saveable() => format!("{sec}s: saveable"),
+        Ok((_, _, _, _, d)) if d.is_bare() => format!("{sec}s: bare"),
+        Ok((_, _, _, _, d)) => {
+            let hashes: Vec<_> = d.blocked.iter().map(|b| b.item.hash).collect();
+            let names = shared::resolve_names(&hashes);
+            let labels: Vec<_> = hashes.iter().map(|&h| {
+                app.core.borrow().holds.label(model.hash(), h, names.get(&h).map_or("", |s| s.as_str()))
+            }).collect();
+            format!("{sec}s: blocked: {}", labels.join(", "))
+        }
+        Err(e) => format!("{sec}s: {e}"),
+    };
+    viper::log!("outfit-tools: wardrobe {result}");
+    let mut st = app.lock.borrow_mut();
+    st.last_wardrobe_status_badge = Some(result.clone());
+    st.last_wardrobe_status_msg = Some(result);
 }
 
 fn format_diagnosis_summary(diag: &wardrobe_fix::Diagnosis) -> String {
@@ -6943,54 +7007,16 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, event: Event) -> Result<(
                             }
                         }
                     }
+                    if !plan.needs_apply() {
+                        app.core.borrow_mut().holds.fix(g, model.hash(), &cur_items, &cur_items);
+                    }
                     let stripped_anchors = plan.strip_anchors.len();
                     let stripped_restricted = plan.strip_restricted.len();
                     if plan.needs_apply() {
                         let target = plan.resulting_items.clone();
-                        let strip_anchor_hashes: BTreeSet<u32> =
-                            plan.strip_anchors.iter().map(|i| i.hash).collect();
-                        {
-                            let mut st = app.lock.borrow_mut();
-                            st.last_wardrobe_auto_strip_sig = Some((model.hash(), target.clone()));
-                            let mut changed_saved = false;
-                            if st.full_lock || st.slot_locks.iter().any(|&b| b) {
-                                st.set_locked_items_in_memory(model, target.clone());
-                                changed_saved = true;
-                            }
-                            // Also scrub stripped unowned mod anchors from `home_only_sessions` and
-                            // this protagonist's presets that still carry real clothes so Outfit Lock
-                            // never puts the stripped mod anchor right back onto Jason/Lucia!
-                            if !strip_anchor_hashes.is_empty() {
-                                let key = Character::of(model).key();
-                                if let Some(sess) = st.home_only_sessions.get_mut(&key) {
-                                    sess.pre_home_items
-                                        .retain(|i| !strip_anchor_hashes.contains(&i.hash));
-                                }
-                                let core_rc = Rc::clone(&st.core);
-                                let core_ref = core_rc.borrow();
-                                if let Some(pset) = st.presets.get_mut(&key) {
-                                    for slot_items in pset.iter_mut() {
-                                        let has_other_wearable = slot_items.iter().any(|i| {
-                                            !strip_anchor_hashes.contains(&i.hash)
-                                                && core_ref
-                                                    .catalog
-                                                    .kind(i.hash)
-                                                    .is_some_and(wardrobe_fix::is_wardrobe_wearable_kind)
-                                        });
-                                        if has_other_wearable {
-                                            let before = slot_items.len();
-                                            slot_items.retain(|i| !strip_anchor_hashes.contains(&i.hash));
-                                            if slot_items.len() != before {
-                                                changed_saved = true;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if changed_saved {
-                                st.save(g);
-                            }
-                        }
+                        app.lock.borrow_mut().last_wardrobe_auto_strip_sig = Some((model.hash(), target.clone()));
+                        app.core.borrow_mut().holds.fix(g, model.hash(), &cur_items, &target);
+                        app.lock.borrow_mut().filter_sessions(g, model);
                         let _ = apply_items(g, app, target, false, false, "wardrobe save fix");
                     }
                     let mut parts: Vec<String> = Vec::new();
@@ -11956,6 +11982,24 @@ mod tests {
             !bare_lucia.contains(&item(shared::FALLBACK_ANCHORS_LUCIA[0], 0)),
             "must not attach unowned 0x71FA_0D78 when an owned tiny Wardrobe ring is cached"
         );
+    }
+
+    #[test]
+    fn held_items_do_not_escape_workout_or_preset_merges_or_change_saved_looks() {
+        let mut st = test_state();
+        st.clothing_only = false;
+        st.keep_anchor_accessory = false;
+        let nose = item(0x01C26B79, 1);
+        let shirt = item(0x2001, 0);
+        let saved = vec![shirt, nose];
+        st.set_preset(Character::Jason, PresetKind::Home, saved.clone());
+        st.lead_locks.insert(Character::Jason.key(), saved.clone());
+        st.core.borrow_mut().holds.update(LEAD_MAN.hash(), nose.hash, true, "test");
+        assert_eq!(st.merge_workout_target(LEAD_MAN, &[shirt], &saved), vec![shirt]);
+        assert_eq!(st.merge_workout_target(LEAD_WOMAN, &[shirt], &saved), saved);
+        assert_eq!(plan_preset_equip(&mut st, LEAD_MAN, &[shirt], saved.clone()), (vec![shirt], false));
+        assert_eq!(st.preset(Character::Jason, PresetKind::Home), saved);
+        assert_eq!(st.lead_locks[&Character::Jason.key()], saved);
     }
 
     #[test]

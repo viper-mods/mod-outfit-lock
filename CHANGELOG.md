@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.22-beta.10
+
+- The fixer leaves saved locks, homes and presets intact and filters automatic restores and queued outfit requests.
+- Pieces removed by the fixer stay off for that character until you select them again. Updated versions of Outfit Tools and Appearance Menu share these choices. Saved looks stay unchanged.
+- Last Result checks the live outfit again after 3 and 10 seconds. The log identifies pieces added by automatic restores and why.
+
 ## v0.5.22-beta.9
 
 - Fixed a movement lock after closing the menu. New keyboard or controller inputs no longer prolong the block, and held menu buttons can only delay movement briefly.

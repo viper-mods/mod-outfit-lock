@@ -703,6 +703,7 @@ fn apply_items(g: &Game<'_>, app: &App, items: Vec<Item>, announce: Option<Strin
         g,
         &app.core,
         items,
+        "outfit layers",
         alloc::boxed::Box::new(move |g, res| {
             layers.borrow_mut().cooldown = COOLDOWN_TICKS;
             match res {
@@ -1039,6 +1040,9 @@ pub fn event(g: &Game<'_>, app: &App, menu: &mut Menu, e: Event) -> Result<()> {
                         lock_st.refresh_live_piece_slots_for(&cur_items);
                         lock_st.ensure_anchor_accessory(model, &cur_items, &mut next_items);
                     }
+                }
+                if !already_worn {
+                    app.core.borrow_mut().holds.wear(g, model.hash(), piece.hash);
                 }
                 app.layers.borrow_mut().undo.push(cur_items);
                 apply_items(g, app, next_items, Some(msg))?;

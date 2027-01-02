@@ -21,6 +21,7 @@ mod lock;
 mod npc;
 mod shared;
 mod wardrobe_fix;
+mod wardrobe_hold;
 
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -448,7 +449,7 @@ impl MenuHandler for OutfitToolsMenu {
     /// Keeps the Homes pages' distances current (twice a second), and the Presets page's Home count
     /// after coming back from them.
     fn tick(&mut self, g: &Game<'_>, menu: &mut Menu) {
-        if !matches!(menu.page().map(|p| p.id), Some(lock::PRESETS | lock::HOMES | lock::HOME)) {
+        if !matches!(menu.page().map(|p| p.id), Some(lock::WARDROBE_FIX | lock::PRESETS | lock::HOMES | lock::HOME)) {
             return;
         }
         let now = g.now_ms();
@@ -465,8 +466,24 @@ fn register(m: &mut Mod) {
     );
     let mut app = App::new();
     app.npc_key = Rc::new(key_label(m.key_setting("npc_menu"), NPC_MENU_KEY).unwrap_or_default());
+    let peer = app.clone();
+    m.on(wardrobe_hold::EVENT, move |g, event| {
+        if event.sender == "viper_appearance_menu" {
+            let held = peer.core.borrow_mut().holds.receive(g, &event.args, "Appearance Menu");
+            if let Some(model) = held {
+                peer.lock.borrow_mut().filter_sessions(g, viper::Model::from_hash(model));
+            }
+        }
+        Ok(())
+    });
     let start_app = app.clone();
     m.on_start(move |g| {
+        start_app.core.borrow_mut().holds.load(g);
+        let audit = start_app.clone();
+        g.every(250, move |g| {
+            lock::recheck(g, &audit);
+            Ok(viper::Flow::Continue)
+        });
         let app = start_app.clone();
         g.every(1000, move |g| {
             if g.player().is_err() {

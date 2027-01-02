@@ -2396,6 +2396,7 @@ struct PreparedOutfit {
 
 #[derive(Default)]
 pub struct Core {
+    pub holds: crate::wardrobe_hold::Holds,
     pub catalog: Catalog,
     /// The scheduler's clock at the last tick or menu event (no clock calls in tests).
     pub now: u64,
@@ -2696,13 +2697,36 @@ pub fn prewarm(g: &Game<'_>, core: &Rc<RefCell<Core>>, items: Vec<Item>) -> bool
 
 /// Puts `items` on the player: streams the NPC sets they need, unlocks story-gated styles, then
 /// applies them as one outfit. Does nothing (and never calls `done`) while another apply runs.
-pub fn apply(g: &Game<'_>, core: &Rc<RefCell<Core>>, items: Vec<Item>, done: Done) -> Result<()> {
-    apply_to(g, core, None, items, done)
+pub fn apply(g: &Game<'_>, core: &Rc<RefCell<Core>>, items: Vec<Item>, reason: &'static str, done: Done) -> Result<()> {
+    apply_to(g, core, None, items, reason, done)
 }
 
 /// Like [`apply`], but dresses `ped` (a script handle) instead of the player when it is `Some`
 /// (Outfit Lock's "Also Apply to the Other Protagonist").
-pub fn apply_to(g: &Game<'_>, core: &Rc<RefCell<Core>>, ped: Option<ScriptHandle>, items: Vec<Item>, done: Done) -> Result<()> {
+pub fn apply_to(g: &Game<'_>, core: &Rc<RefCell<Core>>, ped: Option<ScriptHandle>, mut items: Vec<Item>, reason: &'static str, done: Done) -> Result<()> {
+    let actor = match ped {
+        Some(h) => g.ped_from_handle(h).ok_or(Error::EntityGone)?,
+        None => *g.player()?,
+    };
+    let model = actor.model()?.hash();
+    let held = core.borrow().holds.blocks(model, &items);
+    core.borrow_mut().holds.saved(g, model, &mut items);
+    let before = Outfit::of(g, &actor).map(|o| {
+        let live = o.items(g);
+        o.release(g);
+        live
+    })?;
+    if held && items.len() == before.len() && items.iter().all(|i| before.contains(i)) {
+        return Ok(());
+    }
+    let done: Done = alloc::boxed::Box::new(move |g, res| {
+        if let Ok(applied) = &res {
+            for i in applied.iter().filter(|i| !before.contains(i)) {
+                viper::log!("outfit-tools: applied {:08X}:{:08X} model={model:016X} reason={reason}", i.hash, i.variant);
+            }
+        }
+        done(g, res)
+    });
     if items.is_empty() {
         return Err(Error::InvalidArgument("the outfit is empty"));
     }
@@ -2750,6 +2774,12 @@ pub fn apply_to(g: &Game<'_>, core: &Rc<RefCell<Core>>, ped: Option<ScriptHandle
     Ok(())
 }
 
+// A peer fix can arrive while sets or a prepared request are streaming.
+fn still_allowed(g: &Game<'_>, core: &Rc<RefCell<Core>>, handle: ScriptHandle, accepted: &[Item]) -> bool {
+    g.ped_from_handle(handle).and_then(|p| p.model().ok())
+        .is_some_and(|m| !core.borrow().holds.blocks(m.hash(), accepted))
+}
+
 /// Fast-path for an already pre-streamed [`PreparedOutfit`]: reuses the cached `Outfit` handle in
 /// place (never releasing or re-streaming it across repeated Home <-> Outside <-> Workout swaps!).
 /// When `OUTFIT_REQUEST_IS_LOADED` is already `true`, dresses the ped immediately on the exact same
@@ -2775,7 +2805,7 @@ fn apply_prepared(
         }
     };
     if outfit_request_is_loaded(req_id) {
-        let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request_id(req_id, ped_handle);
+        let applied = still_allowed(g, core, ped_handle, &accepted) && apply_outfit_request_id(req_id, ped_handle);
         if applied {
             if ped.is_none() {
                 update_apply_guard_player_items(&accepted);
@@ -2799,7 +2829,7 @@ fn apply_prepared(
                 finish(g, &core_done, gen, done, Err(Error::Refused("the outfit didn't stream in in time")));
                 return Ok(());
             }
-            let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request_id(req_id, ped_handle);
+            let applied = still_allowed(g, &core_done, ped_handle, &accepted) && apply_outfit_request_id(req_id, ped_handle);
             if applied {
                 if ped.is_none() {
                     update_apply_guard_player_items(&accepted);
@@ -2875,7 +2905,7 @@ fn stream(g: &Game<'_>, core: &Rc<RefCell<Core>>, gen: u64, ped: Option<ScriptHa
                 finish(g, &core_done, gen, done, Err(Error::Refused("the outfit didn't stream in in time")));
                 return Ok(());
             }
-            let applied = g.ped_from_handle(ped_handle).is_some() && apply_outfit_request_id(req_id, ped_handle);
+            let applied = still_allowed(g, &core_done, ped_handle, &accepted) && apply_outfit_request_id(req_id, ped_handle);
             // Promote the freshly streamed `Outfit` into `Core::prepared` so swapping back to it
             // later reuses the live handle instantaneously with zero re-creation or re-streaming!
             if applied {
