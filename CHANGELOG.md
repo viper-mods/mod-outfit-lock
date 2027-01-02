@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.5.22-beta.9
+
+- Fixed a movement lock after closing the menu. New keyboard or controller inputs no longer prolong the block, and held menu buttons can only delay movement briefly.
+
 ## v0.5.22-beta.8
 
 - **Wardrobe Save Fixer — Full Jason & Lucia Coverage + Unmistakable In-Menu Confirmation**:

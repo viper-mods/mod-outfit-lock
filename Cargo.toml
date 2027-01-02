@@ -1,7 +1,7 @@
 [package]
 name = "viper-outfit-lock"
 description = "Outfit Tools: lock your outfit against forced clothing changes, layer clothes freely, and unequip clothing slots on nearby NPCs."
-version = "0.5.22-beta.8"
+version = "0.5.22-beta.9"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
@@ -13,9 +13,9 @@ name = "viper_outfit_lock"
 crate-type = ["cdylib"]
 
 [dependencies]
-viper = { git = "https://github.com/viper-community/viper", rev = "084941115bf3ecf094859086ca571f92e527bb08" }
-viper-rt = { git = "https://github.com/viper-community/viper", rev = "084941115bf3ecf094859086ca571f92e527bb08" }
-viper-npc-index = { git = "https://github.com/viper-community/viper", rev = "084941115bf3ecf094859086ca571f92e527bb08" }
+viper = { git = "https://github.com/viper-community/viper", rev = "5f1692acfe067a62bc83d453319068eb4c321c64" }
+viper-rt = { git = "https://github.com/viper-community/viper", rev = "5f1692acfe067a62bc83d453319068eb4c321c64" }
+viper-npc-index = { git = "https://github.com/viper-community/viper", rev = "5f1692acfe067a62bc83d453319068eb4c321c64" }
 
 [profile.dev]
 panic = "abort"
